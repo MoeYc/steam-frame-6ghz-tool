@@ -688,7 +688,7 @@ fn watcher_hash(content: &str) -> String { format!("{:x}", Sha256::digest(watche
 fn watcher_probe() -> String {
     let (script, unit) = watcher_paths();
     format!(r#"set -eu
-command -v iw >/dev/null; command -v stdbuf >/dev/null; command -v awk >/dev/null; command -v tr >/dev/null; command -v sha256sum >/dev/null; command -v systemctl >/dev/null; command -v findmnt >/dev/null
+command -v iw >/dev/null; command -v stdbuf >/dev/null; command -v awk >/dev/null; command -v tr >/dev/null; command -v sha256sum >/dev/null; command -v systemctl >/dev/null; command -v findmnt >/dev/null; command -v flock >/dev/null
 test "$(findmnt -T /var -n -o TARGET)" = /var
 grep -Fxq '/etc/systemd/system/*.service' /usr/lib/rauc/atomic-update-keep.conf
 grep -Fxq '/etc/systemd/system/*.wants/**' /usr/lib/rauc/atomic-update-keep.conf
@@ -991,6 +991,7 @@ mod tests {
         assert_eq!(calls, 3);
         assert!(changed);
         assert!(watcher_probe().contains("/etc/systemd/system/*.service"));
+        assert!(watcher_probe().contains("command -v flock"));
         assert!(watcher_install().contains("systemctl is-active --quiet"));
         assert!(WATCH_SCRIPT.contains("stdbuf -oL iw event -T"));
         assert!(WATCH_SCRIPT.contains("attempts >= 3"));

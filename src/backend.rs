@@ -390,11 +390,14 @@ pub fn operate(selected: &Adapter, set_us: bool) -> Report {
     })
 }
 
+pub(crate) type AuthorizeCommit<'a> =
+    dyn FnMut(&mut dyn FnMut() -> io::Result<()>) -> io::Result<()> + 'a;
+
 /// None means another instance holds the lock; no device API has been called.
 pub fn try_auto_operate(
     selected: &Adapter,
     stopping: impl Fn() -> bool,
-    authorize: impl FnOnce(&mut dyn FnMut() -> io::Result<()>) -> io::Result<()>,
+    authorize: &mut AuthorizeCommit<'_>,
 ) -> Option<Report> {
     supervise(selected, "automatic", stopping, authorize)
 }
@@ -438,17 +441,30 @@ fn supervise(
             if let Some(rest) = output.stdout.strip_prefix(READY) {
                 output.stdout = rest.to_vec();
             }
-            match decode_worker_output(&output) {
-                Ok(report) => report,
+            match decode_worker_output::<Option<Report>>(&output) {
+                Ok(Some(mut report)) => {
+                    if mode == "automatic" {
+                        report.uncertain &= committed;
+                    }
+                    Some(report)
+                }
+                Ok(None) if !committed => None,
+                Ok(None) => Some(Report::failure(
+                    "写入已获许可，但辅助进程未返回结果；没有重发".into(),
+                    true,
+                )),
                 Err(e) => Some(Report::failure(e, committed)),
             }
         }
         Err(e) => {
-            let uncertain = committed || e.kind() != io::ErrorKind::Interrupted;
+            let uncertain =
+                committed || (mode != "automatic" && e.kind() != io::ErrorKind::Interrupted);
             let message = if uncertain {
                 format!("驱动操作未完成，结果待确认，请手动复查；没有重发：{e}")
-            } else {
+            } else if e.kind() == io::ErrorKind::Interrupted {
                 "已停止驱动操作，未提交设置。".into()
+            } else {
+                format!("驱动操作未完成，未提交设置：{e}")
             };
             Some(Report::failure(message, uncertain))
         }

@@ -2,51 +2,81 @@
 # Managed by Steam Frame 6 GHz Tool. Do not edit in place.
 set -euo pipefail
 export PATH=/usr/bin:/bin
+umask 077
 
-reg_is_us() {
-  iw reg get | awk '
+state_file=$(dirname -- "$0")/regdom-watch.attempts
+
+reg_state() {
+  local state
+  state=$(iw reg get) || return 1
+  awk '
     /^global$/ { section = "global" }
-    /^phy#0([[:space:]]|$)/ { section = "phy0" }
-    /^phy#[^0]/ { section = "other" }
-    /^[[:space:]]*country US:/ {
-      if (section == "global") global = 1
-      if (section == "phy0") phy0 = 1
+    /^phy#/ { section = ($0 ~ /^phy#0([[:space:]]|$)/ ? "phy0" : "other") }
+    /^[[:space:]]*country [A-Z0-9][A-Z0-9]:/ {
+      if (section == "global") global = $2
+      if (section == "phy0") phy0 = $2
     }
-    END { exit !(global && phy0) }
-  '
+    END {
+      if (!global || !phy0) exit 1
+      print (global == "US:" && phy0 == "US:" ? "us" : "mismatch")
+    }
+  ' <<< "$state"
 }
 
-attempts=0
-window_start=0
-last_attempt=0
+reserve_attempt() (
+  local now stamp last_attempt=0 attempts=0 recent='' tmp="$state_file.tmp"
+  exec 9>"$state_file.lock" || return 3
+  flock -x 9 || return 3
+  now=$(date +%s) || return 3
+  if [[ -e "$state_file" ]]; then
+    [[ -f "$state_file" && -s "$state_file" ]] || return 3
+    while IFS= read -r stamp || [[ -n $stamp ]]; do
+      [[ $stamp =~ ^[1-9][0-9]{0,11}$ ]] || return 3
+      if (( now - stamp < 3600 )); then
+        recent+="$stamp"$'\n'
+        attempts=$((attempts + 1))
+        last_attempt=$stamp
+      fi
+    done < "$state_file" || return 3
+  fi
+  if (( attempts >= 3 )); then return 2; fi
+  if (( now - last_attempt < 5 )); then return 1; fi
+  # Record the attempt before writing. A restart must also count failed or interrupted writes.
+  printf '%s%s\n' "$recent" "$now" > "$tmp" && mv -f -- "$tmp" "$state_file" || return 3
+)
+
 warned=0
 repair() {
-  if reg_is_us; then return 0; fi
-  now=$(date +%s)
-  if (( now - window_start >= 3600 )); then
-    attempts=0
-    window_start=$now
+  case $(reg_state) in
+    us) return 0 ;;
+    mismatch) ;;
+    *) echo 'Could not read both regulatory regions; no write requested.' >&2; return 0 ;;
+  esac
+  if reserve_attempt; then
     warned=0
-  fi
-  if (( attempts >= 3 )); then
-    if (( warned == 0 )); then
-      echo 'Region is not US; stopped after three attempts in one hour.' >&2
-      warned=1
-    fi
+  else
+    case $? in
+      1) ;;
+      2)
+        if (( warned == 0 )); then
+          echo 'Region is not US; stopped after three attempts in one hour.' >&2
+          warned=1
+        fi ;;
+      *) echo 'Could not reserve a regulatory write attempt; no write requested.' >&2 ;;
+    esac
     return 0
   fi
-  if (( now - last_attempt < 5 )); then return 0; fi
-  attempts=$((attempts + 1))
-  last_attempt=$now
   echo 'Regulatory state changed; requesting US.'
   if ! iw reg set US; then
     echo 'Could not request US regulatory state.' >&2
     return 0
   fi
   sleep 1
-  if ! reg_is_us; then
-    echo 'US was requested but global and phy#0 were not both confirmed.' >&2
-  fi
+  case $(reg_state) in
+    us) ;;
+    mismatch) echo 'US was requested but global and phy#0 are not both US.' >&2 ;;
+    *) echo 'US was requested but the regulatory regions could not be read back.' >&2 ;;
+  esac
 }
 
 # A cold-plugged phy can appear after systemd starts this service.
@@ -55,9 +85,14 @@ for ((i = 0; i < 30; i++)); do
   sleep 1
 done
 # Open the event stream before the initial check to avoid missing startup changes.
-{
+if stdbuf -oL iw event -T | {
   repair
   echo 'Monitoring regulatory changes.'
   # The event text is only a wake-up signal; never parse its unstable format.
   while IFS= read -r _; do repair; done
-} < <(stdbuf -oL iw event -T)
+}; then
+  echo 'Regulatory event stream closed unexpectedly.' >&2
+else
+  echo "Regulatory event stream failed (exit $?)." >&2
+fi
+exit 1

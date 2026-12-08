@@ -467,30 +467,69 @@ fn log(run: &Run, text: &str) -> Result<()> {
     run.logs.write(text)
 }
 
-fn attempt_once(
-    dir: &Run,
-    attempt: impl FnOnce() -> Result<Option<backend::Report>>,
-) -> Result<bool> {
+fn ensure_unpaused(run: &Run) -> Result<()> {
+    if run
+        .state_dir
+        .join(PAUSED)
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
+        return Err(
+            "自动应用已暂停：上次操作结果不确定或被中断。请查看日志，手动复查后卸载并重新开启。"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+fn create_pause_marker(marker: &Path) -> io::Result<()> {
     // An existing marker is never overwritten, including after a process crash.
-    let marker = dir.state_dir.join(PAUSED);
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&marker)
-        .map_err(|e| format!("无法建立执行保护标记；自动应用可能已暂停：{e}"))?;
-    file.write_all("操作进行中；异常中断后需人工复查。\n".as_bytes())
-        .map_err(|e| e.to_string())?;
-    file.sync_all().map_err(|e| e.to_string())?;
+        .open(marker)?;
+    let result = file
+        .write_all("操作进行中；异常中断后需人工复查。\n".as_bytes())
+        .and_then(|()| file.sync_all());
     drop(file);
-    let Some(report) = attempt()? else {
-        fs::remove_file(marker).map_err(|e| e.to_string())?;
+    if result.is_err() {
+        fs::remove_file(marker)?;
+    }
+    result
+}
+
+fn attempt_once(
+    run: &Run,
+    attempt: impl FnOnce(&mut backend::AuthorizeCommit<'_>) -> Option<backend::Report>,
+) -> Result<bool> {
+    ensure_unpaused(run)?;
+    let marker = run.state_dir.join(PAUSED);
+    let mut submitted = false;
+    let report = attempt(&mut |submit| {
+        create_pause_marker(&marker)
+            .map_err(|e| io::Error::new(e.kind(), format!("无法建立执行保护标记：{e}")))?;
+        let result = authorize_commit(&mut || {
+            submitted = true;
+            submit()
+        });
+        if !submitted {
+            fs::remove_file(&marker)?;
+        }
+        result
+    });
+    let Some(report) = report else {
         return Ok(false); // Lock contention only; no driver operation to retry.
     };
+    let cleanup = if submitted && !report.uncertain {
+        fs::remove_file(marker)
+    } else {
+        Ok(())
+    };
     for line in &report.logs {
-        log(dir, line)?;
+        log(run, line)?;
     }
     log(
-        dir,
+        run,
         &format!(
             "执行结果：{:?}；uncertain={}",
             report.status, report.uncertain
@@ -499,7 +538,7 @@ fn attempt_once(
     if report.uncertain {
         return Err("操作结果不确定，自动应用暂停；没有重发".into());
     }
-    fs::remove_file(marker).map_err(|e| e.to_string())?;
+    cleanup.map_err(|e| e.to_string())?;
     report
         .status
         .map_err(|e| format!("本次失败，不重发：{e}"))?;
@@ -576,12 +615,7 @@ fn delay(duration: Duration) -> bool {
 }
 
 fn apply_batch(dir: &Run) -> Result<()> {
-    if dir.state_dir.join(PAUSED).exists() {
-        return Err(
-            "自动应用已暂停：上次操作结果不确定或被中断。请查看日志，手动复查后卸载并重新开启。"
-                .into(),
-        );
-    }
+    ensure_unpaused(dir)?;
     let deadline = Instant::now() + READY_TIMEOUT;
     let adapters = loop {
         // Bounded readiness retries only. Never retry a submitted driver operation here.
@@ -614,8 +648,8 @@ fn apply_batch(dir: &Run) -> Result<()> {
         }
         log(dir, &format!("自动检查 {} / {}", adapter.id, adapter.pnp))?;
         while !stopping() {
-            match attempt_once(dir, || {
-                Ok(backend::try_auto_operate(&adapter, stopping, authorize_commit))
+            match attempt_once(dir, |authorize| {
+                backend::try_auto_operate(&adapter, stopping, authorize)
             }) {
                 Ok(true) => break,
                 Ok(false) => {}
@@ -837,25 +871,57 @@ mod tests {
             state_dir: dir.0.clone(),
             logs: logs::Session::new(&dir.0.join("logs")).unwrap(),
         };
-        assert!(!attempt_once(&run, || Ok(None)).unwrap()); // Busy without device access.
-        assert!(!dir.0.join(PAUSED).exists());
-        assert!(attempt_once(&run, || Ok(Some(report(false)))).unwrap());
-        assert!(!dir.0.join(PAUSED).exists());
+        let marker = dir.0.join(PAUSED);
+        assert!(!attempt_once(&run, |_| {
+            assert!(!marker.exists());
+            None
+        }).unwrap());
+        let error = attempt_once(&run, |_| {
+            assert!(!marker.exists());
+            Some(backend::Report {
+                status: Err("无法取得诊断互斥锁".into()),
+                logs: vec![],
+                uncertain: false,
+            })
+        }).unwrap_err();
+        assert!(error.contains("无法取得诊断互斥锁"));
+        assert!(!marker.exists());
+
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            attempt_once(&run, |_| panic!("simulate interrupted baseline query"))
+        }));
+        assert!(interrupted.is_err());
+        assert!(!marker.exists());
+
+        assert!(attempt_once(&run, |authorize| {
+            authorize(&mut || {
+                assert!(marker.exists());
+                Ok(())
+            }).unwrap();
+            Some(report(false))
+        }).unwrap());
+        assert!(!marker.exists());
         let text = logs::read(&run.logs.dir).unwrap();
         assert!(text.contains("模拟请求和复查"));
         assert!(text.contains("REGU_RSN_MANUAL"));
         assert!(text.contains("uncertain=false"));
 
-        assert!(attempt_once(&run, || Ok(Some(report(true)))).is_err());
-        assert!(dir.0.join(PAUSED).exists());
-        assert!(attempt_once(&run, || panic!("must not retry an uncertain operation")).is_err());
-        fs::remove_file(dir.0.join(PAUSED)).unwrap();
+        assert!(attempt_once(&run, |authorize| {
+            authorize(&mut || Ok(())).unwrap();
+            Some(report(true))
+        }).is_err());
+        assert!(marker.exists());
+        assert!(attempt_once(&run, |_| panic!("must not retry an uncertain operation")).is_err());
+        fs::remove_file(&marker).unwrap();
         let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            attempt_once(&run, || panic!("simulate interrupted operation"))
+            attempt_once(&run, |authorize| {
+                authorize(&mut || Ok(())).unwrap();
+                panic!("simulate interruption after submitting the write permit")
+            })
         }));
         assert!(interrupted.is_err());
-        assert!(dir.0.join(PAUSED).exists());
-        assert!(attempt_once(&run, || panic!("must not retry an interrupted operation")).is_err());
+        assert!(marker.exists());
+        assert!(attempt_once(&run, |_| panic!("must not retry an interrupted operation")).is_err());
     }
     #[test]
     fn automatic_log_rotates_and_keeps_latest_error() {
