@@ -895,7 +895,7 @@ fn create_pause_marker(marker: &Path) -> io::Result<()> {
 enum Attempt {
     Complete,
     Contended,
-    FailedBeforePermit(String),
+    AdapterFailed(String),
 }
 
 fn attempt_once(
@@ -943,8 +943,10 @@ fn attempt_once(
     cleanup.map_err(|e| e.to_string())?;
     match report.status {
         Ok(_) => Ok(Attempt::Complete),
-        // Permit/marker errors and failures after submission still stop the batch.
-        Err(e) if !requested_permit => Ok(Attempt::FailedBeforePermit(e)),
+        Err(e) if !requested_permit || (submitted && report.verified_rejection) => {
+            Ok(Attempt::AdapterFailed(e))
+        }
+        // Permit/marker errors and other failures after submission still stop the batch.
         Err(e) => Err(format!("本次失败，不重发：{e}")),
     }
 }
@@ -1067,7 +1069,7 @@ fn apply_adapters(
             match attempt_once(dir, |authorize| operate(&adapter, authorize)) {
                 Ok(Attempt::Complete) => break,
                 Ok(Attempt::Contended) => {}
-                Ok(Attempt::FailedBeforePermit(error)) => {
+                Ok(Attempt::AdapterFailed(error)) => {
                     if !stopping() {
                         failures.push(format!("{}：{error}", adapter.id));
                     }
@@ -1088,7 +1090,7 @@ fn apply_adapters(
     if failures.is_empty() {
         Ok(())
     } else {
-        Err(format!("以下适配器未提交设置：{}", failures.join("；")))
+        Err(format!("以下适配器自动应用失败：{}", failures.join("；")))
     }
 }
 
@@ -1369,6 +1371,7 @@ mod tests {
             },
             logs: vec!["模拟请求和复查；未访问硬件".into()],
             uncertain,
+            verified_rejection: false,
         }
     }
     #[test]
@@ -1393,9 +1396,10 @@ mod tests {
                     status: Err("无法取得诊断互斥锁".into()),
                     logs: vec![],
                     uncertain: false,
+                    verified_rejection: false,
                 })
             }).unwrap(),
-            Attempt::FailedBeforePermit("无法取得诊断互斥锁".into()),
+            Attempt::AdapterFailed("无法取得诊断互斥锁".into()),
         );
         assert!(!marker.exists());
 
@@ -1439,7 +1443,7 @@ mod tests {
         assert!(attempt_once(&run, |_| panic!("must not retry an interrupted operation")).is_err());
     }
     #[test]
-    fn batch_continues_after_an_unplugged_adapter_and_stops_on_uncertainty() {
+    fn batch_continues_after_unplugging_and_verified_rejection_but_stops_on_uncertainty() {
         for uncertain in [false, true] {
             let dir = TestDir::new();
             let run = Run {
@@ -1464,9 +1468,17 @@ mod tests {
                         status: Err("适配器已移除".into()),
                         logs: vec![],
                         uncertain: false,
+                        verified_rejection: false,
                     });
                 }
                 authorize(&mut || Ok(())).unwrap();
+                if adapter.id == "second" && !uncertain {
+                    return Some(backend::Report {
+                        status: Err("驱动拒绝设置，已复查".into()),
+                        verified_rejection: true,
+                        ..report(false)
+                    });
+                }
                 Some(report(uncertain))
             }).unwrap_err();
 
@@ -1476,6 +1488,7 @@ mod tests {
             } else {
                 assert_eq!(attempted, ["removed", "second", "third"]);
                 assert!(error.contains("removed：适配器已移除"));
+                assert!(error.contains("second：驱动拒绝设置，已复查"));
             }
             assert_eq!(run.state_dir.join(PAUSED).exists(), uncertain);
         }

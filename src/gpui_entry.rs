@@ -73,6 +73,33 @@ fn activate_existing(title: &str, wait: bool) -> bool {
     }
 }
 
+#[cfg(not(test))]
+fn worker_executable() -> std::io::Result<std::path::PathBuf> {
+    std::env::current_exe()
+}
+
+#[cfg(test)]
+fn worker_executable() -> std::io::Result<std::path::PathBuf> {
+    use std::{io, path::PathBuf};
+
+    let path = std::env::var_os("STEAM_FRAME_TEST_EXE")
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "Build the application with cargo build and set STEAM_FRAME_TEST_EXE to its .exe path",
+            )
+        })?;
+    let path = path.canonicalize()?;
+    if !path.is_file() || path == std::env::current_exe()?.canonicalize()? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "STEAM_FRAME_TEST_EXE must point to the built application",
+        ));
+    }
+    Ok(path)
+}
+
 fn request_administrator(demo: bool) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let path: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();

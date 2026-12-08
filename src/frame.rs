@@ -308,7 +308,7 @@ pub fn start_scan(nets: Vec<Network>) -> Result<Scan, String> {
         .map_err(|_| t("上一轮扫描正在结束，请稍后重试。", "The previous scan is still finishing. Try again shortly.").to_string())?;
     let done = Arc::new(AtomicBool::new(false));
     let slot = ScanSlot(done.clone());
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = crate::worker_executable().map_err(|e| e.to_string())?;
     let (addresses, truncated) = scan_addresses(&nets);
     let total = addresses.len() as u64;
     let (tx, results) = mpsc::channel();
@@ -1082,17 +1082,20 @@ mod tests {
         }
     }
     #[test]
-    #[ignore = "Read-only LAN scan, requires FRAME_TEST_IP"]
+    #[ignore = "Read-only LAN scan, requires FRAME_TEST_IP and STEAM_FRAME_TEST_EXE"]
     fn discovers_frame_without_authentication() {
         let ip: Ipv4Addr = std::env::var("FRAME_TEST_IP")
             .expect("FRAME_TEST_IP")
             .parse()
             .unwrap();
         let scan = start_scan(networks().unwrap()).unwrap();
-        let found = (0..5)
-            .filter_map(|_| scan.results.recv_timeout(Duration::from_secs(2)).ok())
-            .any(|c| c.ip == ip);
-        scan.cancel.store(true, Ordering::Relaxed);
+        let deadline = Instant::now() + SCAN_TIMEOUT + DNS_TIMEOUT;
+        let found = std::iter::from_fn(|| {
+            scan.results
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .ok()
+        })
+        .any(|candidate| candidate.ip == ip);
         assert!(found, "did not discover frame at {ip}");
     }
 }

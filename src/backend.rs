@@ -349,6 +349,8 @@ pub struct Report {
     pub status: Result<Status>,
     pub logs: Vec<String>,
     pub uncertain: bool,
+    #[serde(default)]
+    pub verified_rejection: bool,
 }
 impl Report {
     fn failure(error: String, uncertain: bool) -> Self {
@@ -356,6 +358,7 @@ impl Report {
             logs: vec![format!("[ERROR] {error}")],
             status: Err(error),
             uncertain,
+            verified_rejection: false,
         }
     }
 }
@@ -368,7 +371,7 @@ pub(crate) fn enumerate_until(
     deadline: Instant,
     stopping: impl Fn() -> bool,
 ) -> Result<Vec<Adapter>> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = crate::worker_executable().map_err(|e| e.to_string())?;
     let output = Process::spawn(&exe, &["--driver-worker", "enumerate"], &[], false)
         .and_then(|process| process.wait(deadline, (OUTPUT_LIMIT, 4096), stopping, |_, _| Ok(())))
         .map_err(|e| format!("设备枚举未完成：{e}"))?;
@@ -409,7 +412,7 @@ fn supervise(
     authorize: impl FnOnce(&mut dyn FnMut() -> io::Result<()>) -> io::Result<()>,
 ) -> Option<Report> {
     let deadline = Instant::now() + Duration::from_secs(45);
-    let process = std::env::current_exe().and_then(|exe| {
+    let process = crate::worker_executable().and_then(|exe| {
         Process::spawn(
             &exe,
             &["--driver-worker", mode, &selected.id, &selected.pnp],
@@ -525,6 +528,7 @@ fn operate_local(id: &str, pnp: &str, mode: &str) -> Report {
         if set_us { "SET_US_ONCE" } else { "STATUS" }
     )];
     let mut uncertain = false;
+    let mut verified_rejection = false;
     let result = (|| {
         // Re-enumerate immediately before IHV calls; do not trust an old UI selection.
         let (current, guid) = enumerate_local()?
@@ -564,13 +568,17 @@ fn operate_local(id: &str, pnp: &str, mode: &str) -> Report {
         }
         let test = protocol::set_us_once(d);
         uncertain = test.uncertain;
+        verified_rejection = test.verified_rejection;
         lines.push(format!("手动请求返回：{:?}", test.reply));
         if let Ok(s) = &test.after {
             lines.push(format!("自动复查国家={}\n{}", s.country, s.info));
         }
         let reply = test.reply?;
         let state = test.after?;
-        if !reply.contains("Country code has changed to US") || !state.manual_us_supported() {
+        if verified_rejection
+            || !reply.contains("Country code has changed to US")
+            || !state.manual_us_supported()
+        {
             return Err(format!(
                 "未确认设置成功。后端返回={reply}；复查国家={}\n{}",
                 state.country, state.info
@@ -588,6 +596,7 @@ fn operate_local(id: &str, pnp: &str, mode: &str) -> Report {
         status: result,
         logs: lines,
         uncertain,
+        verified_rejection,
     }
 }
 
@@ -662,7 +671,7 @@ mod tests {
         assert_eq!(normalized_guid("{ABC}"), "abc");
     }
     #[test]
-    #[ignore = "Requires explicit approval: reads actual adapter status, never sets US"]
+    #[ignore = "Requires a compatible adapter and STEAM_FRAME_TEST_EXE for a read-only status check"]
     fn readonly_adapter_status() {
         let adapters = enumerate().expect("enumeration");
         for a in &adapters {

@@ -182,6 +182,16 @@ cargo build --release --locked
 
 生成文件：`target/release/steam-frame-6ghz-tool.exe`。
 
+如需在 Windows 手动运行两项只读真机测试，先构建应用并连接兼容适配器和 Steam Frame。将示例地址换成 Steam Frame 的实际 IPv4 地址。
+
+```powershell
+cargo build --locked
+$env:STEAM_FRAME_TEST_EXE = (Resolve-Path 'target/debug/steam-frame-6ghz-tool.exe').Path
+cargo test --locked readonly_adapter_status -- --ignored --nocapture
+$env:FRAME_TEST_IP = '192.168.1.42'
+cargo test --locked discovers_frame_without_authentication -- --ignored --nocapture
+```
+
 ## 发布
 
 推送与 `Cargo.toml` 版本一致的标签后，GitHub Actions 会自动测试、构建并发布 Release，附带 Windows x64 程序和 SHA256 校验文件。

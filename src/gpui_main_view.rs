@@ -116,6 +116,52 @@ impl Dashboard {
         }
         cx.notify();
     }
+    fn automation_status(auto: service::State) -> (&'static str, &'static str) {
+        if auto.needs_cleanup {
+            return (
+                t("待清理", "Cleanup needed"),
+                t(
+                    "自动应用已关闭，安装目录仍需清理。",
+                    "Automatic restore is off. Its installation directory still needs cleanup.",
+                ),
+            );
+        }
+        if auto.installed && !auto.enabled {
+            return (
+                t("已禁用", "Disabled"),
+                t(
+                    "已安装但未启用，可继续卸载服务。",
+                    "Installed but disabled. You can continue removing the service.",
+                ),
+            );
+        }
+        if auto.needs_repair {
+            return (
+                t("需要修复", "Needs repair"),
+                t(
+                    "服务程序副本缺失，自动应用不可用。",
+                    "The service executable is missing; automatic restore is unavailable.",
+                ),
+            );
+        }
+        let label = if auto.needs_start {
+            t("待启动", "Start pending")
+        } else if auto.installed {
+            t("已开启", "Enabled")
+        } else {
+            t("未开启", "Off")
+        };
+        let detail = if auto.installed && auto.running {
+            t("正在处理设备", "Processing an adapter")
+        } else {
+            t(
+                "开启后，程序将会在必要时自动重设国家码，避免重启等情况导致国家码恢复",
+                "When enabled, the service restores US when needed, including after a restart or reconnect.",
+            )
+        };
+        (label, detail)
+    }
+
     fn card() -> Div {
         div().w_full().rounded_lg().border_1().border_color(rgb(BORDER))
             .bg(rgb(0xffffff)).p_4().flex().flex_col().gap_3()
@@ -322,7 +368,7 @@ impl Render for Dashboard {
                 .unwrap_or_default().as_millis() % 840) as f32 * std::f32::consts::TAU / 840.0
         } else { 0.0 };
         let auto = self.data.auto_state.unwrap_or_default();
-        let auto_disabled = auto.installed && !auto.enabled;
+        let (auto_label, service_detail) = Self::automation_status(auto);
         let worker_busy = self.data.receiver.is_some();
         let (auto_button, auto_modal) = if auto.needs_cleanup {
             (t("清理残留", "Clean up"), MainModal::CleanupAuto)
@@ -331,19 +377,9 @@ impl Render for Dashboard {
         } else {
             (t("开启自动应用", "Turn on"), MainModal::EnableAuto)
         };
-        let auto_label = if auto.needs_cleanup { t("待清理", "Cleanup needed") }
-            else if auto.needs_repair { t("需要修复", "Needs repair") }
-            else if auto.needs_start { t("待启动", "Start pending") }
-            else if auto_disabled { t("已禁用", "Disabled") }
-            else if auto.installed { t("已开启", "Enabled") } else { t("未开启", "Off") };
         let service_update_label = if auto.needs_repair { t("修复服务", "Repair service") }
             else if auto.needs_start { t("重试启动", "Retry start") }
             else { t("更新服务", "Update service") };
-        let service_detail = if auto.needs_cleanup { t("自动应用已关闭，安装目录仍需清理。", "Automatic restore is off. Its installation directory still needs cleanup.") }
-            else if auto.needs_repair { t("服务程序副本缺失，自动应用不可用。", "The service executable is missing; automatic restore is unavailable.") }
-            else if auto_disabled { t("已安装但未启用", "Installed but disabled") }
-            else if auto.installed && auto.running { t("正在处理设备", "Processing an adapter") }
-            else { t("开启后，程序将会在必要时自动重设国家码，避免重启等情况导致国家码恢复", "When enabled, the service restores US when needed, including after a restart or reconnect.") };
         let titlebar = div().w_full().h(px(58.)).flex_shrink_0().bg(rgb(0xffffff))
             .flex().items_center()
             .child(div().id("chrome-drag").h_full().flex_1().flex().items_center().gap_3().pl_5()
@@ -629,6 +665,26 @@ mod interaction_tests {
         }).unwrap();
     }
 
+    #[test]
+    fn disabled_service_status_remains_visible_after_incomplete_uninstall() {
+        let _lock = UI_TEST_LOCK.lock().unwrap();
+        let (label, detail) = Dashboard::automation_status(crate::service::State {
+            installed: true,
+            running: true,
+            needs_repair: true,
+            ..Default::default()
+        });
+
+        assert_eq!(label, crate::i18n::t("已禁用", "Disabled"));
+        assert_eq!(
+            detail,
+            crate::i18n::t(
+                "已安装但未启用，可继续卸载服务。",
+                "Installed but disabled. You can continue removing the service.",
+            )
+        );
+    }
+
     #[gpui_kit::test]
     fn service_confirmation_waits_for_device_refresh(cx: &mut TestAppContext) {
         let _lock = UI_TEST_LOCK.lock().unwrap();
@@ -645,9 +701,17 @@ mod interaction_tests {
             assert!(window.find("confirm-wait").visible());
         }).unwrap();
         handle.update(cx, |view, _, cx| {
-            view.confirm(cx);
-            assert!(matches!(view.modal, Some(MainModal::EnableAuto)));
-            assert!(view.data.refreshing);
+            for modal in [
+                MainModal::DisableAuto,
+                MainModal::CleanupAuto,
+                MainModal::UpdateService,
+                MainModal::EnableAuto,
+            ] {
+                view.modal = Some(modal);
+                view.confirm(cx);
+                assert!(view.modal.is_some());
+                assert!(view.data.refreshing);
+            }
         }).unwrap();
 
         tx.send(Event::Devices(Ok(vec![]), Ok(Default::default()))).unwrap();

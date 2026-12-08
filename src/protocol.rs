@@ -190,16 +190,16 @@ pub struct TestResult {
     pub reply: Result<String>,
     pub after: Result<Status>,
     pub uncertain: bool,
+    pub verified_rejection: bool,
 }
 pub fn set_us_once(t: &mut impl Transport) -> TestResult {
     set_and_check(t, Duration::from_millis(100))
 }
 fn set_and_check(t: &mut impl Transport, delay: Duration) -> TestResult {
     let reply = diagnostic(t, Command::ManualUs, delay);
-    let known = reply.as_ref().is_ok_and(|s| {
-        s.contains("Country code has changed to US") || s.contains("Invalid country code!")
-    });
-    if known {
+    let rejected = reply.as_ref().is_ok_and(|s| s.contains("Invalid country code!"));
+    let accepted = reply.as_ref().is_ok_and(|s| s.contains("Country code has changed to US"));
+    if rejected || accepted {
         // Recheck even after an explicit rejection. Never infer success from US alone.
         let after = read_status(t, delay);
         let uncertain = !after.as_ref().is_ok_and(Status::country_known);
@@ -207,6 +207,7 @@ fn set_and_check(t: &mut impl Transport, delay: Duration) -> TestResult {
             reply,
             after,
             uncertain,
+            verified_rejection: rejected && !uncertain,
         }
     } else {
         // Do not overwrite a possibly still-running diagnostic with another submit.
@@ -217,6 +218,7 @@ fn set_and_check(t: &mut impl Transport, delay: Duration) -> TestResult {
                 "结果不确定；只复查国家码：{observed:?}。未覆盖诊断缓冲，未重发。"
             )),
             uncertain: true,
+            verified_rejection: false,
         }
     }
 }
@@ -275,6 +277,7 @@ mod tests {
             commands: vec![],
             fail: false,
             reject: false,
+            fail_recheck: false,
             current: Command::Info,
         });
         let status = read_status(&mut t, Duration::ZERO).unwrap();
@@ -322,6 +325,7 @@ mod tests {
         commands: Vec<Command>,
         fail: bool,
         reject: bool,
+        fail_recheck: bool,
         current: Command,
     }
     impl Transport for Mock {
@@ -331,6 +335,7 @@ mod tests {
                 Command::Country => Ok(b"US".to_vec()),
                 Command::Done => Ok(1u32.to_le_bytes().to_vec()),
                 Command::ManualUs if self.fail => Err("transport failed".into()),
+                Command::Info if self.fail_recheck => Err("readback failed".into()),
                 Command::ManualUs | Command::Info => {
                     self.current = c;
                     Ok(vec![])
@@ -350,11 +355,17 @@ mod tests {
     }
     #[test]
     fn one_write_and_recheck_including_rejection() {
-        for (fail, reject) in [(false, false), (true, false), (false, true)] {
+        for (fail, reject, fail_recheck) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, true, true),
+        ] {
             let mut t = Mock {
                 commands: vec![],
                 fail,
                 reject,
+                fail_recheck,
                 current: Command::Info,
             };
             let result = set_and_check(&mut t, Duration::ZERO);
@@ -366,8 +377,9 @@ mod tests {
                 1
             );
             assert_eq!(t.commands.contains(&Command::Info), !fail);
-            assert_eq!(result.uncertain, fail);
-            if !fail {
+            assert_eq!(result.uncertain, fail || fail_recheck);
+            assert_eq!(result.verified_rejection, reject && !fail_recheck);
+            if !result.uncertain {
                 assert!(result.after.unwrap().manual_us_supported());
             }
         }

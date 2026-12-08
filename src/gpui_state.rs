@@ -324,11 +324,13 @@ impl App {
         thread::spawn(move || {
             let result = if demo {
                 Report {
-                status: Ok(protocol::Status { country: if set_us { "US" } else { "CN" }.into(),
-                    info: if set_us { "[6G Info]\n6G Support (domain:05), due to REGU_RSN_MANUAL" }
-                    else { "[6G Info]\n6G NOT Support\n[Hint] domain (00), country (CN), wwsku rsn REGU_RSN_11D" }.into() }),
-                logs: vec!["演示数据：未调用设备 API。".into()], uncertain: false,
-            }
+                    status: Ok(protocol::Status { country: if set_us { "US" } else { "CN" }.into(),
+                        info: if set_us { "[6G Info]\n6G Support (domain:05), due to REGU_RSN_MANUAL" }
+                        else { "[6G Info]\n6G NOT Support\n[Hint] domain (00), country (CN), wwsku rsn REGU_RSN_11D" }.into() }),
+                    logs: vec!["演示数据：未调用设备 API。".into()],
+                    uncertain: false,
+                    verified_rejection: false,
+                }
             } else {
                 backend::operate(&adapter, set_us)
             };

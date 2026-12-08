@@ -175,6 +175,16 @@ cargo build --release --locked
 
 The output is `target/release/steam-frame-6ghz-tool.exe`.
 
+To run the read-only hardware smoke tests on Windows, build the app and connect a compatible adapter and Steam Frame. Replace the example IPv4 address with the Steam Frame's address.
+
+```powershell
+cargo build --locked
+$env:STEAM_FRAME_TEST_EXE = (Resolve-Path 'target/debug/steam-frame-6ghz-tool.exe').Path
+cargo test --locked readonly_adapter_status -- --ignored --nocapture
+$env:FRAME_TEST_IP = '192.168.1.42'
+cargo test --locked discovers_frame_without_authentication -- --ignored --nocapture
+```
+
 ## Release
 
 Pushing a tag that matches the version in `Cargo.toml` makes GitHub Actions test, build, and publish a Release with a Windows x64 EXE and SHA256 checksum file.
