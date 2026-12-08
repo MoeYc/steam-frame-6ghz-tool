@@ -286,19 +286,20 @@ impl Process {
             let out = read_chunk(&self.stdout, &mut stdout, limits.0)?;
             let err = read_chunk(&self.stderr, &mut stderr, limits.1)?;
             on_output(&stdout, &mut self.input)?;
-            if let Some(code) = code {
-                if out == 0 && err == 0 && self.active()? == 0 {
-                    // The final writers might have exited between the first peek and the job query.
-                    if read_chunk(&self.stdout, &mut stdout, limits.0)? == 0
-                        && read_chunk(&self.stderr, &mut stderr, limits.1)? == 0
-                    {
-                        return Ok(Output {
-                            code,
-                            stdout,
-                            stderr,
-                        });
-                    }
-                }
+            // The final writers might have exited since the initial reads, so recheck the
+            // pipes once the job is empty.
+            if let Some(code) = code
+                && out == 0
+                && err == 0
+                && self.active()? == 0
+                && read_chunk(&self.stdout, &mut stdout, limits.0)? == 0
+                && read_chunk(&self.stderr, &mut stderr, limits.1)? == 0
+            {
+                return Ok(Output {
+                    code,
+                    stdout,
+                    stderr,
+                });
             }
             if out == 0 && err == 0 {
                 thread::sleep(POLL.min(work_until.saturating_duration_since(Instant::now())));
@@ -434,7 +435,6 @@ mod tests {
             Instant::now() + Duration::from_secs(10),
             (32, 16),
         )
-        .ok()
         .expect("capture should finish");
         assert_eq!(output.code, 0);
         assert_eq!(output.stdout, vec![b'o'; 32]);
