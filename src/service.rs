@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use std::{
     ffi::{OsStr, OsString, c_void},
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
         fs::{MetadataExt, OpenOptionsExt},
@@ -31,7 +31,8 @@ use windows_sys::{
             FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
             FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_SHARE_DELETE,
             FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo, FileDispositionInfo,
-            GetFileInformationByHandle, GetFileInformationByHandleEx, SetFileInformationByHandle,
+            GetFileInformationByHandle, GetFileInformationByHandleEx, MOVEFILE_REPLACE_EXISTING,
+            MoveFileExW, SetFileInformationByHandle,
         },
         System::{
             Com::CoTaskMemFree, Services::*, SystemServices::ACCESS_ALLOWED_ACE_TYPE,
@@ -44,10 +45,18 @@ use windows_sys::{
 
 const NAME: windows_sys::core::PCWSTR = w!("SteamFrame6GHzAutoApply");
 const EXE: &str = "steam-frame-6ghz-tool.exe";
+const UPDATE_STAGING: &str = "service-update.tmp";
 const LOG: &str = "auto-apply.log";
 const PAUSED: &str = "auto-apply.paused";
 const LOG_CONFIG: &str = "log-directory.json";
-const INSTALL_FILES: [&str; 5] = [EXE, LOG, "auto-apply.previous.log", PAUSED, LOG_CONFIG];
+const INSTALL_FILES: [&str; 6] = [
+    EXE,
+    UPDATE_STAGING,
+    LOG,
+    "auto-apply.previous.log",
+    PAUSED,
+    LOG_CONFIG,
+];
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
@@ -101,7 +110,7 @@ impl Drop for Sc {
     }
 }
 
-// Serialize changes across GUI sessions, including both halves of reinstall.
+// Serialize service changes across GUI sessions.
 struct InstallLock(HANDLE);
 
 impl InstallLock {
@@ -325,11 +334,7 @@ fn state_with_cache(cache: &mut CopyCache) -> Result<State> {
     };
     let dir = directory()?;
     let enabled = verify_service(&service, &dir)?;
-    let mut status = SERVICE_STATUS::default();
-    check(
-        unsafe { QueryServiceStatus(service.0, &mut status) },
-        "读取服务运行状态",
-    )?;
+    let status = query_service_status(&service)?;
     let running = status.dwCurrentState != SERVICE_STOPPED;
     let current = File::open(std::env::current_exe().map_err(|e| e.to_string())?)
         .map_err(|e| format!("读取当前程序失败：{e}"))?;
@@ -346,20 +351,107 @@ fn state_with_cache(cache: &mut CopyCache) -> Result<State> {
     })
 }
 
-pub fn reinstall() -> Result<String> {
-    let _lock = InstallLock::acquire()?;
-    let current = state()?;
-    if !current.installed {
-        return Err("自动应用未安装".into());
-    }
-    if current.running || current.paused {
+fn query_service_status(service: &Sc) -> Result<SERVICE_STATUS> {
+    let mut status = SERVICE_STATUS::default();
+    check(
+        unsafe { QueryServiceStatus(service.0, &mut status) },
+        "读取服务运行状态",
+    )?;
+    Ok(status)
+}
+
+fn ensure_service_idle(service: &Sc, dir: &Path) -> Result<()> {
+    if query_service_status(service)?.dwCurrentState != SERVICE_STOPPED
+        || dir.join(PAUSED).try_exists()
+            .map_err(|e| describe_error("检查服务暂停状态", e))?
+    {
         return Err("服务正在处理或已暂停；先查看日志并人工复查，暂不更新".into());
     }
-    if !current.needs_update && !current.needs_repair {
+    Ok(())
+}
+
+pub fn update() -> Result<String> {
+    let _lock = InstallLock::acquire()?;
+    let manager = Sc::manager(SC_MANAGER_CONNECT)?;
+    let Some(service) = manager.open(SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | SERVICE_START)?
+    else {
+        return Err("自动应用未安装".into());
+    };
+    let dir = directory()?;
+    let enabled = verify_service(&service, &dir)?;
+    ensure_service_idle(&service, &dir)?;
+    let install_dir = match open_install_directory(&dir, false)? {
+        Some(handle) => handle,
+        None => {
+            secure_directory(&dir)?;
+            open_install_directory(&dir, false)?.ok_or("服务安装目录已不存在，请重试")?
+        }
+    };
+    if !is_owned_install_directory(&install_dir)? {
+        return Err(format!("无法核验服务安装目录归属，已保留：{}", dir.display()));
+    }
+    let target = dir.join(EXE);
+    check_install_file(&target)?;
+    let source = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut current = File::open(&source).map_err(|e| describe_error("读取当前程序", e))?;
+    let (needs_update, needs_repair) = copy_state(File::open(&target), &current, &mut None)?;
+    if !needs_update && !needs_repair {
         return Ok("服务副本已是当前版本，无需更新".into());
     }
-    uninstall_locked(true)?;
-    install_locked().map_err(|e| format!("旧服务已卸载，但重新安装失败：{e}"))
+    current.rewind().map_err(|e| describe_error("读取当前程序", e))?;
+    if !check_install_file(&dir.join(LOG_CONFIG))? {
+        let log_dir = logs::beside(&source)?;
+        logs::Session::new(&log_dir)?.write("修复自动应用服务的日志位置配置")?;
+        let config = serde_json::to_vec(&log_dir).map_err(|e| e.to_string())?;
+        replace_install_file(&dir, LOG_CONFIG, config.as_slice(), || Ok(()))?;
+    }
+    replace_install_file(&dir, EXE, &mut current, || ensure_service_idle(&service, &dir))?;
+    // Keep the existing SCM registration and its trigger. Apply to connected devices too.
+    if enabled && unsafe { StartServiceW(service.0, 0, null()) } == 0
+        && unsafe { GetLastError() } != ERROR_SERVICE_ALREADY_RUNNING
+    {
+        return Err(win_error("服务副本已更新，但本次启动失败"));
+    }
+    Ok("自动应用服务副本已更新，原有配置和日志已保留。".into())
+}
+
+fn replace_install_file(
+    dir: &Path,
+    name: &str,
+    mut source: impl Read,
+    before_replace: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let staged = dir.join(UPDATE_STAGING);
+    if check_install_file(&staged)? {
+        fs::remove_file(&staged).map_err(|e| describe_error("删除上次更新的临时副本", e))?;
+    }
+    let mut copy = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staged)
+        .map_err(|e| describe_error("创建服务更新临时文件", e))?;
+    let written = io::copy(&mut source, &mut copy).and_then(|_| copy.sync_all());
+    drop(copy);
+    let result = written
+        .map_err(|e| describe_error("写入服务更新临时文件", e))
+        .and_then(|()| {
+            before_replace()?;
+            // A same-directory rename keeps the old copy in place if the destination is busy.
+            check(
+                unsafe {
+                    MoveFileExW(
+                        wide(&staged).as_ptr(),
+                        wide(dir.join(name)).as_ptr(),
+                        MOVEFILE_REPLACE_EXISTING,
+                    )
+                },
+                "替换服务安装文件",
+            )
+        });
+    if result.is_err() {
+        let _ = fs::remove_file(&staged);
+    }
+    result
 }
 
 fn clear_empty_install_directory(dir: &Path) -> Result<()> {
@@ -681,6 +773,16 @@ fn unregister_service(service: Sc, dir: &Path) -> Result<()> {
     check(unsafe { DeleteService(service.0) }, "删除自动应用服务")
 }
 
+fn check_install_file(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file()
+            && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("无法检查安装文件 {}：{e}", path.display())),
+        Ok(_) => Err(format!("安装路径不是普通文件，已保留：{}", path.display())),
+    }
+}
+
 fn cleanup_install_directory(dir: &Path) -> Result<bool> {
     let Some(handle) = open_install_directory(dir, true)? else {
         return Ok(false);
@@ -691,12 +793,8 @@ fn cleanup_install_directory(dir: &Path) -> Result<bool> {
 
     for name in INSTALL_FILES {
         let file = dir.join(name);
-        match fs::symlink_metadata(&file) {
-            Ok(metadata) if metadata.is_file()
-                && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(format!("无法检查残留文件 {}：{e}", file.display())),
-            Ok(_) => return Err(format!("残留路径不是普通文件，已保留：{}", file.display())),
+        if !check_install_file(&file)? {
+            continue;
         }
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -1075,6 +1173,31 @@ mod tests {
             &File::open(&current).unwrap(),
             &mut cache,
         ).is_err());
+    }
+    #[test]
+    fn service_copy_can_be_updated_after_a_failed_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(EXE);
+        let staged = dir.path().join(UPDATE_STAGING);
+        let update = || replace_install_file(dir.path(), EXE, b"new".as_slice(), || Ok(()));
+        fs::write(&path, b"old").unwrap();
+        fs::write(&staged, b"interrupted update").unwrap();
+
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+            .unwrap();
+        assert!(update().is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert!(!staged.exists());
+        drop(held);
+
+        update().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        fs::remove_file(&path).unwrap();
+        update().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
     }
     #[test]
     fn access_errors_explain_how_to_restart_as_administrator() {

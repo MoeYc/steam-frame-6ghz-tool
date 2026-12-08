@@ -245,8 +245,8 @@ impl Dashboard {
             MainModal::EnableAuto => (t("开启自动应用？", "Turn on automatic restore?"), t("安装 Windows 服务；需要管理员权限。", "This installs a Windows service and requires administrator access.")),
             MainModal::DisableAuto => (t("关闭自动应用？", "Turn off automatic restore?"), t("卸载服务，保留日志。", "The service will be removed; logs will be kept.")),
             MainModal::CleanupAuto => (t("继续清理服务残留？", "Continue service cleanup?"), t("清理上次留下的安装文件，保留原程序旁的日志。", "Remove leftover installation files and keep the logs beside the app.")),
-            MainModal::UpdateService if self.data.auto_state.is_some_and(|s| s.needs_repair) => (t("修复自动应用服务？", "Repair automatic restore?"), t("服务程序副本缺失。核对服务归属后卸载并重装；不会接管未知文件或解除暂停保护。", "The service executable is missing. The app will verify the service, then remove and reinstall it without adopting unknown files or clearing a safety pause.")),
-            MainModal::UpdateService => (t("更新服务副本？", "Update the background service?"), t("卸载并重新安装服务，保留日志；不会解除暂停保护。", "Reinstall the service without deleting logs or clearing a safety pause.")),
+            MainModal::UpdateService if self.data.auto_state.is_some_and(|s| s.needs_repair) => (t("修复自动应用服务？", "Repair automatic restore?"), t("服务程序副本缺失。核对服务和安装目录归属后补齐副本，保留现有配置和日志。", "The service executable is missing. Restore the copy after verifying the service and its directory, keeping its configuration and logs.")),
+            MainModal::UpdateService => (t("更新服务副本？", "Update the background service?"), t("替换服务程序副本，保留现有配置和日志。", "Replace the service executable while keeping its configuration and logs.")),
             MainModal::UpdateApp => (t("发现新版本", "New version available"), t("打开对应 Release 页面。下载后请自行替换程序。", "Open the Release page. Download and replace the app manually.")),
             MainModal::DisablePower => (t("关闭网卡节能？", "Disable adapter power saving?"), t("仅取消此网卡的“允许计算机关闭此设备以节约电源”。可能增加耗电；需要管理员权限。不修改其他网卡或全局电源计划。", "Turn off ‘Allow the computer to turn off this device to save power’ for this adapter only. This may increase power usage and requires administrator access. Other adapters and the power plan are unchanged.")),
         };

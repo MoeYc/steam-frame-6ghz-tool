@@ -51,7 +51,7 @@ Run the tool and approve the administrator prompt, then click **Enable auto-appl
 - Log files older than 30 days are cleaned up periodically. They do not contain Wi-Fi passwords.
 - An uncertain or interrupted operation pauses auto-apply. A definite failure is logged and is not immediately retried.
 - Removing the service keeps the logs and does not undo the adapter's current US setting.
-- After updating the program, **Update service** appears if the installed service copy differs. Confirming reinstalls it and keeps the logs. It will not reinstall while running or paused.
+- After updating the program, **Update service** appears if the installed service copy differs. Confirming replaces the executable and keeps the service configuration and logs. Updates require the service to be idle and unpaused.
 - Unverified driver versions can still be tried, but may not work.
 
 ## Headset setup

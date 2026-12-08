@@ -43,6 +43,7 @@ const GET_CONFIG: &str = "sudo -S -p '' cat /etc/conf.d/wireless-regdom";
 const WATCH_SCRIPT: &str = include_str!("../assets/frame-regdom-watch.sh");
 const WATCH_UNIT: &str = include_str!("../assets/frame-regdom-watch.service");
 const WATCH_SERVICE: &str = "steam-frame-regdom-watch.service";
+const WATCH_APPLIED: &str = "/var/lib/steam-frame-6ghz-tool/regdom-watch.applied";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Network {
@@ -690,6 +691,9 @@ fn watcher_paths() -> (&'static str, &'static str) {
 }
 fn watcher_content(content: &str) -> String { content.replace("\r\n", "\n") }
 fn watcher_hash(content: &str) -> String { format!("{:x}", Sha256::digest(watcher_content(content).as_bytes())) }
+fn watcher_version() -> String {
+    format!("{}:{}", watcher_hash(WATCH_SCRIPT), watcher_hash(WATCH_UNIT))
+}
 fn watcher_probe() -> String {
     let (script, unit) = watcher_paths();
     format!(r#"set -eu
@@ -708,20 +712,31 @@ if test -e {unit}; then
   test -f {unit}
   tr -d '\r' < {unit} | grep -Fxq '# Managed by Steam Frame 6 GHz Tool. Do not edit in place.' || {{ echo 'Existing watcher service is not managed by this program.' >&2; exit 1; }}
 fi
-if test -e {script} && test -e {unit} && test "$(sha256sum {script} | cut -d ' ' -f1)" = {script_hash} && test "$(sha256sum {unit} | cut -d ' ' -f1)" = {unit_hash} && systemctl is-enabled --quiet {service} && systemctl is-active --quiet {service}; then
+if test ! -L {applied} && test -f {applied} && test "$(cat {applied})" = {version} &&
+  test -e {script} && test -e {unit} && test "$(sha256sum {script} | cut -d ' ' -f1)" = {script_hash} &&
+  test "$(sha256sum {unit} | cut -d ' ' -f1)" = {unit_hash} &&
+  systemctl is-enabled --quiet {service} && systemctl is-active --quiet {service}; then
   printf ready
 else
   printf install
 fi"#,
         script = shell_quote(script), unit = shell_quote(unit),
+        applied = shell_quote(WATCH_APPLIED), version = shell_quote(&watcher_version()),
         script_hash = shell_quote(&watcher_hash(WATCH_SCRIPT)),
         unit_hash = shell_quote(&watcher_hash(WATCH_UNIT)), service = WATCH_SERVICE)
 }
 fn watcher_install() -> String {
     let (script, unit) = watcher_paths();
     format!(r#"set -eu
+test ! -L /var/lib/steam-frame-6ghz-tool
 install -d -m 755 /var/lib/steam-frame-6ghz-tool
 test "$(stat -c %u /var/lib/steam-frame-6ghz-tool)" = 0
+exec 9</var/lib/steam-frame-6ghz-tool
+flock -w 5 -x 9
+state=$(sh -c {probe})
+if test "$state" = ready; then exit 0; fi
+# Invalidate the previous confirmation before making any changes.
+rm -f -- {applied}
 if test ! -e {script} || test "$(sha256sum {script} | cut -d ' ' -f1)" != {script_hash}; then
   if test -e {script}; then
     backup=$(mktemp /var/lib/steam-frame-6ghz-tool/regdom-watch.sh.backup.XXXXXX)
@@ -756,8 +771,16 @@ systemctl restart {service}
 sleep 2
 systemctl is-enabled --quiet {service}
 systemctl is-active --quiet {service}
+# Publish the confirmation only after systemd has restarted and verified the service.
+tmp=$(mktemp /var/lib/steam-frame-6ghz-tool/.regdom-watch.applied.XXXXXX)
+trap 'rm -f -- "$tmp"' EXIT
+printf '%s\n' {version} > "$tmp"
+mv -f -- "$tmp" {applied}
+trap - EXIT
 printf 'Automatic regulatory watcher installed and running.'"#,
         script = shell_quote(script), unit = shell_quote(unit),
+        probe = shell_quote(&watcher_probe()),
+        applied = shell_quote(WATCH_APPLIED), version = shell_quote(&watcher_version()),
         script_content = shell_quote(&watcher_content(WATCH_SCRIPT)), unit_content = shell_quote(&watcher_content(WATCH_UNIT)),
         script_hash = shell_quote(&watcher_hash(WATCH_SCRIPT)),
         unit_hash = shell_quote(&watcher_hash(WATCH_UNIT)), service = WATCH_SERVICE)

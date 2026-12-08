@@ -238,7 +238,7 @@ impl App {
         let (tx, rx) = mpsc::channel();
         self.receiver = Some(rx);
         thread::spawn(move || {
-            let _ = tx.send(Event::AutoApply(service::reinstall(), service::state()));
+            let _ = tx.send(Event::AutoApply(service::update(), service::state()));
         });
     }
     fn check_updates(&mut self, manual: bool) {

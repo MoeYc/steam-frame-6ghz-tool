@@ -24,7 +24,7 @@ reg_state() {
 }
 
 reserve_attempt() (
-  local now stamp last_attempt=0 attempts=0 recent='' tmp="$state_file.tmp"
+  local now stamp oldest_attempt=0 last_attempt=0 attempts=0 recent='' tmp="$state_file.tmp"
   exec 9>"$state_file.lock" || return 3
   flock -x 9 || return 3
   now=$(date +%s) || return 3
@@ -35,35 +35,50 @@ reserve_attempt() (
       if (( now - stamp < 3600 )); then
         recent+="$stamp"$'\n'
         attempts=$((attempts + 1))
-        last_attempt=$stamp
+        if (( oldest_attempt == 0 || stamp < oldest_attempt )); then oldest_attempt=$stamp; fi
+        if (( stamp > last_attempt )); then last_attempt=$stamp; fi
       fi
     done < "$state_file" || return 3
   fi
-  if (( attempts >= 3 )); then return 2; fi
-  if (( now - last_attempt < 5 )); then return 1; fi
+  if (( attempts >= 3 )); then
+    printf '%s\n' "$((oldest_attempt + 3600 - now))"
+    return 2
+  fi
+  if (( now - last_attempt < 5 )); then
+    printf '%s\n' "$((last_attempt + 5 - now))"
+    return 1
+  fi
   # Record the attempt before writing. A restart must also count failed or interrupted writes.
   printf '%s%s\n' "$recent" "$now" > "$tmp" && mv -f -- "$tmp" "$state_file" || return 3
 )
 
 warned=0
+retry_at=0
 repair() {
+  local delay status
   case $(reg_state) in
-    us) return 0 ;;
+    us) retry_at=0; warned=0; return 0 ;;
     mismatch) ;;
-    *) echo 'Could not read both regulatory regions; no write requested.' >&2; return 0 ;;
+    *)
+      if (( retry_at != 0 )); then retry_at=$((SECONDS + 5)); fi
+      echo 'Could not read both regulatory regions; no write requested.' >&2
+      return 0 ;;
   esac
-  if reserve_attempt; then
+  if delay=$(reserve_attempt); then
     warned=0
+    retry_at=$((SECONDS + 5))
   else
-    case $? in
-      1) ;;
-      2)
-        if (( warned == 0 )); then
-          echo 'Region is not US; stopped after three attempts in one hour.' >&2
-          warned=1
-        fi ;;
-      *) echo 'Could not reserve a regulatory write attempt; no write requested.' >&2 ;;
-    esac
+    status=$?
+    if (( status == 1 || status == 2 )); then
+      retry_at=$((SECONDS + delay))
+      if (( status == 2 && warned == 0 )); then
+        echo 'Region is not US; waiting after three attempts in one hour.' >&2
+        warned=1
+      fi
+    else
+      retry_at=0
+      echo 'Could not reserve a regulatory write attempt; no write requested.' >&2
+    fi
     return 0
   fi
   echo 'Regulatory state changed; requesting US.'
@@ -73,7 +88,7 @@ repair() {
   fi
   sleep 1
   case $(reg_state) in
-    us) ;;
+    us) retry_at=0 ;;
     mismatch) echo 'US was requested but global and phy#0 are not both US.' >&2 ;;
     *) echo 'US was requested but the regulatory regions could not be read back.' >&2 ;;
   esac
@@ -88,21 +103,34 @@ done
 if stdbuf -oL iw event -T | {
   repair
   echo 'Monitoring regulatory changes.'
-  # A burst schedules one check, including a trailing check if events stop.
-  # Do not depend on the event text or start subprocesses for the cooldown.
+  # Coalesce event bursts while keeping outstanding repairs scheduled independently.
   next_check=$((SECONDS + 5))
-  while IFS= read -r _; do
-    while (( (remaining = next_check - SECONDS) > 0 )); do
-      if IFS= read -r -t "$remaining" _; then
+  event_pending=0
+  while true; do
+    check_at=$retry_at
+    if (( event_pending && (check_at == 0 || next_check < check_at) )); then
+      check_at=$next_check
+    fi
+    if (( check_at != 0 )); then
+      remaining=$((check_at - SECONDS))
+      if (( remaining <= 0 )); then
+        repair
+        next_check=$((SECONDS + 5))
+        event_pending=0
         continue
-      elif (( $? > 128 || SECONDS >= next_check )); then
-        break # The pending check is due.
-      else
-        break 2 # The event stream closed.
       fi
-    done
-    repair
-    next_check=$((SECONDS + 5))
+      if IFS= read -r -t "$remaining" _; then
+        event_pending=1
+      elif (( $? > 128 || SECONDS >= check_at )); then
+        continue # A scheduled check is due.
+      else
+        break # The event stream closed.
+      fi
+    elif IFS= read -r _; then
+      event_pending=1
+    else
+      break
+    fi
   done
 }; then
   echo 'Regulatory event stream closed unexpectedly.' >&2
