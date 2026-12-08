@@ -10,7 +10,7 @@ use std::{
     fs,
     io::{Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -378,8 +378,8 @@ fn known_hosts_path() -> Result<PathBuf, String> {
         .join("SteamFrame6GHzTool")
         .join("known-hosts.json"))
 }
-fn known_hosts() -> Result<KnownHosts, String> {
-    match fs::read(known_hosts_path()?) {
+fn known_hosts(path: &Path) -> Result<KnownHosts, String> {
+    match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
             if i18n::is_english() {
                 format!("Saved host key record is invalid: {e}")
@@ -395,28 +395,33 @@ fn known_hosts() -> Result<KnownHosts, String> {
         }),
     }
 }
-fn save_host(ip: Ipv4Addr, fingerprint: &str, previous: Option<&str>) -> Result<(), String> {
-    let path = known_hosts_path()?;
-    let mut hosts = known_hosts()?;
-    if !trust_record(&mut hosts, ip, fingerprint, previous)? { return Ok(()); }
-    fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-    fs::write(
-        path,
-        serde_json::to_vec_pretty(&hosts).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| {
-        if i18n::is_english() {
-            format!("Could not save SSH host key: {e}")
-        } else {
-            format!("无法保存 SSH 主机密钥：{e}")
-        }
-    })
+fn save_host(path: &Path, ip: Ipv4Addr, fingerprint: &str, previous: Option<&str>) -> Result<(), String> {
+    let dir = path.parent().unwrap();
+    let save_error = |error: std::io::Error| {
+        format!("{}: {error}", t("无法保存 SSH 主机密钥", "Could not save SSH host key"))
+    };
+    fs::create_dir_all(dir).map_err(save_error)?;
+    // Keep the lock on a separate file so it remains held across the atomic replacement.
+    let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(dir.join("known-hosts.lock")).map_err(save_error)?;
+    lock.lock().map_err(save_error)?;
+    let mut hosts = known_hosts(path)?;
+    if !trust_record(&mut hosts, ip, fingerprint, previous)? {
+        return Ok(());
+    }
+
+    let encoded = serde_json::to_vec_pretty(&hosts).map_err(|e| e.to_string())?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(save_error)?;
+    temp.write_all(&encoded).map_err(save_error)?;
+    temp.as_file().sync_all().map_err(save_error)?;
+    temp.into_temp_path().persist(path).map_err(|e| save_error(e.error))?;
+    Ok(())
 }
 fn trust_record(hosts: &mut KnownHosts, ip: Ipv4Addr, fingerprint: &str, previous: Option<&str>) -> Result<bool, String> {
     if hosts.0.get(&ip.to_string()).map(String::as_str) != previous {
         return Err(t(
-            "保存的 SSH 主机密钥在确认后发生变化；拒绝继续",
-            "Saved SSH host key changed after confirmation; stopped",
+            "保存的 SSH 主机密钥在确认后发生变化；拒绝发送密码",
+            "Saved SSH host key changed after confirmation; password was not sent",
         )
         .into());
     }
@@ -466,7 +471,7 @@ pub struct Probe {
 }
 pub fn probe(ip: Ipv4Addr) -> Result<Probe, String> {
     let (_, fingerprint) = connect(ip)?;
-    let hosts = known_hosts()?;
+    let hosts = known_hosts(&known_hosts_path()?)?;
     Ok(Probe { previous: hosts.0.get(&ip.to_string()).cloned(), fingerprint })
 }
 
@@ -495,7 +500,7 @@ fn authenticate(session: &Session, credentials: &Credentials) -> Result<(), Stri
 
 pub fn headset_service_log(ip: Ipv4Addr, credentials: Credentials) -> Result<String, String> {
     let (session, fingerprint) = connect(ip)?;
-    match known_hosts()?.0.get(&ip.to_string()) {
+    match known_hosts(&known_hosts_path()?)?.0.get(&ip.to_string()) {
         Some(saved) if saved == &fingerprint => {}
         Some(_) => return Err(t("SSH 主机密钥已变化；拒绝发送密码", "SSH host key changed; password was not sent").into()),
         None => return Err(t("请先通过“连接并设置”信任头显，再导出服务日志。", "Trust the headset with Connect and set up before exporting its service log.").into()),
@@ -808,15 +813,7 @@ pub fn execute(ip: Ipv4Addr, expected: &str, previous: Option<&str>, credentials
             )
             .into());
         }
-        let hosts = known_hosts()?;
-        if hosts.0.get(&ip.to_string()).map(String::as_str) != previous {
-            return Err(t(
-                "保存的 SSH 主机密钥在确认后发生变化；拒绝发送密码",
-                "Saved SSH host key changed after confirmation; password was not sent",
-            )
-            .into());
-        }
-        save_host(ip, expected, previous)?;
+        save_host(&known_hosts_path()?, ip, expected, previous)?;
         authenticate(&session, &credentials)?;
 
         log(t("SSH 登录成功；检查环境…", "SSH login succeeded; checking environment…").into());
@@ -857,6 +854,31 @@ mod tests {
         assert_eq!(addresses.iter().copied().collect::<HashSet<_>>().len(), MAX_SCAN_HOSTS);
         assert_eq!(scan_addresses(&[narrow, narrow]), (addresses[..254].to_vec(), false));
     }
+    #[test]
+    fn failed_host_key_replace_keeps_the_previous_record() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known-hosts.json");
+        let ip = Ipv4Addr::new(192, 0, 2, 1);
+        let other = Ipv4Addr::new(192, 0, 2, 2);
+        save_host(&path, ip, "SHA256:old", None).unwrap();
+        save_host(&path, other, "SHA256:other", None).unwrap();
+        let before = fs::read(&path).unwrap();
+        let held = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ)
+            .open(&path).unwrap();
+        assert!(save_host(&path, ip, "SHA256:new", Some("SHA256:old")).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        drop(held);
+
+        save_host(&path, ip, "SHA256:new", Some("SHA256:old")).unwrap();
+        let hosts = known_hosts(&path).unwrap();
+        assert_eq!(hosts.0[&ip.to_string()], "SHA256:new");
+        assert_eq!(hosts.0[&other.to_string()], "SHA256:other");
+    }
+
     #[test]
     fn retrust_replaces_only_the_confirmed_host_key() {
         let ip: Ipv4Addr = "192.0.2.1".parse().unwrap();

@@ -6547,6 +6547,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "ssh2",
+ "tempfile",
  "ureq",
  "windows-sys 0.61.2",
  "winres",

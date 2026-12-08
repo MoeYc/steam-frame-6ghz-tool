@@ -1,6 +1,12 @@
 use crate::{backend::{self, Adapter, Report}, i18n::{self, t}, logs, protocol, service, ui_log::{self, Filter, Level}, updater};
 use std::{fs, io::{BufWriter, Write}, path::PathBuf, sync::mpsc::{self, Receiver}, thread, time::{Duration, Instant}};
 
+enum AutoAction {
+    Install,
+    Uninstall,
+    Cleanup,
+}
+
 enum Event {
     Devices(
         protocol::Result<Vec<Adapter>>,
@@ -183,22 +189,16 @@ impl App {
         self.service_revision = None;
         self.next_service_refresh = Instant::now();
     }
-    fn set_auto(&mut self, install: bool) {
+    fn set_auto(&mut self, action: AutoAction) {
         if self.receiver.is_some() {
             return;
         }
         self.confirm_auto = None;
         self.reset_service_snapshot();
-        self.busy_status(if install {
-            t(
-                "正在安装自动应用服务…",
-                "Installing the auto-apply service…",
-            )
-        } else {
-            t(
-                "正在停止并卸载服务，请稍候…",
-                "Stopping and removing the service…",
-            )
+        self.busy_status(match action {
+            AutoAction::Install => t("正在安装自动应用服务…", "Installing the auto-apply service…"),
+            AutoAction::Uninstall => t("正在停止并卸载服务，请稍候…", "Stopping and removing the service…"),
+            AutoAction::Cleanup => t("正在清理服务残留…", "Removing leftover service files…"),
         });
         self.record(&self.status.clone());
         let (tx, rx) = mpsc::channel();
@@ -206,6 +206,7 @@ impl App {
         let demo = self.demo;
         thread::spawn(move || {
             if demo {
+                let install = matches!(action, AutoAction::Install);
                 let _ = tx.send(Event::AutoApply(
                     Ok(t("演示模式：未修改系统。", "Demo mode: no system changes.").into()),
                     Ok(service::State {
@@ -216,10 +217,10 @@ impl App {
                 ));
                 return;
             }
-            let result = if install {
-                service::install()
-            } else {
-                service::uninstall()
+            let result = match action {
+                AutoAction::Install => service::install(),
+                AutoAction::Uninstall => service::uninstall(),
+                AutoAction::Cleanup => service::cleanup_pending_uninstall(),
             };
             let _ = tx.send(Event::AutoApply(result, service::state()));
         });

@@ -7,7 +7,7 @@ use std::{
     io::{self, Read, Write},
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
-        fs::MetadataExt,
+        fs::{MetadataExt, OpenOptionsExt},
         io::AsRawHandle,
     },
     path::{Path, PathBuf},
@@ -20,13 +20,23 @@ use windows_sys::{
     Win32::{
         Foundation::*,
         NetworkManagement::Ndis::GUID_NDIS_LAN_CLASS,
-        Security::{Authorization::*, SECURITY_ATTRIBUTES},
-        Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT,
-            FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandle,
-            GetFileInformationByHandleEx,
+        Security::{
+            ACCESS_ALLOWED_ACE, ACE_HEADER, Authorization::*, DACL_SECURITY_INFORMATION, GetAce,
+            GetSecurityDescriptorControl, IsWellKnownSid, OWNER_SECURITY_INFORMATION,
+            PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, WinBuiltinAdministratorsSid,
+            WinBuiltinUsersSid, WinLocalSystemSid,
         },
-        System::{Com::CoTaskMemFree, Services::*},
+        Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, DELETE, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo, FileDispositionInfo,
+            GetFileInformationByHandle, GetFileInformationByHandleEx, SetFileInformationByHandle,
+        },
+        System::{
+            Com::CoTaskMemFree, Services::*, SystemServices::ACCESS_ALLOWED_ACE_TYPE,
+            Threading::{CreateMutexW, ReleaseMutex},
+        },
         UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath},
     },
     core::w,
@@ -37,6 +47,7 @@ const EXE: &str = "steam-frame-6ghz-tool.exe";
 const LOG: &str = "auto-apply.log";
 const PAUSED: &str = "auto-apply.paused";
 const LOG_CONFIG: &str = "log-directory.json";
+const INSTALL_FILES: [&str; 5] = [EXE, LOG, "auto-apply.previous.log", PAUSED, LOG_CONFIG];
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
@@ -86,6 +97,32 @@ impl Drop for Sc {
     fn drop(&mut self) {
         unsafe {
             CloseServiceHandle(self.0);
+        }
+    }
+}
+
+// Serialize changes across GUI sessions, including both halves of reinstall.
+struct InstallLock(HANDLE);
+
+impl InstallLock {
+    fn acquire() -> Result<Self> {
+        let handle = unsafe { CreateMutexW(null(), 1, w!("Global\\SteamFrame6GHzToolInstallV1")) };
+        if handle.is_null() {
+            return Err(win_error("锁定服务安装"));
+        }
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            unsafe { CloseHandle(handle) };
+            return Err("另一窗口正在修改自动应用服务，请稍后重试".into());
+        }
+        Ok(Self(handle))
+    }
+}
+
+impl Drop for InstallLock {
+    fn drop(&mut self) {
+        unsafe {
+            ReleaseMutex(self.0);
+            CloseHandle(self.0);
         }
     }
 }
@@ -178,6 +215,7 @@ pub struct State {
     pub exit_code: u32,
     pub needs_update: bool,
     pub needs_repair: bool,
+    pub needs_cleanup: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct BinaryStamp {
@@ -279,7 +317,11 @@ fn state_with_cache(cache: &mut CopyCache) -> Result<State> {
     let manager = Sc::manager(SC_MANAGER_CONNECT)?;
     let Some(service) = manager.open(SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS)? else {
         *cache = None;
-        return Ok(State::default());
+        let needs_cleanup = match open_install_directory(&directory()?, false)? {
+            Some(dir) => is_owned_install_directory(&dir)?,
+            None => false,
+        };
+        return Ok(State { needs_cleanup, ..State::default() });
     };
     let dir = directory()?;
     let enabled = verify_service(&service, &dir)?;
@@ -300,10 +342,12 @@ fn state_with_cache(cache: &mut CopyCache) -> Result<State> {
         exit_code: status.dwWin32ExitCode,
         needs_update,
         needs_repair,
+        needs_cleanup: false,
     })
 }
 
 pub fn reinstall() -> Result<String> {
+    let _lock = InstallLock::acquire()?;
     let current = state()?;
     if !current.installed {
         return Err("自动应用未安装".into());
@@ -314,8 +358,8 @@ pub fn reinstall() -> Result<String> {
     if !current.needs_update && !current.needs_repair {
         return Ok("服务副本已是当前版本，无需更新".into());
     }
-    uninstall()?;
-    install().map_err(|e| format!("旧服务已卸载，但重新安装失败：{e}"))
+    uninstall_locked(true)?;
+    install_locked().map_err(|e| format!("旧服务已卸载，但重新安装失败：{e}"))
 }
 
 fn clear_empty_install_directory(dir: &Path) -> Result<()> {
@@ -332,16 +376,95 @@ fn clear_empty_install_directory(dir: &Path) -> Result<()> {
     }
 }
 
+struct SecurityDescriptor(PSECURITY_DESCRIPTOR);
+
+impl Drop for SecurityDescriptor {
+    fn drop(&mut self) {
+        unsafe { LocalFree(self.0) };
+    }
+}
+
+fn open_install_directory(dir: &Path, cleanup: bool) -> Result<Option<File>> {
+    // During cleanup, keep the validated directory pinned and open it for deletion by handle.
+    let (access, share) = if cleanup {
+        (FILE_GENERIC_READ | DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE)
+    } else {
+        (FILE_GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+    };
+    match OpenOptions::new()
+        .access_mode(access)
+        .share_mode(share)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(dir)
+    {
+        Ok(handle) => Ok(Some(handle)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(describe_error("打开服务安装目录", e)),
+    }
+}
+
+fn is_owned_install_directory(dir: &File) -> Result<bool> {
+    let metadata = dir.metadata().map_err(|e| describe_error("读取服务安装目录属性", e))?;
+    if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Ok(false);
+    }
+    let mut descriptor = SecurityDescriptor(null_mut());
+    let mut owner = null_mut();
+    let mut acl = null_mut();
+    let code = unsafe {
+        GetSecurityInfo(
+            dir.as_raw_handle(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner, null_mut(), &mut acl, null_mut(), &mut descriptor.0,
+        )
+    };
+    if code != ERROR_SUCCESS {
+        return Err(describe_error("读取服务安装目录权限", io::Error::from_raw_os_error(code as i32)));
+    }
+    let mut control = 0;
+    let mut revision = 0;
+    check(
+        unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) },
+        "核验服务安装目录权限",
+    )?;
+    if owner.is_null() || acl.is_null() || control & SE_DACL_PROTECTED == 0
+        || unsafe { IsWellKnownSid(owner, WinBuiltinAdministratorsSid) } == 0
+    {
+        return Ok(false);
+    }
+
+    // Match the principals in the installer's protected DACL. Windows may map generic
+    // access bits to file rights, so accept both forms of the read/execute permissions.
+    let read_execute = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | GENERIC_READ | GENERIC_EXECUTE;
+    for index in 0..unsafe { (*acl).AceCount } {
+        let mut entry = null_mut();
+        check(unsafe { GetAce(acl, index.into(), &mut entry) }, "核验安装目录访问权限")?;
+        let header = unsafe { &*entry.cast::<ACE_HEADER>() };
+        if u32::from(header.AceType) != ACCESS_ALLOWED_ACE_TYPE {
+            return Ok(false);
+        }
+        let ace = unsafe { &*entry.cast::<ACCESS_ALLOWED_ACE>() };
+        let sid = (&raw const ace.SidStart).cast_mut().cast();
+        if unsafe { IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
+            || IsWellKnownSid(sid, WinLocalSystemSid) != 0
+            || IsWellKnownSid(sid, WinBuiltinUsersSid) != 0 && ace.Mask & !read_execute == 0
+        } {
+            continue;
+        }
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 fn secure_directory(dir: &Path) -> Result<()> {
     // Created atomically with a protected DACL. Never adopt an existing directory,
     // junction or user-controlled executable for a LocalSystem service.
-    let mut descriptor = null_mut();
+    let mut descriptor = SecurityDescriptor(null_mut());
     check(
         unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 w!("O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)"),
                 SDDL_REVISION_1,
-                &mut descriptor,
+                &mut descriptor.0,
                 null_mut(),
             )
         },
@@ -349,17 +472,13 @@ fn secure_directory(dir: &Path) -> Result<()> {
     )?;
     let attributes = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: descriptor,
+        lpSecurityDescriptor: descriptor.0,
         bInheritHandle: 0,
     };
-    let result = check(
+    check(
         unsafe { CreateDirectoryW(wide(dir).as_ptr(), &attributes) },
         "创建受保护目录（已有目录不会覆盖）",
-    );
-    unsafe {
-        LocalFree(descriptor);
-    }
-    result
+    )
 }
 
 fn set_trigger(service: &Sc) -> Result<()> {
@@ -395,6 +514,11 @@ fn set_trigger(service: &Sc) -> Result<()> {
 }
 
 pub fn install() -> Result<String> {
+    let _lock = InstallLock::acquire()?;
+    install_locked()
+}
+
+fn install_locked() -> Result<String> {
     let manager = Sc::manager(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)?;
     if manager.open(SERVICE_QUERY_CONFIG)?.is_some() {
         return Err("自动应用服务已存在；更新或解除暂停请先卸载再开启".into());
@@ -480,12 +604,36 @@ pub fn install() -> Result<String> {
 }
 
 pub fn uninstall() -> Result<String> {
+    let _lock = InstallLock::acquire()?;
+    uninstall_locked(true)
+}
+
+pub fn cleanup_pending_uninstall() -> Result<String> {
+    let _lock = InstallLock::acquire()?;
+    uninstall_locked(false)
+}
+
+fn uninstall_locked(remove_registered: bool) -> Result<String> {
     let manager = Sc::manager(SC_MANAGER_CONNECT)?;
     let dir = directory()?;
-    let Some(service) = manager.open(SERVICE_ALL_ACCESS)? else {
-        return Ok("自动应用未安装".into());
-    };
-    verify_service(&service, &dir)?;
+    let access = if remove_registered { SERVICE_ALL_ACCESS } else { SERVICE_QUERY_CONFIG };
+    let service = manager.open(access)?;
+    let was_installed = service.is_some();
+    if let Some(service) = service {
+        if !remove_registered {
+            return Err("自动应用服务已重新安装，请刷新后重试".into());
+        }
+        unregister_service(service, &dir)?;
+    }
+    if cleanup_install_directory(&dir)? || was_installed {
+        Ok("自动应用已关闭并卸载；原程序旁的 logs 目录保留。不会撤销适配器当前的运行时设置。".into())
+    } else {
+        Ok("自动应用未安装".into())
+    }
+}
+
+fn unregister_service(service: Sc, dir: &Path) -> Result<()> {
+    verify_service(&service, dir)?;
     check(
         unsafe {
             ChangeServiceConfigW(
@@ -530,32 +678,47 @@ pub fn uninstall() -> Result<String> {
             thread::sleep(Duration::from_millis(200));
         }
     }
-    check(unsafe { DeleteService(service.0) }, "删除自动应用服务")?;
-    drop(service);
-    // Do not recursively delete anything, or follow a replaced installation junction.
-    if let Ok(metadata) = fs::symlink_metadata(&dir) {
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err("服务已移除，但安装目录为链接；未删除文件".into());
+    check(unsafe { DeleteService(service.0) }, "删除自动应用服务")
+}
+
+fn cleanup_install_directory(dir: &Path) -> Result<bool> {
+    let Some(handle) = open_install_directory(dir, true)? else {
+        return Ok(false);
+    };
+    if !is_owned_install_directory(&handle)? {
+        return Err(format!("无法核验服务安装目录归属，已保留：{}", dir.display()));
+    }
+
+    for name in INSTALL_FILES {
+        let file = dir.join(name);
+        match fs::symlink_metadata(&file) {
+            Ok(metadata) if metadata.is_file()
+                && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("无法检查残留文件 {}：{e}", file.display())),
+            Ok(_) => return Err(format!("残留路径不是普通文件，已保留：{}", file.display())),
         }
-        for name in [EXE, LOG, "auto-apply.previous.log", PAUSED, LOG_CONFIG] {
-            let file = dir.join(name);
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                match fs::remove_file(&file) {
-                    Ok(()) => break,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-                    Err(_) if Instant::now() < deadline => {
-                        thread::sleep(Duration::from_millis(200))
-                    }
-                    Err(e) => {
-                        return Err(format!("服务已移除；文件 {} 未能删除：{e}", file.display()));
-                    }
-                }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match fs::remove_file(&file) {
+                Ok(()) => break,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(200)),
+                Err(e) => return Err(format!("未能删除残留文件 {}，可重试清理：{e}", file.display())),
             }
         }
-        fs::remove_dir(&dir).map_err(|e| format!("服务已移除，目录保留：{e}"))?;
     }
-    Ok("自动应用已关闭并卸载；原程序旁的 logs 目录保留。不会撤销适配器当前的运行时设置。".into())
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    check(
+        unsafe {
+            SetFileInformationByHandle(
+                handle.as_raw_handle(), FileDispositionInfo,
+                (&raw const disposition).cast(), size_of_val(&disposition) as u32,
+            )
+        },
+        "删除空的服务安装目录",
+    )?;
+    Ok(true)
 }
 
 fn log(run: &Run, text: &str) -> Result<()> {
@@ -972,6 +1135,37 @@ mod tests {
         clear_empty_install_directory(&install).unwrap();
         assert!(!install.exists());
     }
+    #[test]
+    fn cleanup_refuses_an_unverified_directory_with_a_known_filename() {
+        let parent = tempfile::tempdir().unwrap();
+        let install = parent.path().join("install");
+        fs::create_dir(&install).unwrap();
+        fs::write(install.join(EXE), b"keep").unwrap();
+        assert!(cleanup_install_directory(&install).is_err());
+        assert_eq!(fs::read(install.join(EXE)).unwrap(), b"keep");
+        assert!(!cleanup_install_directory(&parent.path().join("missing")).unwrap());
+    }
+
+    #[test]
+    #[ignore = "Requires an elevated Windows process to set the directory owner"]
+    fn cleanup_resumes_when_only_some_install_files_remain() {
+        let parent = tempfile::tempdir().unwrap();
+        let install = parent.path().join("install");
+        secure_directory(&install).unwrap();
+        fs::write(install.join(LOG_CONFIG), b"config").unwrap();
+        fs::write(install.join("unrelated"), b"keep").unwrap();
+
+        assert!(cleanup_install_directory(&install).is_err());
+        assert!(!install.join(LOG_CONFIG).exists());
+        assert_eq!(fs::read(install.join("unrelated")).unwrap(), b"keep");
+        assert!(is_owned_install_directory(&open_install_directory(&install, false)
+            .unwrap().unwrap()).unwrap());
+
+        fs::remove_file(install.join("unrelated")).unwrap();
+        assert!(cleanup_install_directory(&install).unwrap());
+        assert!(!cleanup_install_directory(&install).unwrap());
+    }
+
     fn report(uncertain: bool) -> backend::Report {
         backend::Report {
             status: if uncertain {
