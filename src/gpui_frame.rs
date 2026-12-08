@@ -20,6 +20,7 @@ enum Event {
 }
 pub struct FrameUi {
     scan: Option<Scan>,
+    rescan_pending: bool,
     networks: Vec<Network>,
     large_scan: bool,
     candidates: Vec<Candidate>,
@@ -41,15 +42,13 @@ pub struct FrameUi {
 impl Drop for FrameUi {
     fn drop(&mut self) {
         self.password.zeroize();
-        if let Some(scan) = &self.scan {
-            scan.cancel.store(true, Ordering::Relaxed);
-        }
     }
 }
 impl FrameUi {
     pub fn new(demo: bool) -> Self {
         let mut this = Self {
             scan: None,
+            rescan_pending: false,
             networks: vec![],
             large_scan: false,
             candidates: vec![],
@@ -82,8 +81,9 @@ impl FrameUi {
     fn scan(&mut self) {
         if let Some(old) = &self.scan {
             old.cancel.store(true, Ordering::Relaxed);
+            self.rescan_pending = true;
+            return;
         }
-        self.scan = None;
         self.candidates.clear();
         self.large_scan = false;
         self.status_error = false;
@@ -98,13 +98,9 @@ impl FrameUi {
             Ok(nets) => {
                 let count: u64 = nets.iter().map(|n| n.host_count()).sum();
                 self.networks = nets;
-                if count > 4096 {
+                if count > frame::MAX_SCAN_HOSTS as u64 {
                     self.large_scan = true;
-                    self.status = if i18n::is_english() {
-                        format!("This subnet has {count} addresses. Scanning may take a while.")
-                    } else {
-                        format!("当前网段包含 {count} 个地址，扫描可能较慢。请选择是否继续。")
-                    };
+                    self.set_large_scan_status();
                 } else {
                     self.start_scan();
                 }
@@ -118,11 +114,33 @@ impl FrameUi {
             }
         }
     }
+    fn set_large_scan_status(&mut self) {
+        let limit = frame::MAX_SCAN_HOSTS;
+        self.status = if i18n::is_english() {
+            format!("Large network. The scan checks up to {limit} addresses, starting near your local IP. You can also enter the Frame IP manually.")
+        } else {
+            format!("网段较大。扫描从本机 IP 附近开始，最多探测 {limit} 个地址。也可手动输入 Frame IP。")
+        };
+    }
     fn start_scan(&mut self) {
+        if self.scan.is_some() {
+            return;
+        }
         self.large_scan = false;
         self.status_error = false;
-        self.scan = Some(frame::start_scan(self.networks.clone()));
-        self.status.clear();
+        match frame::start_scan(self.networks.clone()) {
+            Ok(scan) => {
+                self.scan = Some(scan);
+                self.status.clear();
+            }
+            Err(error) => self.error(error),
+        }
+    }
+    fn cancel_scan(&mut self) {
+        self.rescan_pending = false;
+        if let Some(scan) = &self.scan {
+            scan.cancel.store(true, Ordering::Relaxed);
+        }
     }
     fn relocalize_status(&mut self) {
         self.status = if self.demo {
@@ -130,9 +148,8 @@ impl FrameUi {
         } else if self.scan.is_some() {
             String::new()
         } else if self.large_scan {
-            let count: u64 = self.networks.iter().map(|n| n.host_count()).sum();
-            if i18n::is_english() { format!("This network has {count} addresses. Scanning may take a while.") }
-            else { format!("当前网段包含 {count} 个地址，扫描可能较慢。请选择是否继续。") }
+            self.set_large_scan_status();
+            return;
         } else if self.preview.is_some() {
             t("请核对并信任主机指纹。", "Verify and trust the host fingerprint.").into()
         } else if self.receiver.is_some() {
@@ -143,6 +160,7 @@ impl FrameUi {
     }
     fn poll(&mut self) {
         if let Some(scan) = &self.scan {
+            let done = scan.done.load(Ordering::Acquire);
             while let Ok(item) = scan.results.try_recv() {
                 if let Some(old) = self.candidates.iter_mut().find(|old| old.ip == item.ip) {
                     old.ssh_open |= item.ssh_open;
@@ -150,20 +168,23 @@ impl FrameUi {
                     self.candidates.push(item);
                 }
             }
-            if scan.done.load(Ordering::Acquire) {
+            if done {
                 let summary = if scan.cancel.load(Ordering::Relaxed) {
-                    t(
-                        "扫描已取消，可手动输入 IP。",
-                        "Scan cancelled. Enter an IP manually.",
-                    )
-                    .into()
+                    t("扫描已取消，可手动输入 IP。", "Scan cancelled. Enter an IP manually.")
+                } else if scan.timed_out.load(Ordering::Relaxed) {
+                    t("扫描已达到时间上限，可手动输入 IP。", "Scan time limit reached. Enter an IP manually.")
+                } else if scan.truncated {
+                    t("扫描已达到地址上限，可手动输入 IP。", "Scan address limit reached. Enter an IP manually.")
                 } else {
-                    String::new()
+                    ""
                 };
                 if self.receiver.is_none() && self.lines.is_empty() {
-                    self.status = summary;
+                    self.status = summary.into();
                 }
                 self.scan = None;
+                if std::mem::take(&mut self.rescan_pending) {
+                    self.scan();
+                }
             }
         }
         loop { match self.receiver.as_ref().map(|rx| rx.try_recv()) {

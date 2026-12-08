@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use std::{
     ffi::{OsStr, OsString, c_void},
     fs::{self, OpenOptions},
-    io::Write,
+    io::{self, Write},
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
         fs::MetadataExt,
@@ -521,6 +521,12 @@ impl Control {
             NO_ERROR
         }
     }
+    fn authorize_commit(&self, submit: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
+        if self.stop {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "已收到服务停止请求"));
+        }
+        submit()
+    }
     fn finish_unless_pending(&mut self) -> bool {
         if self.pending && !self.stop {
             self.pending = false;
@@ -554,6 +560,10 @@ unsafe extern "system" fn handler(code: u32, _: u32, _: *mut c_void, _: *mut c_v
 fn stopping() -> bool {
     CONTROL.lock().map_or(true, |s| s.stop)
 }
+fn authorize_commit(submit: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
+    // Serialize STOP with granting the one-byte permit, never with the driver call.
+    CONTROL.lock().map_err(|_| io::Error::other("服务控制锁不可用"))?.authorize_commit(submit)
+}
 fn delay(duration: Duration) -> bool {
     let end = Instant::now() + duration;
     while Instant::now() < end {
@@ -578,9 +588,13 @@ fn apply_batch(dir: &Run) -> Result<()> {
         if !delay(Duration::from_secs(2)) {
             return Ok(());
         }
-        match backend::enumerate() {
+        if Instant::now() >= deadline {
+            return Err("等待适配器就绪超时；未发送设置".into());
+        }
+        match backend::enumerate_until(deadline.min(Instant::now() + Duration::from_secs(24)), stopping) {
             Ok(items) if !items.is_empty() => break items,
             Ok(_) => {}
+            Err(_) if stopping() => return Ok(()),
             Err(e) => log(dir, &format!("等待无线接口：{e}"))?,
         }
         if Instant::now() >= deadline {
@@ -600,8 +614,13 @@ fn apply_batch(dir: &Run) -> Result<()> {
         }
         log(dir, &format!("自动检查 {} / {}", adapter.id, adapter.pnp))?;
         while !stopping() {
-            if attempt_once(dir, || backend::try_auto_operate(&adapter))? {
-                break;
+            match attempt_once(dir, || {
+                Ok(backend::try_auto_operate(&adapter, stopping, authorize_commit))
+            }) {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(_) if stopping() && !dir.state_dir.join(PAUSED).exists() => return Ok(()),
+                Err(e) => return Err(e),
             }
             log(dir, "另一实例正在操作；仅等待互斥锁，尚未访问设备")?;
             if Instant::now() >= deadline {
@@ -712,6 +731,20 @@ pub fn dispatch() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stop_during_baseline_denies_the_write_permit() {
+        let mut control = Control::default();
+        let mut submissions = 0;
+        let mut submit = || {
+            submissions += 1;
+            Ok(())
+        };
+        control.stop = true;
+        assert_eq!(control.authorize_commit(&mut submit).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        control.stop = false;
+        control.authorize_commit(&mut submit).unwrap();
+        assert_eq!(submissions, 1);
+    }
     #[test]
     fn service_copy_mismatch_is_detected() {
         assert!(!different_binary(b"same", b"same"));

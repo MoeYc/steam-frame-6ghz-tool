@@ -154,7 +154,7 @@ fn diagnostic(t: &mut impl Transport, command: Command, delay: Duration) -> Resu
     Err("输出超过限制；没有重发".into())
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct Status {
     pub country: String,
     pub info: String,

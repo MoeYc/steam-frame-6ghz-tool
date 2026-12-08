@@ -494,10 +494,11 @@ impl App {
                             Err(e) => {
                                 self.device_status = None;
                                 self.failure(
-                                    t(
-                                        "设备操作未成功，请查看日志。",
-                                        "Adapter operation failed. See the log.",
-                                    ),
+                                    if self.uncertain {
+                                        t("设备结果待确认，请刷新设备复查。", "Adapter result unconfirmed. Refresh devices to verify.")
+                                    } else {
+                                        t("设备操作未成功，请查看日志。", "Adapter operation failed. See the log.")
+                                    },
                                     e,
                                     false,
                                 );
@@ -669,7 +670,6 @@ fn status_summary(status: &protocol::Status) -> String {
 }
 fn demo_adapter() -> Adapter {
     Adapter {
-        guid: windows_sys::core::GUID::from_u128(0),
         id: "DEMO-ONLY-NOT-A-REAL-INTERFACE".into(),
         name: "Valve USB Adapter（模拟）".into(),
         pnp: "DEMO — 不访问硬件".into(),

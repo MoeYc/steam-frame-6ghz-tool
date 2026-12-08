@@ -1,14 +1,12 @@
 use crate::protocol::{self, Command, Result, Status, Transport};
-use serde::Deserialize;
+use crate::windows_process::{self, Process};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::Read,
-    os::windows::process::CommandExt,
+    io::{self, Read, Write},
     path::PathBuf,
-    process::{Command as Process, Stdio},
     ptr::{null, null_mut},
-    thread,
     time::{Duration, Instant},
 };
 use windows_sys::{
@@ -94,9 +92,8 @@ impl Drop for Wlan {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Adapter {
-    pub guid: GUID,
     pub id: String,
     pub name: String,
     pub pnp: String,
@@ -125,64 +122,23 @@ struct Inventory {
 fn inventory() -> Result<Vec<Inventory>> {
     // Fixed read-only CIM query; no user input or shell interpolation.
     let script = r#"$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); $driver=Get-CimInstance Win32_SystemDriver -Filter "Name='rtwlanuval'"; $items=@(Get-CimInstance Win32_NetworkAdapter | Where-Object { $_.GUID } | Select-Object GUID,PNPDeviceID,ServiceName,@{Name='DriverPath';Expression={$driver.PathName}}); ConvertTo-Json -InputObject $items -Compress"#;
-    let mut child = Process::new(system_dir()?.join("WindowsPowerShell/v1.0/powershell.exe"))
-        .args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            script,
-        ])
-        .creation_flags(0x08000000)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    // Drain both pipes while waiting, with a fixed memory bound and 20s deadline.
-    let stdout = child.stdout.take().ok_or("缺少 stdout")?;
-    let stderr = child.stderr.take().ok_or("缺少 stderr")?;
-    let out = thread::spawn(move || {
-        let mut b = Vec::new();
-        stdout.take(1_048_577).read_to_end(&mut b).map(|_| b)
-    });
-    let err = thread::spawn(move || {
-        let mut b = Vec::new();
-        stderr.take(65_537).read_to_end(&mut b).map(|_| b)
-    });
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break Ok(s),
-            Ok(None) if start.elapsed() < Duration::from_secs(20) => {
-                thread::sleep(Duration::from_millis(50))
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break Err("设备清单查询失败或超过 20 秒".to_string());
-            }
-        }
-    };
-    let output = out
-        .join()
-        .map_err(|_| "清单读取线程失败")?
-        .map_err(|e| e.to_string())?;
-    let error = err
-        .join()
-        .map_err(|_| "错误读取线程失败")?
-        .map_err(|e| e.to_string())?;
-    let status = status?;
-    if !status.success() {
+    let output = windows_process::powershell(
+        script,
+        &[],
+        Instant::now() + Duration::from_secs(20),
+        (1_048_577, 65_536),
+    )
+    .map_err(|e| format!("设备清单查询失败：{e}"))?;
+    if output.code != 0 {
         return Err(format!(
             "CIM 清单查询失败：{}",
-            String::from_utf8_lossy(&error)
+            String::from_utf8_lossy(&output.stderr)
         ));
     }
-    if output.len() > 1_048_576 {
+    if output.stdout.len() > 1_048_576 {
         return Err("清单超过大小限制".into());
     }
-    serde_json::from_slice(&output).map_err(|e| format!("设备清单 JSON 错误：{e}"))
+    serde_json::from_slice(&output.stdout).map_err(|e| format!("设备清单 JSON 错误：{e}"))
 }
 
 fn steam_frame_hardware(pnp: &str) -> bool {
@@ -220,7 +176,7 @@ fn driver_compatibility(
     }
 }
 
-pub fn enumerate() -> Result<Vec<Adapter>> {
+fn enumerate_local() -> Result<Vec<(Adapter, GUID)>> {
     let device_info = inventory().map_err(|e| format!("无法识别 Steam Frame 适配器：{e}"))?;
     let hash = system_dir()
         .and_then(|p| fs::read(p.join("drivers/rtwlanuval.sys")).map_err(|e| e.to_string()))
@@ -288,26 +244,24 @@ pub fn enumerate() -> Result<Vec<Adapter>> {
             .iter()
             .position(|c| *c == 0)
             .unwrap_or(256);
-        result.push(Adapter {
-            guid: entry.InterfaceGuid,
-            id,
-            name: String::from_utf16_lossy(&entry.strInterfaceDescription[..len]),
-            pnp,
-            service,
-            compatibility,
-            unverified_driver: hash.as_ref().is_ok_and(|h| h != protocol::DRIVER_HASH),
-        });
+        result.push((
+            Adapter {
+                id,
+                name: String::from_utf16_lossy(&entry.strInterfaceDescription[..len]),
+                pnp,
+                service,
+                compatibility,
+                unverified_driver: hash.as_ref().is_ok_and(|h| h != protocol::DRIVER_HASH),
+            },
+            entry.InterfaceGuid,
+        ));
     }
-    result.sort_by_key(|a| (!a.supported(), a.name.clone(), a.id.clone()));
+    result.sort_by_key(|(a, _)| (!a.supported(), a.name.clone(), a.id.clone()));
     Ok(result)
 }
 
 struct DiagnosticLock(HANDLE);
 impl DiagnosticLock {
-    fn acquire() -> Result<Self> {
-        Self::try_acquire()?
-            .ok_or_else(|| "另一实例正在操作。请关闭其他诊断工具，稍后重试查看状态。".into())
-    }
     fn try_acquire() -> Result<Option<Self>> {
         // ponytail: one system-wide mutex because this driver uses shared buffers.
         let name: Vec<u16> = "Global\\SteamFrameLabOriginalDriverDiagnosticV1\0"
@@ -344,6 +298,21 @@ impl Transport for Driver {
         let request = protocol::packet(command);
         let mut response = request.clone();
         let mut returned = 0;
+        if command == Command::ManualUs {
+            // This runs after the protocol reads the last completion flag, immediately before IHV.
+            let mut stdout = io::stdout().lock();
+            stdout
+                .write_all(READY)
+                .and_then(|_| stdout.flush())
+                .map_err(|e| e.to_string())?;
+            let mut permit = [0];
+            io::stdin()
+                .read_exact(&mut permit)
+                .map_err(|e| e.to_string())?;
+            if permit != [1] {
+                return Err("未取得写入许可".into());
+            }
+        }
         let code = unsafe {
             WlanIhvControl(
                 self.wlan.0,
@@ -372,18 +341,158 @@ impl Transport for Driver {
     }
 }
 
+const READY: &[u8] = b"ready-to-write\n";
+const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
+
+#[derive(Deserialize, Serialize)]
 pub struct Report {
     pub status: Result<Status>,
     pub logs: Vec<String>,
     pub uncertain: bool,
 }
+impl Report {
+    fn failure(error: String, uncertain: bool) -> Self {
+        Self {
+            logs: vec![format!("[ERROR] {error}")],
+            status: Err(error),
+            uncertain,
+        }
+    }
+}
+
+pub fn enumerate() -> Result<Vec<Adapter>> {
+    enumerate_until(Instant::now() + Duration::from_secs(24), || false)
+}
+
+pub(crate) fn enumerate_until(
+    deadline: Instant,
+    stopping: impl Fn() -> bool,
+) -> Result<Vec<Adapter>> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let output = Process::spawn(&exe, &["--driver-worker", "enumerate"], &[], false)
+        .and_then(|process| process.wait(deadline, (OUTPUT_LIMIT, 4096), stopping, |_, _| Ok(())))
+        .map_err(|e| format!("设备枚举未完成：{e}"))?;
+    decode_worker_output::<Result<Vec<Adapter>>>(&output)?
+}
+
 pub fn operate(selected: &Adapter, set_us: bool) -> Report {
-    operate_locked(selected, set_us, false, DiagnosticLock::acquire())
+    supervise(
+        selected,
+        if set_us { "manual" } else { "status" },
+        || false,
+        |submit| submit(),
+    )
+    .unwrap_or_else(|| {
+        Report::failure(
+            "另一实例正在操作。请关闭其他诊断工具，稍后重试查看状态。".into(),
+            false,
+        )
+    })
 }
+
 /// None means another instance holds the lock; no device API has been called.
-pub fn try_auto_operate(selected: &Adapter) -> Result<Option<Report>> {
-    Ok(DiagnosticLock::try_acquire()?.map(|guard| operate_locked(selected, true, true, Ok(guard))))
+pub fn try_auto_operate(
+    selected: &Adapter,
+    stopping: impl Fn() -> bool,
+    authorize: impl FnOnce(&mut dyn FnMut() -> io::Result<()>) -> io::Result<()>,
+) -> Option<Report> {
+    supervise(selected, "automatic", stopping, authorize)
 }
+
+fn supervise(
+    selected: &Adapter,
+    mode: &str,
+    stopping: impl Fn() -> bool,
+    authorize: impl FnOnce(&mut dyn FnMut() -> io::Result<()>) -> io::Result<()>,
+) -> Option<Report> {
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let process = std::env::current_exe().and_then(|exe| {
+        Process::spawn(
+            &exe,
+            &["--driver-worker", mode, &selected.id, &selected.pnp],
+            &[],
+            mode != "status",
+        )
+    });
+    let process = match process {
+        Ok(process) => process,
+        Err(e) => return Some(Report::failure(format!("无法启动驱动辅助进程：{e}"), false)),
+    };
+    let mut authorize = Some(authorize);
+    let mut committed = false;
+    let output = process.wait(deadline, (OUTPUT_LIMIT, 4096), stopping, |stdout, input| {
+        if let Some(mut input) = input.take_if(|_| stdout.starts_with(READY)) {
+            let authorize = authorize
+                .take()
+                .ok_or_else(|| io::Error::other("重复请求写入许可"))?;
+            authorize(&mut || {
+                // Once authorized, loss of the reply cannot establish whether the driver wrote.
+                committed = true;
+                input.write_all(&[1])
+            })?;
+        }
+        Ok(())
+    });
+    match output {
+        Ok(mut output) => {
+            if let Some(rest) = output.stdout.strip_prefix(READY) {
+                output.stdout = rest.to_vec();
+            }
+            match decode_worker_output(&output) {
+                Ok(report) => report,
+                Err(e) => Some(Report::failure(e, committed)),
+            }
+        }
+        Err(e) => {
+            let uncertain = committed || e.kind() != io::ErrorKind::Interrupted;
+            let message = if uncertain {
+                format!("驱动操作未完成，结果待确认，请手动复查；没有重发：{e}")
+            } else {
+                "已停止驱动操作，未提交设置。".into()
+            };
+            Some(Report::failure(message, uncertain))
+        }
+    }
+}
+
+fn decode_worker_output<T: serde::de::DeserializeOwned>(
+    output: &windows_process::Output,
+) -> Result<T> {
+    if output.code != 0 {
+        return Err(format!(
+            "驱动辅助进程退出（{}）：{}",
+            output.code,
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    serde_json::from_slice(&output.stdout).map_err(|e| format!("无法读取驱动辅助进程结果：{e}"))
+}
+
+pub(crate) fn worker(args: &[String]) -> Result<()> {
+    let response = match args {
+        [mode] if mode == "enumerate" => {
+            let results = enumerate_local()
+                .map(|items| items.into_iter().map(|(a, _)| a).collect::<Vec<_>>());
+            serde_json::to_vec(&results)
+        }
+        [mode, id, pnp] if matches!(mode.as_str(), "status" | "manual" | "automatic") => {
+            let report = match DiagnosticLock::try_acquire() {
+                Ok(Some(_guard)) => Some(operate_local(id, pnp, mode)),
+                Ok(None) => None,
+                Err(e) => Some(Report::failure(e, false)),
+            };
+            serde_json::to_vec(&report)
+        }
+        _ => return Err("驱动辅助进程参数无效".into()),
+    }
+    .map_err(|e| e.to_string())?;
+    let mut stdout = io::stdout().lock();
+    stdout
+        .write_all(&response)
+        .and_then(|_| stdout.flush())
+        .map_err(|e| e.to_string())
+}
+
 fn validate_setting_baseline(before: &Status) -> Result<()> {
     if before.country_known() || before.country == protocol::UNKNOWN_COUNTRY {
         Ok(())
@@ -391,33 +500,25 @@ fn validate_setting_baseline(before: &Status) -> Result<()> {
         Err("国家码响应无效；未发送设置请求。".into())
     }
 }
-fn operate_locked(
-    selected: &Adapter,
-    set_us: bool,
-    automatic: bool,
-    guard: Result<DiagnosticLock>,
-) -> Report {
+fn operate_local(id: &str, pnp: &str, mode: &str) -> Report {
+    let set_us = mode != "status";
     let mut driver = None;
     let mut lines = vec![format!(
-        "{} target={} hardware={} service={} action={}",
+        "{} target={id} hardware={pnp} action={}",
         timestamp(),
-        selected.id,
-        selected.pnp,
-        selected.service,
         if set_us { "SET_US_ONCE" } else { "STATUS" }
     )];
     let mut uncertain = false;
     let result = (|| {
-        let _guard = guard?;
         // Re-enumerate immediately before IHV calls; do not trust an old UI selection.
-        let current = enumerate()?
+        let (current, guid) = enumerate_local()?
             .into_iter()
-            .find(|a| a.id == selected.id && a.pnp == selected.pnp)
+            .find(|(a, _)| a.id == id && a.pnp == pnp)
             .ok_or("适配器已移除或替换，请刷新列表")?;
         lines.push(current.compatibility.clone()?);
         driver = Some(Driver {
             wlan: Wlan::open()?,
-            guid: current.guid,
+            guid,
             logs: vec![],
         });
         let d = driver.as_mut().unwrap();
@@ -434,7 +535,7 @@ fn operate_locked(
         if !before.country_known() {
             lines.push(format!(
                 "[WARN] 原国家码为 00 00；诊断查询正常，{}仅发送一次设置并严格复查。",
-                if automatic {
+                if mode == "automatic" {
                     "自动应用"
                 } else {
                     "用户确认后"

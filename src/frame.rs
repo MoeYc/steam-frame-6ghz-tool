@@ -1,12 +1,12 @@
 //! Frame SSH operations. Config data is parsed locally and never evaluated as shell code.
-use crate::i18n::{self, t};
+use crate::{i18n::{self, t}, windows_process::Process};
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use ssh2::{HashType, KeyboardInteractivePrompt, Prompt, Session};
 use std::os::windows::ffi::OsStringExt;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs,
     io::{Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs},
@@ -17,7 +17,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::{ERROR_BUFFER_OVERFLOW, INVALID_HANDLE_VALUE},
@@ -29,7 +29,7 @@ use windows_sys::Win32::{
         },
         Ndis::IfOperStatusUp,
     },
-    Networking::WinSock::{AF_INET, NI_NAMEREQD, SOCKADDR, SOCKADDR_IN, getnameinfo},
+    Networking::WinSock::{AF_INET, NI_NAMEREQD, SOCKADDR, SOCKADDR_IN, WSADATA, WSACleanup, WSAStartup, getnameinfo},
 };
 use zeroize::Zeroize;
 
@@ -48,6 +48,7 @@ const WATCH_SERVICE: &str = "steam-frame-regdom-watch.service";
 pub struct Network {
     pub base: u32,
     pub prefix: u8,
+    local: Ipv4Addr,
 }
 impl Network {
     pub fn host_count(self) -> u64 {
@@ -123,8 +124,8 @@ pub fn networks() -> Result<Vec<Network>, String> {
                     let prefix = u.OnLinkPrefixLength;
                     if ip.is_private() && (8..=30).contains(&prefix) {
                         let base = u32::from(ip) & (u32::MAX << (32 - prefix));
-                        let net = Network { base, prefix };
-                        if !found.contains(&net) {
+                        let net = Network { base, prefix, local: ip };
+                        if !found.iter().any(|other: &Network| other.base == base && other.prefix == prefix) {
                             found.push(net);
                         }
                     }
@@ -153,9 +154,32 @@ pub struct Scan {
     pub cancel: Arc<AtomicBool>,
     pub progress: Arc<AtomicU64>,
     pub done: Arc<AtomicBool>,
+    pub timed_out: Arc<AtomicBool>,
+    pub truncated: bool,
     pub total: u64,
     pub results: mpsc::Receiver<Candidate>,
 }
+impl Drop for Scan {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+pub const MAX_SCAN_HOSTS: usize = 4096;
+const SCAN_WORKERS: usize = 24;
+const SCAN_TIMEOUT: Duration = Duration::from_secs(75);
+const DNS_TIMEOUT: Duration = Duration::from_secs(2);
+const DIRECT_LIMIT: usize = 16;
+static SCAN_RUNNING: AtomicBool = AtomicBool::new(false);
+
+struct ScanSlot(Arc<AtomicBool>);
+impl Drop for ScanSlot {
+    fn drop(&mut self) {
+        SCAN_RUNNING.store(false, Ordering::Release);
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 pub fn is_frame_name(name: &str) -> bool {
     name.trim_end_matches('.')
         .split('.')
@@ -163,6 +187,10 @@ pub fn is_frame_name(name: &str) -> bool {
         .is_some_and(|first| first.eq_ignore_ascii_case("frame"))
 }
 fn reverse_name(ip: Ipv4Addr) -> Option<String> {
+    let mut winsock = WSADATA::default();
+    if unsafe { WSAStartup(0x0202, &mut winsock) } != 0 {
+        return None;
+    }
     let addr = SOCKADDR_IN {
         sin_family: AF_INET,
         sin_port: 0,
@@ -185,115 +213,160 @@ fn reverse_name(ip: Ipv4Addr) -> Option<String> {
             NI_NAMEREQD as i32,
         )
     };
+    unsafe { WSACleanup(); }
     if rc != 0 {
         return None;
     }
     let end = text.iter().position(|&b| b == 0)?;
     Some(String::from_utf8_lossy(&text[..end]).into_owned())
 }
-pub fn ssh_open(ip: Ipv4Addr) -> bool {
+#[cfg(test)]
+fn ssh_open(ip: Ipv4Addr) -> bool {
     ssh_open_with_timeout(ip, Duration::from_millis(550))
 }
 fn ssh_open_with_timeout(ip: Ipv4Addr, timeout: Duration) -> bool {
-    TcpStream::connect_timeout(
+    !timeout.is_zero() && TcpStream::connect_timeout(
         &SocketAddr::new(IpAddr::V4(ip), 22),
         timeout,
-    )
-    .is_ok()
+    ).is_ok()
 }
-fn ping(ip: Ipv4Addr, handle: windows_sys::Win32::Foundation::HANDLE) -> bool {
-    if handle.is_null() || handle == INVALID_HANDLE_VALUE { return false; }
+
+pub(crate) fn resolver_worker(args: &[String]) -> Result<(), String> {
+    match args {
+        [name] if matches!(name.as_str(), "frame" | "frame.local") => {
+            if let Ok(addresses) = (name.as_str(), 22).to_socket_addrs() {
+                for ip in addresses.filter_map(|address| match address.ip() {
+                    IpAddr::V4(ip) => Some(ip),
+                    _ => None,
+                }).take(DIRECT_LIMIT) {
+                    println!("{ip}");
+                }
+            }
+        }
+        [address] => {
+            let ip = address.parse::<Ipv4Addr>().map_err(|e| e.to_string())?;
+            if reverse_name(ip).is_some_and(|name| is_frame_name(&name)) {
+                println!("frame");
+            }
+        }
+        _ => return Err("解析辅助进程参数无效".into()),
+    }
+    Ok(())
+}
+
+fn resolve(exe: &std::path::Path, target: &str, stop: &AtomicBool, deadline: Instant) -> Option<String> {
+    let deadline = deadline.min(Instant::now() + DNS_TIMEOUT);
+    let cancelled = || stop.load(Ordering::Relaxed);
+    if cancelled() || Instant::now() >= deadline {
+        return None;
+    }
+    let output = Process::spawn(exe, &["--frame-resolver", target], &[], false).ok()?
+        .wait(deadline, (1024, 1024), cancelled, |_, _| Ok(())).ok()?;
+    if output.code != 0 {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok()
+}
+
+fn ping(ip: Ipv4Addr, handle: windows_sys::Win32::Foundation::HANDLE, timeout: Duration) -> bool {
+    if timeout.is_zero() || handle.is_null() || handle == INVALID_HANDLE_VALUE { return false; }
     let data = [0u8; 1];
     let mut reply = [0u64; 16];
     let count = unsafe { IcmpSendEcho(handle, u32::from(ip).to_be(), data.as_ptr().cast(), 1,
-        std::ptr::null(), reply.as_mut_ptr().cast(), (reply.len() * 8) as u32, 180) };
+        std::ptr::null(), reply.as_mut_ptr().cast(), (reply.len() * 8) as u32, (timeout.as_millis() as u32).max(1)) };
     count > 0 && unsafe { (*(reply.as_ptr().cast::<ICMP_ECHO_REPLY>())).Status == 0 }
 }
-pub fn start_scan(nets: Vec<Network>) -> Scan {
-    let total = nets.iter().map(|n| n.host_count()).sum();
-    let (tx, rx) = mpsc::channel();
+fn scan_addresses(nets: &[Network]) -> (Vec<Ipv4Addr>, bool) {
+    // Visit each adapter's local /24 first when the full scan could exceed the cap.
+    let preferred = nets.iter().map(|net| {
+        if net.prefix < 24 {
+            Network { base: u32::from(net.local) & 0xffff_ff00, prefix: 24, local: net.local }
+        } else {
+            *net
+        }
+    });
+    let remaining = nets.iter().copied().filter(|net| net.prefix < 24);
+    let mut seen = HashSet::new();
+    let mut addresses = Vec::new();
+    for net in preferred.chain(remaining) {
+        for index in 0..net.host_count() {
+            let ip = net.host(index);
+            if seen.insert(ip) {
+                if addresses.len() == MAX_SCAN_HOSTS {
+                    return (addresses, true);
+                }
+                addresses.push(ip);
+            }
+        }
+    }
+    (addresses, false)
+}
+
+pub fn start_scan(nets: Vec<Network>) -> Result<Scan, String> {
+    SCAN_RUNNING.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .map_err(|_| t("上一轮扫描正在结束，请稍后重试。", "The previous scan is still finishing. Try again shortly.").to_string())?;
+    let done = Arc::new(AtomicBool::new(false));
+    let slot = ScanSlot(done.clone());
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let (addresses, truncated) = scan_addresses(&nets);
+    let total = addresses.len() as u64;
+    let (tx, results) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let progress = Arc::new(AtomicU64::new(0));
-    let done = Arc::new(AtomicBool::new(false));
-    let stop = cancel.clone();
-    let count = progress.clone();
-    let finished = done.clone();
-    thread::spawn(move || {
-        let (resolved_tx, resolved_rx) = mpsc::channel();
-        let direct_tx = tx.clone();
-        let direct_nets = nets.clone();
-        let direct_stop = stop.clone();
-        thread::spawn(move || {
-            let mut known = vec![];
-            for name in ["frame:22", "frame.local:22"] {
-                if direct_stop.load(Ordering::Relaxed) { break; }
-                if let Ok(addresses) = name.to_socket_addrs() {
-                    for address in addresses {
-                        if let IpAddr::V4(ip) = address.ip()
-                            && direct_nets.iter().any(|n| n.contains(ip))
-                            && !known.contains(&ip)
-                        {
-                            known.push(ip);
-                            let _ = direct_tx.send(Candidate { ip, ssh_open: ssh_open(ip) });
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let (stop, count, timeout) = (cancel.clone(), progress.clone(), timed_out.clone());
+    thread::Builder::new().spawn(move || {
+        let deadline = Instant::now() + SCAN_TIMEOUT;
+        let remaining = |max: Duration| {
+            if stop.load(Ordering::Relaxed) {
+                Duration::ZERO
+            } else {
+                max.min(deadline.saturating_duration_since(Instant::now()))
+            }
+        };
+        let next = AtomicU64::new(0);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut known = HashSet::new();
+                for name in ["frame", "frame.local"] {
+                    if let Some(resolved) = resolve(&exe, name, &stop, deadline) {
+                        for ip in resolved.lines().filter_map(|line| line.parse::<Ipv4Addr>().ok()) {
+                            let wait = remaining(Duration::from_millis(550));
+                            if wait.is_zero() || known.len() == DIRECT_LIMIT { return; }
+                            if nets.iter().any(|net| net.contains(ip)) && known.insert(ip) {
+                                let ssh_open = ssh_open_with_timeout(ip, wait);
+                                let _ = tx.send(Candidate { ip, ssh_open });
+                            }
                         }
                     }
                 }
-            }
-            let _ = resolved_tx.send(());
-        });
-        let next = AtomicU64::new(0);
-        thread::scope(|scope| {
-            for _ in 0..24 {
-                let tx = tx.clone();
-                let stop = stop.clone();
-                let count = count.clone();
-                let nets = &nets;
-                let next = &next;
-                scope.spawn(move || {
+            });
+            for _ in 0..SCAN_WORKERS.min(addresses.len()) {
+                scope.spawn(|| {
                     let icmp = unsafe { IcmpCreateFile() };
-                    loop {
-                        if stop.load(Ordering::Relaxed) {
-                            break;
-                        }
+                    while !remaining(Duration::from_millis(180)).is_zero() {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        if index >= total {
-                            break;
-                        }
-                        let mut rest = index;
-                        let Some(ip) = nets.iter().find_map(|net| {
-                            if rest < net.host_count() {
-                                Some(net.host(rest))
-                            } else {
-                                rest -= net.host_count();
-                                None
-                            }
-                        }) else {
-                            break;
-                        };
-                        let reachable = ping(ip, icmp);
-                        let ssh = if reachable { false } else { ssh_open_with_timeout(ip, Duration::from_millis(180)) };
-                        if (reachable || ssh) && reverse_name(ip).is_some_and(|n| is_frame_name(&n)) {
-                            let _ = tx.send(Candidate {
-                                ip,
-                                ssh_open: ssh || ssh_open(ip),
-                            });
+                        let Some(&ip) = addresses.get(index as usize) else { break; };
+                        let reachable = ping(ip, icmp, remaining(Duration::from_millis(180)));
+                        let ssh = !reachable && ssh_open_with_timeout(ip, remaining(Duration::from_millis(180)));
+                        if (reachable || ssh)
+                            && resolve(&exe, &ip.to_string(), &stop, deadline).is_some_and(|name| name.trim() == "frame")
+                        {
+                            let ssh_open = ssh || ssh_open_with_timeout(ip, remaining(Duration::from_millis(550)));
+                            let _ = tx.send(Candidate { ip, ssh_open });
                         }
                         count.fetch_add(1, Ordering::Relaxed);
                     }
-                    if !icmp.is_null() && icmp != INVALID_HANDLE_VALUE { unsafe { IcmpCloseHandle(icmp); } }
+                    if !icmp.is_null() && icmp != INVALID_HANDLE_VALUE {
+                        unsafe { IcmpCloseHandle(icmp); }
+                    }
                 });
             }
         });
-        if !stop.load(Ordering::Relaxed) { let _ = resolved_rx.recv_timeout(Duration::from_secs(2)); }
-        finished.store(true, Ordering::Release);
-    });
-    Scan {
-        cancel,
-        progress,
-        done,
-        total,
-        results: rx,
-    }
+        timeout.store(Instant::now() >= deadline, Ordering::Relaxed);
+        drop(slot);
+    }).map_err(|e| e.to_string())?;
+    Ok(Scan { cancel, progress, done, timed_out, truncated, total, results })
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -771,6 +844,20 @@ pub fn execute(ip: Ipv4Addr, expected: &str, previous: Option<&str>, credentials
 mod tests {
     use super::*;
     #[test]
+    fn scan_caps_a_large_subnet_and_prioritizes_local_addresses() {
+        let local = Ipv4Addr::new(10, 42, 17, 99);
+        let broad = Network { base: u32::from(Ipv4Addr::new(10, 0, 0, 0)), prefix: 8, local };
+        let narrow = Network { base: u32::from(Ipv4Addr::new(10, 42, 17, 0)), prefix: 24, local };
+        let other = Network { base: u32::from(Ipv4Addr::new(192, 168, 2, 0)), prefix: 24, local: Ipv4Addr::new(192, 168, 2, 7) };
+        let (addresses, truncated) = scan_addresses(&[broad, narrow, other]);
+        assert!(truncated);
+        assert_eq!(addresses.len(), MAX_SCAN_HOSTS);
+        assert_eq!(addresses[0], Ipv4Addr::new(10, 42, 17, 1));
+        assert_eq!(addresses[254], Ipv4Addr::new(192, 168, 2, 1));
+        assert_eq!(addresses.iter().copied().collect::<HashSet<_>>().len(), MAX_SCAN_HOSTS);
+        assert_eq!(scan_addresses(&[narrow, narrow]), (addresses[..254].to_vec(), false));
+    }
+    #[test]
     fn retrust_replaces_only_the_confirmed_host_key() {
         let ip: Ipv4Addr = "192.0.2.1".parse().unwrap();
         let other: Ipv4Addr = "192.0.2.2".parse().unwrap();
@@ -955,7 +1042,7 @@ mod tests {
             .expect("FRAME_TEST_IP")
             .parse()
             .unwrap();
-        let scan = start_scan(networks().unwrap());
+        let scan = start_scan(networks().unwrap()).unwrap();
         let found = (0..5)
             .filter_map(|_| scan.results.recv_timeout(Duration::from_secs(2)).ok())
             .any(|c| c.ip == ip);

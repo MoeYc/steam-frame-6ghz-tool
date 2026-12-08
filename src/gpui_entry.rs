@@ -12,6 +12,7 @@ mod service;
 mod settings;
 mod ui_log;
 mod updater;
+mod windows_process;
 
 use i18n::t;
 use std::{os::windows::ffi::OsStrExt, ptr::{null, null_mut}, thread, time::{Duration, Instant}};
@@ -78,8 +79,22 @@ fn request_administrator() -> Result<(), String> {
 }
 
 fn main() {
-    i18n::initialize();
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [mode, rest @ ..] = args.as_slice() {
+        let result = match mode.as_str() {
+            "--driver-worker" => Some(backend::worker(rest)),
+            "--frame-resolver" => Some(frame::resolver_worker(rest)),
+            _ => None,
+        };
+        if let Some(result) = result {
+            if let Err(error) = result {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+            return;
+        }
+    }
+    i18n::initialize();
     if args == ["--service"] {
         if service::dispatch().is_err() { std::process::exit(1); }
         return;

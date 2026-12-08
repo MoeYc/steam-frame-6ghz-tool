@@ -1,7 +1,6 @@
 //! Current-user shortcuts and the selected adapter's Device Manager power setting.
-use crate::{backend::{self, Adapter}, i18n::t};
-use base64::Engine;
-use std::{fs, io::{Read, Write}, os::windows::{ffi::OsStrExt, process::CommandExt}, path::{Path, PathBuf}, process::{Command, Stdio},
+use crate::{backend::Adapter, i18n::t, windows_process};
+use std::{fs, io::Write, os::windows::ffi::OsStrExt, path::{Path, PathBuf},
     sync::mpsc::{self, Receiver}, thread, time::{Duration, Instant}};
 use windows_sys::Win32::{Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
     Storage::FileSystem::ReplaceFileW,
@@ -271,41 +270,16 @@ fn set_multilink(enabled: bool) -> Result<bool, String> {
 // User paths/identifiers are environment data, never interpolated into PowerShell source.
 fn run(script: &str, env: &[(&str, String)]) -> Result<String, String> {
     let script = format!("$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); try {{ {script} }} catch {{ [Console]::Error.WriteLine($_.InvocationInfo.PositionMessage + ' ' + $_.Exception.Message); exit 1 }}");
-    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    let mut child = Command::new(backend::system_dir()?.join("WindowsPowerShell/v1.0/powershell.exe"))
-        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", &base64::engine::general_purpose::STANDARD.encode(bytes)])
-        .envs(env.iter().map(|(k, v)| (*k, v))).creation_flags(0x08000000)
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
-        .spawn().map_err(|e| e.to_string())?;
-    fn drain(mut pipe: impl Read) -> std::io::Result<Vec<u8>> {
-        let mut retained = Vec::new();
-        let mut buffer = [0; 4096];
-        loop {
-            let n = pipe.read(&mut buffer)?;
-            if n == 0 { return Ok(retained); }
-            let keep = n.min(65536usize.saturating_sub(retained.len()));
-            retained.extend_from_slice(&buffer[..keep]);
-        }
+    let output = windows_process::powershell(
+        &script, env, Instant::now() + Duration::from_secs(25), (65_536, 65_536),
+    ).map_err(|e| format!("{}\n{e}", t(
+        "操作超时或中断；结果未确认，请检查系统状态后再试。",
+        "The operation timed out or was interrupted. Its result is unconfirmed; check the system before retrying.",
+    )))?;
+    if output.code != 0 {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
     }
-    let stdout = child.stdout.take().ok_or("Missing stdout")?;
-    let stderr = child.stderr.take().ok_or("Missing stderr")?;
-    let out = thread::spawn(move || drain(stdout));
-    let err = thread::spawn(move || drain(stderr));
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Ok(status),
-            Ok(None) if started.elapsed() < Duration::from_secs(25) => thread::sleep(Duration::from_millis(50)),
-            _ => {
-                let _ = child.kill(); let _ = child.wait();
-                break Err(t("操作超时或中断；结果未确认，请检查系统状态后再试。", "The operation timed out or was interrupted. Its result is unconfirmed; check the system before retrying.").to_string());
-            }
-        }
-    };
-    let output = out.join().map_err(|_| "Output reader stopped")?.map_err(|e| e.to_string())?;
-    let error = err.join().map_err(|_| "Error reader stopped")?.map_err(|e| e.to_string())?;
-    if !status?.success() { return Err(String::from_utf8_lossy(&error).trim().to_string()); }
-    Ok(String::from_utf8_lossy(&output).into_owned())
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 const SHORTCUT: &str = r#"

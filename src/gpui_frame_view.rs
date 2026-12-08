@@ -193,11 +193,10 @@ impl Render for FrameView {
                     .child(Self::muted(format!("{} {scan_progress}", t("扫描中", "Scanning"))))
                     .child(Self::help_link(Button::new("cancel-scan").label(t("取消", "Cancel")))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(scan) = &this.workflow.scan { scan.cancel.store(true, Ordering::Relaxed); }
+                            this.workflow.cancel_scan();
                             cx.notify();
                         }))))
                 .when(self.workflow.large_scan, |row| row
-                    .child(Self::muted(t("网段较大，扫描可能较慢。", "Large subnet; scanning may take time.")))
                     .child(Self::help_link(Button::new("large-scan").label(t("继续扫描", "Scan anyway")))
                         .on_click(cx.listener(|this, _, _, cx| { this.workflow.start_scan(); cx.notify(); })))))
             .child(Button::new("scan").disabled(busy).icon(Icon::default().data(include_bytes!("../assets/refresh.svg")).rotate(radians(refresh_angle))).ghost()
