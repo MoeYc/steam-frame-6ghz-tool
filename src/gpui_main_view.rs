@@ -23,7 +23,7 @@ enum MainModal { SetUs, EnableAuto, DisableAuto, UpdateService, UpdateApp, Disab
 enum Page { Local, Headset, Settings }
 
 impl Dashboard {
-    fn new(demo: bool, cx: &mut Context<Self>) -> Self {
+    fn new(demo: bool, program_log: Option<logs::GuiLog>, cx: &mut Context<Self>) -> Self {
         cx.spawn(async move |this, cx| loop {
             let Some(this) = this.upgrade() else { break };
             let interval = this.update(cx, |view, cx| {
@@ -33,7 +33,8 @@ impl Dashboard {
                 view.data.poll_update();
                 if let Some(line) = view.data.settings.poll() { view.data.record(&line); }
                 if let Some(line) = view.data.settings.poll_multilink() { view.data.record(&line); }
-                for line in crate::gpui_frame::take_shared_logs() { view.data.record(&line); }
+                for line in crate::gpui_frame::take_shared_logs() { view.data.preview_record(&line); }
+                view.data.poll_log_writer();
                 if let Some(error) = view.data.error_popup.take() {
                     view.data.status = error;
                 }
@@ -42,11 +43,11 @@ impl Dashboard {
             });
             cx.background_executor().timer(interval).await;
         }).detach();
-        Self { data: App::new(demo), modal: None, page: Page::Local, frame: None, adapter_menu: false, log_scroll: ScrollHandle::new() }
+        Self { data: App::new(demo, program_log), modal: None, page: Page::Local, frame: None, adapter_menu: false, log_scroll: ScrollHandle::new() }
     }
     fn show_headset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.frame.is_none() {
-            self.frame = Some(cx.new(|cx| crate::gpui_frame::FrameView::new(self.data.demo, window, cx)));
+            self.frame = Some(cx.new(|cx| crate::gpui_frame::FrameView::new(self.data.demo, self.data.program_log.clone(), window, cx)));
         }
         self.page = Page::Headset;
         self.adapter_menu = false;
@@ -200,14 +201,13 @@ impl Dashboard {
                 .when_some(self.data.settings.multilink_error.as_ref(), |card, error| card.child(Self::muted(error.clone()).text_color(rgb(ERROR))))))
     }
     fn log_panel(&self, cx: &mut Context<Self>) -> Div {
-        let mut log_rows = Vec::new();
-        for &index in &self.data.visible_rows {
+        let log_rows = self.data.visible_rows.iter().map(|&index| {
             let row = &self.data.rows[index];
             let source = if i18n::is_english() {
                 if row.source == ui_log::Source::Service { "Service" } else { "App" }
             } else { row.source.label() };
-            log_rows.push((format!("{}  {}  {}", ui_log::local_time(&row.time), source, row.text), row.level == Level::Error));
-        }
+            (format!("{}  {}  {}", ui_log::local_time(&row.time), source, row.text), row.level == Level::Error)
+        });
         let filter = |active| div().rounded_md().bg(rgb(if active { 0xffffff } else { 0xf0f4f7 }));
         Self::card().min_h(px(0.))
             .child(Self::label(t("运行记录", "Activity")).text_lg())
@@ -412,6 +412,11 @@ impl Render for Dashboard {
 }
 
 pub(crate) fn open(demo: bool) {
+    let (worker, startup_error) = match logs::GuiLog::start() {
+        Ok(worker) => (Some(worker), None),
+        Err(error) => (None, Some(error.to_string())),
+    };
+    let logger = worker.as_ref().map(|(log, _)| log.clone());
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Light, None, cx);
@@ -434,7 +439,14 @@ pub(crate) fn open(demo: bool) {
             ..TitleBar::window_options()
         };
         cx.open_window(options, |window, cx| {
-            let view = cx.new(|cx| Dashboard::new(demo, cx));
+            let view = cx.new(|cx| {
+                let mut view = Dashboard::new(demo, logger, cx);
+                if let Some(error) = startup_error {
+                    view.data.error_popup = Some(format!("{}: {error}",
+                        t("无法启动日志写入", "Could not start the log writer")));
+                }
+                view
+            });
             let closing_view = view.downgrade();
             window.on_window_should_close(cx, move |window, cx| {
                 if let Some(view) = closing_view.upgrade() {
@@ -445,6 +457,9 @@ pub(crate) fn open(demo: bool) {
             cx.new(|cx| Root::new(view, window, cx))
         }).expect("could not open GPUI window");
     });
+    if let Some((log, worker)) = worker {
+        log.finish(worker);
+    }
 }
 
 #[cfg(test)]

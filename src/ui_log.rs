@@ -85,11 +85,12 @@ pub fn level(text: &str) -> Level {
         Level::Info
     }
 }
-fn parse(text: &str, source: Source) -> Vec<Row> {
+fn parse(log: &crate::logs::RecentLines, source: Source) -> Vec<Row> {
     let mut rows = Vec::new();
     let mut time = String::new();
     let mut inherited = Level::Info;
-    for line in text.lines() {
+    for line in log.iter().flat_map(|record| record.split('\n')) {
+        let line = line.strip_suffix('\r').unwrap_or(line);
         // File headings stay in export; they aren't execution events.
         if line.starts_with("--- ") && line.ends_with(" ---") {
             continue;
@@ -122,7 +123,7 @@ fn parse(text: &str, source: Source) -> Vec<Row> {
     }
     rows
 }
-pub fn merge(program: &str, service: &str) -> Vec<Row> {
+pub fn merge(program: &crate::logs::RecentLines, service: &crate::logs::RecentLines) -> Vec<Row> {
     let mut rows = parse(program, Source::Program);
     rows.extend(parse(service, Source::Service));
     rows.sort_by(|a, b| a.time.cmp(&b.time));
@@ -155,10 +156,12 @@ mod tests {
     use super::*;
     #[test]
     fn merges_sources_in_time_order_and_keeps_multiline_errors_red() {
-        let rows = merge(
-            "[2026-09-26T08:00:02.000Z] [ERROR] 权限不足\n请以管理员身份运行\n",
-            "--- auto-test.log ---\n[2026-09-26T08:00:01.000Z] result=0, bytes=336\n[2026-09-26T08:00:03.000Z] 执行结果：Err(拒绝)；uncertain=true\n",
-        );
+        let mut program = crate::logs::RecentLines::default();
+        program.push("[2026-09-26T08:00:02.000Z] [ERROR] 权限不足\n请以管理员身份运行");
+        let mut service = crate::logs::RecentLines::default();
+        service.push("[2026-09-26T08:00:01.000Z] result=0, bytes=336");
+        service.push("[2026-09-26T08:00:03.000Z] 执行结果：Err(拒绝)；uncertain=true");
+        let rows = merge(&program, &service);
         assert_eq!(rows.len(), 4);
         assert_eq!(rows[0].source, Source::Service);
         assert_eq!(rows[0].level, Level::Info);
@@ -194,6 +197,8 @@ mod tests {
         let stored = "2026-09-26T08:00:02.000Z";
         assert_eq!(local_time("invalid"), "invalid");
         assert!(!local_time(stored).ends_with('Z'));
-        assert_eq!(merge(&format!("[{stored}] event"), "")[0].time, stored);
+        let mut program = crate::logs::RecentLines::default();
+        program.push(&format!("[{stored}] event"));
+        assert_eq!(merge(&program, &crate::logs::RecentLines::default())[0].time, stored);
     }
 }

@@ -1,15 +1,21 @@
 use crate::frame::{self, Candidate, Credentials, Network, Outcome, Probe, Scan};
 use crate::i18n::{self, t};
+use crate::logs::{self, RecentLines};
 use std::{net::Ipv4Addr, path::PathBuf, sync::atomic::Ordering, sync::mpsc::{self, Receiver}, thread};
 use zeroize::Zeroize;
 use std::sync::{Mutex, OnceLock};
 
-static FRAME_LOGS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+static FRAME_LOGS: OnceLock<Mutex<RecentLines>> = OnceLock::new();
 pub(crate) fn take_shared_logs() -> Vec<String> {
-    std::mem::take(&mut *FRAME_LOGS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()))
+    FRAME_LOGS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+        .drain().collect()
 }
 fn share_logs(lines: Vec<String>) {
-    FRAME_LOGS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).extend(lines);
+    if lines.is_empty() { return; }
+    let mut shared = FRAME_LOGS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    for line in lines {
+        shared.push(&line);
+    }
 }
 
 enum Event {
@@ -34,8 +40,9 @@ pub struct FrameUi {
     status_error: bool,
     error_dialog: Option<String>,
     service_export_dialog: Option<String>,
-    lines: Vec<String>,
-    exported: Vec<String>,
+    lines: RecentLines,
+    pending_logs: RecentLines,
+    log: Option<logs::GuiLog>,
     demo: bool,
     result: Option<frame::SetupResult>,
 }
@@ -62,8 +69,9 @@ impl FrameUi {
             status_error: false,
             error_dialog: None,
             service_export_dialog: None,
-            lines: vec![],
-            exported: vec![],
+            lines: RecentLines::default(),
+            pending_logs: RecentLines::default(),
+            log: None,
             demo,
             result: None,
         };
@@ -79,6 +87,9 @@ impl FrameUi {
         this
     }
     fn scan(&mut self) {
+        if self.demo {
+            return;
+        }
         if let Some(old) = &self.scan {
             old.cancel.store(true, Ordering::Relaxed);
             self.rescan_pending = true;
@@ -123,7 +134,7 @@ impl FrameUi {
         };
     }
     fn start_scan(&mut self) {
-        if self.scan.is_some() {
+        if self.demo || self.scan.is_some() {
             return;
         }
         self.large_scan = false;
@@ -215,8 +226,7 @@ impl FrameUi {
                 }
             }
             Some(Ok(Event::Log(line))) => {
-                self.exported.push(line.clone());
-                self.lines.push(line);
+                self.record(line);
             }
             Some(Ok(Event::Execute(outcome))) => {
                 self.receiver = None;
@@ -266,8 +276,7 @@ impl FrameUi {
             error.clone()
         };
         self.status_error = true;
-        self.lines.push(format!("[ERROR] {error}"));
-        self.exported.push(format!("[ERROR] {error}"));
+        self.record(format!("[ERROR] {error}"));
     }
     fn probe(&mut self) {
         if self.busy() { return; }
@@ -325,7 +334,7 @@ impl FrameUi {
         )
         .into();
         self.status_error = false;
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(256);
         self.receiver = Some(rx);
         thread::spawn(move || {
             let _ = tx.send(Event::Execute(frame::execute(
@@ -365,12 +374,18 @@ impl FrameUi {
         });
     }
     fn service_export_error(&mut self, error: String) {
-        self.lines.push(format!("[ERROR] {error}"));
-        self.exported.push(format!("[ERROR] {error}"));
+        self.record(format!("[ERROR] {error}"));
         self.service_export_dialog = Some(error);
     }
+    fn record(&mut self, line: String) {
+        self.lines.push(&line);
+        self.pending_logs.push(&line);
+        if let Some(log) = &self.log {
+            log.record(line, true);
+        }
+    }
     pub fn take_log(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.exported)
+        self.pending_logs.drain().collect()
     }
     pub fn busy(&self) -> bool {
         self.receiver.is_some() || self.preview.is_some()
@@ -380,6 +395,19 @@ impl FrameUi {
 #[cfg(test)]
 mod error_tests {
     use super::{Event, FrameUi, Outcome, mpsc, frame};
+
+    #[test]
+    fn demo_never_enters_either_scan_path() {
+        let mut ui = FrameUi::new(true);
+        let status = ui.status.clone();
+        ui.large_scan = true;
+        ui.scan();
+        ui.start_scan();
+        assert_eq!(ui.status, status);
+        assert!(ui.large_scan);
+        assert!(ui.scan.is_none());
+        assert!(!ui.rescan_pending);
+    }
 
     #[test]
     fn every_final_result_opens_a_dialog_and_retains_logs() {
@@ -416,7 +444,7 @@ mod error_tests {
         assert_eq!(ui.result, Some(frame::SetupResult::Success));
         assert!(ui.password.is_empty());
         assert!(ui.service_export_dialog.as_ref().unwrap().contains("unavailable"));
-        assert!(ui.lines.last().unwrap().contains("[ERROR]"));
+        assert!(ui.lines.iter().next_back().unwrap().contains("[ERROR]"));
         assert!(!ui.busy());
     }
 
@@ -464,7 +492,7 @@ mod error_tests {
         ui.ip = "invalid".into();
         ui.probe();
         let validation = ui.error_dialog.take().expect("validation dialog");
-        assert!(ui.lines.last().unwrap().contains(&validation));
+        assert!(ui.lines.iter().next_back().unwrap().contains(&validation));
         assert!(ui.take_log().last().unwrap().contains(&validation));
 
         let (tx, rx) = mpsc::channel();

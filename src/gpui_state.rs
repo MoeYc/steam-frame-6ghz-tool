@@ -1,5 +1,5 @@
 use crate::{backend::{self, Adapter, Report}, i18n::{self, t}, logs, protocol, service, ui_log::{self, Filter, Level}, updater};
-use std::{fs, path::PathBuf, sync::mpsc::{self, Receiver}, thread, time::{Duration, Instant}};
+use std::{fs, io::{BufWriter, Write}, path::PathBuf, sync::mpsc::{self, Receiver}, thread, time::{Duration, Instant}};
 
 enum Event {
     Devices(
@@ -12,7 +12,7 @@ enum Event {
 struct ServiceSnapshot {
     epoch: u64,
     state: protocol::Result<service::State>,
-    logs: protocol::Result<(u64, Option<String>, PathBuf)>,
+    logs: protocol::Result<(u64, Option<logs::RecentLines>, PathBuf)>,
 }
 struct App {
     adapters: Vec<Adapter>,
@@ -22,9 +22,9 @@ struct App {
     device_status: Option<protocol::Status>,
     status: String,
     status_level: Level,
-    log: String,
-    program_log: Option<logs::Session>,
-    service_log: String,
+    log: logs::RecentLines,
+    program_log: Option<logs::GuiLog>,
+    service_log: logs::RecentLines,
     rows: Vec<ui_log::Row>,
     visible_rows: Vec<usize>,
     logs_dirty: bool,
@@ -62,9 +62,9 @@ impl App {
             device_status: None,
             status: t("请选择适配器。", "Select an adapter.").into(),
             status_level: Level::Info,
-            log: String::new(),
+            log: logs::RecentLines::default(),
             program_log: None,
-            service_log: String::new(),
+            service_log: logs::RecentLines::default(),
             rows: vec![],
             visible_rows: vec![],
             logs_dirty: true,
@@ -93,29 +93,21 @@ impl App {
             settings: Default::default(),
         }
     }
-    fn new(demo: bool) -> Self {
+    fn new(demo: bool, program_log: Option<logs::GuiLog>) -> Self {
         let mut app = Self::empty(demo);
-        match std::env::current_exe()
-            .map_err(|e| e.to_string())
-            .and_then(|exe| logs::beside(&exe))
-            .and_then(|dir| logs::Session::new_program(&dir))
-        {
-            Ok(session) => app.program_log = Some(session),
-            Err(error) => app.error_popup = Some(format!("{}: {error}",
-                t("无法创建程序日志", "Could not create program log"))),
-        }
+        app.program_log = program_log;
         app.record(&format!(
             "{} {}",
             t("Steam Frame 6 GHz 设置工具", "Steam Frame 6 GHz Tool"),
             env!("CARGO_PKG_VERSION")
         ));
         if demo {
-            app.service_log = format!(
-                "[{}] 设备触发服务启动（演示）\n[{}] 已是 US / MANUAL，未重复设置。\n[{}] [ERROR] 演示错误：设备已移除，未发送设置。\n",
+            app.service_log.push(&format!(
+                "[{}] 设备触发服务启动（演示）\n[{}] 已是 US / MANUAL，未重复设置。\n[{}] [ERROR] 演示错误：设备已移除，未发送设置。",
                 backend::timestamp(),
                 backend::timestamp(),
                 backend::timestamp()
-            );
+            ));
         }
         app.refresh();
         if !demo {
@@ -124,14 +116,23 @@ impl App {
         app
     }
     fn record(&mut self, text: &str) {
-        if let Some(session) = &self.program_log
-            && let Err(error) = session.write(text) {
-            self.error_popup = Some(format!("{}: {error}",
-                t("无法写入程序日志", "Could not write program log")));
+        let entry = self.preview_record(text);
+        if let Some(log) = &self.program_log {
+            log.record(entry, false);
         }
-        self.log
-            .push_str(&format!("[{}] {text}\n", backend::timestamp()));
+    }
+    fn preview_record(&mut self, text: &str) -> String {
+        let entry = format!("[{}] {text}", backend::timestamp());
+        self.log.push(&entry);
         self.logs_dirty = true;
+        entry
+    }
+    fn poll_log_writer(&mut self) {
+        if let Some(error) = self.program_log.as_ref().and_then(logs::GuiLog::take_error) {
+            self.status = format!("{}: {error}", t("程序日志写入异常", "Program log write error"));
+            self.status_level = Level::Warning;
+            self.preview_record(&format!("[WARN] {}", self.status));
+        }
     }
     fn failure(&mut self, summary: &str, detail: String, popup: bool) {
         self.status = summary.into();
@@ -355,17 +356,10 @@ impl App {
     }
     fn save(&mut self) {
         if self.export_receiver.is_some() { return; }
-        let text = format!(
-                "\u{feff}{}\n{}\n{}\n{}\n{}",
-                t(
-                    "Steam Frame 6 GHz 日志（UTC）",
-                    "Steam Frame 6 GHz Log (UTC)"
-                ),
-                t("程序日志", "Program log"),
-                self.log,
-                t("服务日志", "Service log"),
-                self.service_log
-            );
+        let program = self.program_log.clone();
+        let program_preview = self.log.clone();
+        let service_preview = self.service_log.clone();
+        let demo = self.demo;
         let dir = self.log_dir.clone();
         let filter = t("日志", "Log").to_owned();
         let (tx, rx) = mpsc::channel();
@@ -375,11 +369,36 @@ impl App {
                 let mut dialog = rfd::FileDialog::new()
                     .add_filter(filter.as_str(), &["txt"])
                     .set_file_name("steam-frame-log.txt");
-                if let Some(dir) = dir { dialog = dialog.set_directory(dir); }
-                if let Some(path) = dialog.save_file() {
-                    fs::write(&path, text).map_err(|e| e.to_string())?;
-                    Ok(Some(path))
-                } else { Ok(None) }
+                if let Some(dir) = &dir { dialog = dialog.set_directory(dir); }
+                let Some(path) = dialog.save_file() else { return Ok(None) };
+                let files = program.as_ref().map(logs::GuiLog::files).transpose()?;
+                let service_dir = if demo { None } else { Some(service::log_directory()?) };
+                let mut output = BufWriter::new(fs::File::create(&path).map_err(|e| e.to_string())?);
+                writeln!(output, "\u{feff}{}", t(
+                    "Steam Frame 6 GHz 日志（UTC）", "Steam Frame 6 GHz Log (UTC)",
+                )).map_err(|e| e.to_string())?;
+                if files.as_ref().is_none_or(|files| files.omitted) {
+                    writeln!(output, "{}", t(
+                        "程序日志写入异常，导出内容可能不完整。",
+                        "Some program log entries may be missing because of a write error.",
+                    )).map_err(|e| e.to_string())?;
+                }
+                writeln!(output, "{}", t("程序日志", "Program log"))
+                    .map_err(|e| e.to_string())?;
+                if let Some(run) = files.as_ref().and_then(|files| files.program.as_ref()) {
+                    run.stream(&mut output)?;
+                } else {
+                    program_preview.write_to(&mut output).map_err(|e| e.to_string())?;
+                }
+                writeln!(output, "\n{}", t("服务日志", "Service log"))
+                    .map_err(|e| e.to_string())?;
+                if let Some(dir) = service_dir {
+                    logs::stream_service(&dir, &mut output)?;
+                } else {
+                    service_preview.write_to(&mut output).map_err(|e| e.to_string())?;
+                }
+                output.flush().map_err(|e| e.to_string())?;
+                Ok(Some(path))
             }).unwrap_or_else(|_| Err("保存对话框意外终止".into()));
             let _ = tx.send(result);
         });
@@ -582,15 +601,10 @@ impl App {
             let previous = self.service_revision;
             let epoch = self.service_epoch;
             thread::spawn(move || {
-                let state = service::state();
+                let state = service::poll_state();
                 let logs = (|| {
                     let dir = service::log_directory()?;
-                    let revision = logs::revision(&dir)?;
-                    let text = if previous == Some(revision) {
-                        None
-                    } else {
-                        Some(service::read_log()?)
-                    };
+                    let (revision, text) = logs::service_preview(&dir, previous)?;
                     Ok((revision, text, dir))
                 })();
                 let _ = tx.send(ServiceSnapshot { epoch, state, logs });
@@ -730,13 +744,13 @@ mod state_tests {
     #[test]
     fn service_and_error_filters_do_not_hide_retained_logs() {
         let mut app = App::empty(true);
-        app.log = "[2026-09-28T00:00:00Z] normal\n".into();
-        app.service_log = "[2026-09-28T00:00:01Z] [ERROR] failed\n".into();
+        app.log.push("[2026-09-28T00:00:00Z] normal");
+        app.service_log.push("[2026-09-28T00:00:01Z] [ERROR] failed");
         app.filter = Filter::Service;
         app.errors_only = true;
         app.rebuild_logs();
         assert_eq!(app.visible_rows.len(), 1);
         assert_eq!(app.rows[app.visible_rows[0]].source, ui_log::Source::Service);
-        assert!(app.log.contains("normal"));
+        assert!(app.log.iter().any(|line| line.contains("normal")));
     }
 }

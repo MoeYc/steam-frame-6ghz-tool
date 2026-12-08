@@ -3,11 +3,12 @@ use crate::{backend, logs, protocol::Result};
 use sha2::{Digest, Sha256};
 use std::{
     ffi::{OsStr, OsString, c_void},
-    fs::{self, OpenOptions},
-    io::{self, Write},
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
         fs::MetadataExt,
+        io::AsRawHandle,
     },
     path::{Path, PathBuf},
     ptr::{null, null_mut},
@@ -20,7 +21,11 @@ use windows_sys::{
         Foundation::*,
         NetworkManagement::Ndis::GUID_NDIS_LAN_CLASS,
         Security::{Authorization::*, SECURITY_ATTRIBUTES},
-        Storage::FileSystem::{CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT},
+        Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandle,
+            GetFileInformationByHandleEx,
+        },
         System::{Com::CoTaskMemFree, Services::*},
         UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath},
     },
@@ -85,22 +90,28 @@ impl Drop for Sc {
     }
 }
 
+struct KnownFolderPath(windows_sys::core::PWSTR);
+
+impl Drop for KnownFolderPath {
+    fn drop(&mut self) {
+        unsafe { CoTaskMemFree(self.0.cast()) };
+    }
+}
+
 pub fn directory() -> Result<PathBuf> {
-    let mut raw = null_mut();
-    let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramFiles, 0, null_mut(), &mut raw) };
-    if hr < 0 {
+    let mut path = KnownFolderPath(null_mut());
+    let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramFiles, 0, null_mut(), &mut path.0) };
+    if hr < 0 || path.0.is_null() {
         return Err(format!("读取 Program Files 失败：{hr:#x}"));
     }
-    let path = unsafe {
+    let value = unsafe {
         let mut len = 0;
-        while *raw.add(len) != 0 {
+        while *path.0.add(len) != 0 {
             len += 1;
         }
-        let value = PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(raw, len)));
-        CoTaskMemFree(raw.cast());
-        value
+        OsString::from_wide(std::slice::from_raw_parts(path.0, len))
     };
-    Ok(path.join("Steam Frame 6 GHz Tool"))
+    Ok(PathBuf::from(value).join("Steam Frame 6 GHz Tool"))
 }
 
 fn command(dir: &Path) -> String {
@@ -168,19 +179,106 @@ pub struct State {
     pub needs_update: bool,
     pub needs_repair: bool,
 }
-fn different_binary(installed: &[u8], current: &[u8]) -> bool {
-    installed.len() != current.len() || Sha256::digest(installed) != Sha256::digest(current)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BinaryStamp {
+    volume: u32,
+    index: (u32, u32),
+    size: u64,
+    created: i64,
+    written: i64,
+    changed: i64,
 }
-fn copy_state(installed: std::io::Result<Vec<u8>>, current: &[u8]) -> Result<(bool, bool)> {
-    match installed {
-        Ok(installed) => Ok((different_binary(&installed, current), false)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((false, true)),
-        Err(e) => Err(format!("读取服务程序副本失败：{e}")),
+
+impl BinaryStamp {
+    fn read(file: &File) -> io::Result<Self> {
+        let handle = file.as_raw_handle();
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        let mut times = FILE_BASIC_INFO::default();
+        if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0
+            || unsafe {
+                GetFileInformationByHandleEx(
+                    handle, FileBasicInfo, (&mut times as *mut FILE_BASIC_INFO).cast(),
+                    size_of::<FILE_BASIC_INFO>() as u32,
+                )
+            } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            volume: info.dwVolumeSerialNumber,
+            index: (info.nFileIndexHigh, info.nFileIndexLow),
+            size: (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow),
+            created: times.CreationTime,
+            written: times.LastWriteTime,
+            changed: times.ChangeTime,
+        })
     }
 }
+
+type CopyCache = Option<((BinaryStamp, BinaryStamp), bool)>;
+
+fn sha256(mut input: impl Read) -> io::Result<[u8; 32]> {
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        match input.read(&mut buffer) {
+            Ok(0) => return Ok(hash.finalize().into()),
+            Ok(n) => hash.update(&buffer[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn copy_state(
+    installed: io::Result<File>,
+    current: &File,
+    cache: &mut CopyCache,
+) -> Result<(bool, bool)> {
+    let installed = match installed {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            *cache = None;
+            return Ok((false, true));
+        }
+        Err(e) => return Err(format!("读取服务程序副本失败：{e}")),
+    };
+    let read_stamps = || -> Result<_> {
+        Ok((
+            BinaryStamp::read(&installed).map_err(|e| format!("读取服务程序副本失败：{e}"))?,
+            BinaryStamp::read(current).map_err(|e| format!("读取当前程序失败：{e}"))?,
+        ))
+    };
+    let stamps = read_stamps()?;
+    if let Some((cached, different)) = *cache
+        && cached == stamps
+    {
+        return Ok((different, false));
+    }
+    *cache = None;
+    let different = stamps.0.size != stamps.1.size
+        || sha256(&installed).map_err(|e| format!("读取服务程序副本失败：{e}"))?
+            != sha256(current).map_err(|e| format!("读取当前程序失败：{e}"))?;
+    if read_stamps()? != stamps {
+        return Err("比对时程序文件发生变化，请重试".into());
+    }
+    *cache = Some((stamps, different));
+    Ok((different, false))
+}
+
 pub fn state() -> Result<State> {
+    state_with_cache(&mut None)
+}
+
+pub fn poll_state() -> Result<State> {
+    static CACHE: Mutex<CopyCache> = Mutex::new(None);
+    state_with_cache(&mut CACHE.lock().unwrap_or_else(|error| error.into_inner()))
+}
+
+fn state_with_cache(cache: &mut CopyCache) -> Result<State> {
     let manager = Sc::manager(SC_MANAGER_CONNECT)?;
     let Some(service) = manager.open(SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS)? else {
+        *cache = None;
         return Ok(State::default());
     };
     let dir = directory()?;
@@ -191,9 +289,9 @@ pub fn state() -> Result<State> {
         "读取服务运行状态",
     )?;
     let running = status.dwCurrentState != SERVICE_STOPPED;
-    let current = fs::read(std::env::current_exe().map_err(|e| e.to_string())?)
+    let current = File::open(std::env::current_exe().map_err(|e| e.to_string())?)
         .map_err(|e| format!("读取当前程序失败：{e}"))?;
-    let (needs_update, needs_repair) = copy_state(fs::read(dir.join(EXE)), &current)?;
+    let (needs_update, needs_repair) = copy_state(File::open(dir.join(EXE)), &current, cache)?;
     Ok(State {
         installed: true,
         paused: !running && dir.join(PAUSED).exists(),
@@ -460,9 +558,6 @@ pub fn uninstall() -> Result<String> {
     Ok("自动应用已关闭并卸载；原程序旁的 logs 目录保留。不会撤销适配器当前的运行时设置。".into())
 }
 
-pub fn read_log() -> Result<String> {
-    logs::read(&log_directory()?)
-}
 fn log(run: &Run, text: &str) -> Result<()> {
     run.logs.write(text)
 }
@@ -781,15 +876,42 @@ mod tests {
     }
     #[test]
     fn service_copy_mismatch_is_detected() {
-        assert!(!different_binary(b"same", b"same"));
-        assert!(different_binary(b"old", b"new"));
+        let bytes = vec![b'x'; 140 * 1024];
+        let mut changed = bytes.clone();
+        changed[130 * 1024] = b'y';
+        assert_eq!(sha256(bytes.as_slice()).unwrap(), <[u8; 32]>::from(Sha256::digest(&bytes)));
+        assert_ne!(sha256(bytes.as_slice()).unwrap(), sha256(changed.as_slice()).unwrap());
     }
     #[test]
     fn missing_service_copy_requires_repair_but_access_errors_are_not_hidden() {
-        assert_eq!(copy_state(Ok(b"same".to_vec()), b"same").unwrap(), (false, false));
-        assert_eq!(copy_state(Ok(b"old".to_vec()), b"new").unwrap(), (true, false));
-        assert_eq!(copy_state(Err(std::io::Error::from(std::io::ErrorKind::NotFound)), b"new").unwrap(), (false, true));
-        assert!(copy_state(Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)), b"new").is_err());
+        let dir = TestDir::new();
+        let installed = dir.0.join(EXE);
+        let current = dir.0.join(LOG);
+        fs::write(&current, b"new").unwrap();
+        fs::write(&installed, b"new").unwrap();
+        let mut cache = None;
+        let compare = |cache: &mut CopyCache| {
+            copy_state(File::open(&installed), &File::open(&current).unwrap(), cache)
+        };
+        assert_eq!(compare(&mut cache).unwrap(), (false, false));
+        assert_eq!(compare(&mut cache).unwrap(), (false, false));
+        // Replace with the same length and modification time.
+        let modified = fs::metadata(&installed).unwrap().modified().unwrap();
+        let replacement = dir.0.join(PAUSED);
+        fs::write(&replacement, b"old").unwrap();
+        File::options().write(true).open(&replacement).unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified)).unwrap();
+        fs::remove_file(&installed).unwrap();
+        fs::rename(&replacement, &installed).unwrap();
+        assert_eq!(compare(&mut cache).unwrap(), (true, false));
+        fs::remove_file(&installed).unwrap();
+        assert_eq!(compare(&mut cache).unwrap(), (false, true));
+        assert!(cache.is_none());
+        assert!(copy_state(
+            Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            &File::open(&current).unwrap(),
+            &mut cache,
+        ).is_err());
     }
     #[test]
     fn access_errors_explain_how_to_restart_as_administrator() {

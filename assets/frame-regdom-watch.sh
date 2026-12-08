@@ -88,8 +88,22 @@ done
 if stdbuf -oL iw event -T | {
   repair
   echo 'Monitoring regulatory changes.'
-  # The event text is only a wake-up signal; never parse its unstable format.
-  while IFS= read -r _; do repair; done
+  # A burst schedules one check, including a trailing check if events stop.
+  # Do not depend on the event text or start subprocesses for the cooldown.
+  next_check=$((SECONDS + 5))
+  while IFS= read -r _; do
+    while (( (remaining = next_check - SECONDS) > 0 )); do
+      if IFS= read -r -t "$remaining" _; then
+        continue
+      elif (( $? > 128 || SECONDS >= next_check )); then
+        break # The pending check is due.
+      else
+        break 2 # The event stream closed.
+      fi
+    done
+    repair
+    next_check=$((SECONDS + 5))
+  done
 }; then
   echo 'Regulatory event stream closed unexpectedly.' >&2
 else

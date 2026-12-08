@@ -1,4 +1,5 @@
 use gpui_kit::{prelude::*, *};
+use std::io::{BufWriter, Write};
 use gpui_kit::component::{Disableable, Icon, Sizable, button::{Button, ButtonVariants}, checkbox::Checkbox, input::{Input, InputState}, scroll::ScrollableElement};
 
 const INK: u32 = 0x1f3445;
@@ -18,23 +19,25 @@ pub(crate) struct FrameView {
 }
 
 impl FrameView {
-    pub(crate) fn new(demo: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(demo: bool, log: Option<logs::GuiLog>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.spawn(async move |this, cx| loop {
             let Some(this) = this.upgrade() else { break };
             let interval = this.update(cx, |view, cx| {
-                let previous = view.workflow.lines.len();
                 view.workflow.poll();
                 view.poll_exports();
-                if previous != view.workflow.lines.len() { view.result_scroll.scroll_to_bottom(); }
-                share_logs(view.workflow.take_log());
+                let lines = view.workflow.take_log();
+                if !lines.is_empty() { view.result_scroll.scroll_to_bottom(); }
+                share_logs(lines);
                 cx.notify();
                 if view.workflow.scan.is_some() { std::time::Duration::from_millis(16) }
                 else { std::time::Duration::from_millis(180) }
             });
             cx.background_executor().timer(interval).await;
         }).detach();
+        let mut workflow = FrameUi::new(demo);
+        workflow.log = log;
         Self {
-            workflow: FrameUi::new(demo),
+            workflow,
             ip: cx.new(|cx| InputState::new(window, cx)),
             username: cx.new(|cx| InputState::new(window, cx).default_value("steamos")),
             password: cx.new(|cx| InputState::new(window, cx).masked(true)),
@@ -86,14 +89,29 @@ impl FrameView {
     fn export_log(&mut self) {
         if self.export_receiver.is_some() { return; }
         let filter = t("日志", "Log").to_owned();
-        let text = format!("\u{feff}{}\n", self.workflow.lines.join("\n"));
+        let log = self.workflow.log.clone();
+        let preview = self.workflow.lines.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         self.export_receiver = Some(rx);
         std::thread::spawn(move || {
             let result = std::panic::catch_unwind(|| {
                 if let Some(path) = rfd::FileDialog::new().add_filter(filter.as_str(), &["txt"])
                     .set_file_name("steam-frame-headset-log.txt").save_file() {
-                    std::fs::write(&path, text).map_err(|e| e.to_string())?;
+                    let files = log.as_ref().map(logs::GuiLog::files).transpose()?;
+                    let mut output = BufWriter::new(std::fs::File::create(&path).map_err(|e| e.to_string())?);
+                    output.write_all("\u{feff}".as_bytes()).map_err(|e| e.to_string())?;
+                    if files.as_ref().is_none_or(|files| files.omitted) {
+                        writeln!(output, "{}", t(
+                            "日志写入异常，导出内容可能不完整。",
+                            "Some log entries may be missing because of a write error.",
+                        )).map_err(|e| e.to_string())?;
+                    }
+                    if let Some(run) = files.as_ref().and_then(|files| files.headset.as_ref()) {
+                        run.stream(&mut output)?;
+                    } else {
+                        preview.write_to(&mut output).map_err(|e| e.to_string())?;
+                    }
+                    output.flush().map_err(|e| e.to_string())?;
                     Ok(Some(path))
                 } else { Ok(None) }
             }).unwrap_or_else(|_| Err("保存对话框意外终止".into()));
@@ -127,8 +145,7 @@ impl FrameView {
                 self.workflow.error_dialog = Some(format!("{} {error}", t("日志导出失败。", "Could not export the log.")));
                 self.workflow.result = Some(frame::SetupResult::Failed);
                 let line = format!("[ERROR] {} {error}", t("日志导出失败。", "Could not export the log."));
-                self.workflow.lines.push(line.clone());
-                self.workflow.exported.push(line);
+                self.workflow.record(line);
             }
         }
         let service_export = self.service_export_receiver.as_ref().and_then(|rx| match rx.try_recv() {
@@ -196,10 +213,10 @@ impl Render for FrameView {
                             this.workflow.cancel_scan();
                             cx.notify();
                         }))))
-                .when(self.workflow.large_scan, |row| row
+                .when(self.workflow.large_scan && !self.workflow.demo, |row| row
                     .child(Self::help_link(Button::new("large-scan").label(t("继续扫描", "Scan anyway")))
                         .on_click(cx.listener(|this, _, _, cx| { this.workflow.start_scan(); cx.notify(); })))))
-            .child(Button::new("scan").disabled(busy).icon(Icon::default().data(include_bytes!("../assets/refresh.svg")).rotate(radians(refresh_angle))).ghost()
+            .child(Button::new("scan").disabled(busy || self.workflow.demo).icon(Icon::default().data(include_bytes!("../assets/refresh.svg")).rotate(radians(refresh_angle))).ghost()
                 .accessibility_label(t("重新扫描", "Rescan"))
                 .tooltip(t("重新扫描", "Rescan"))
                 .on_click(cx.listener(|this, _, _, cx| { this.workflow.scan(); cx.notify(); })));
@@ -229,7 +246,7 @@ impl Render for FrameView {
                         .child(Button::new("probe").label(t("连接并设置", "Connect and set up")).primary().disabled(busy)
                             .on_click(cx.listener(|this, _, window, cx| { if !this.workflow.busy() && !this.workflow.demo { this.run_probe(window, cx); } }))))));
         let lines = crate::gpui_log::text("headset-log-text", self.workflow.lines.iter()
-            .map(|line| (line.clone(), crate::ui_log::level(line) == crate::ui_log::Level::Error)));
+            .map(|line| (line.as_str(), crate::ui_log::level(line) == crate::ui_log::Level::Error)));
         let mut page = div().size_full().relative().bg(rgb(0xf7fafc)).flex().flex_col()
             .child(body)
             .child(div().flex_1().min_h(px(0.)).px_4().pb_4().flex()
@@ -297,7 +314,7 @@ mod interaction_tests {
     #[gpui_kit::test]
     fn cancel_clears_masked_ssh_input(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let handle = cx.open_window(size(px(860.), px(760.)), |window, cx| FrameView::new(true, window, cx));
+        let handle = cx.open_window(size(px(860.), px(760.)), |window, cx| FrameView::new(true, None, window, cx));
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             window.click("ssh-password", cx);

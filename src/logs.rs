@@ -2,15 +2,21 @@
 use crate::{backend, protocol::Result};
 use std::{
     cell::{Cell, RefCell},
+    collections::{BTreeSet, VecDeque},
     fs::{self, File, OpenOptions},
     hash::{DefaultHasher, Hash, Hasher},
-    io::{Read, Write},
+    io::{self, BufWriter, Read, Seek, SeekFrom, Write},
     os::windows::{
         fs::{MetadataExt, OpenOptionsExt},
         io::AsRawHandle,
     },
     path::{Component, Path, PathBuf, Prefix},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError},
+    },
+    thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime},
 };
 use windows_sys::Win32::Storage::FileSystem::*;
@@ -18,7 +24,73 @@ use windows_sys::Win32::Storage::FileSystem::*;
 const MAX_SIZE: u64 = 1_048_576;
 const KEEP_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const PREVIEW_BYTES: usize = 256 * 1024;
+const PREVIEW_LINES: usize = 1_000;
+const PREVIEW_FILES: usize = 32;
+const WRITE_INTERVAL: Duration = Duration::from_millis(250);
+const WRITE_QUEUE: usize = 512;
+const MAX_QUEUED_RECORD: usize = 64 * 1024;
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Debug, Default)]
+pub struct RecentLines {
+    records: VecDeque<String>,
+    bytes: usize,
+    lines: usize,
+}
+
+impl RecentLines {
+    pub fn push(&mut self, text: &str) {
+        let line_end = text.match_indices('\n').nth(PREVIEW_LINES - 1)
+            .map_or(text.len(), |(offset, _)| offset);
+        let mut end = line_end.min(PREVIEW_BYTES - 1);
+        if end < text.len() {
+            end = end.min(PREVIEW_BYTES - 1 - '…'.len_utf8());
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+        }
+        let mut record = text[..end].to_owned();
+        if end < text.len() {
+            record.push('…');
+        }
+        let lines = line_count(&record);
+        let bytes = record.len() + 1;
+        while self.lines + lines > PREVIEW_LINES || self.bytes + bytes > PREVIEW_BYTES {
+            let oldest = self.records.pop_front().expect("preview contains an older record");
+            self.bytes -= oldest.len() + 1;
+            self.lines -= line_count(&oldest);
+        }
+        self.bytes += bytes;
+        self.lines += lines;
+        self.records.push_back(record);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &String> {
+        self.records.iter()
+    }
+
+    pub fn drain(&mut self) -> impl Iterator<Item = String> + '_ {
+        self.bytes = 0;
+        self.lines = 0;
+        self.records.drain(..)
+    }
+
+    pub fn write_to(&self, output: &mut impl Write) -> io::Result<()> {
+        for record in &self.records {
+            writeln!(output, "{record}")?;
+        }
+        Ok(())
+    }
+}
+
+fn line_count(record: &str) -> usize {
+    1 + record.bytes().filter(|&byte| byte == b'\n').count()
+}
 
 pub fn beside(exe: &Path) -> Result<PathBuf> {
     Ok(exe.parent().ok_or("无法确定程序目录")?.join("logs"))
@@ -60,13 +132,15 @@ fn lock_directories(dir: &Path) -> Result<Vec<File>> {
     Ok(handles)
 }
 
-fn files(dir: &Path, prefix: &str) -> Result<Vec<PathBuf>> {
-    let mut paths = Vec::new();
+fn for_each_file(
+    dir: &Path,
+    prefix: &str,
+    mut visit: impl FnMut(PathBuf),
+) -> Result<()> {
     for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name
+        if name.to_string_lossy()
             .strip_prefix(prefix)
             .and_then(|s| s.strip_prefix('-'))
             .and_then(|s| s.strip_suffix(".log"))
@@ -74,28 +148,49 @@ fn files(dir: &Path, prefix: &str) -> Result<Vec<PathBuf>> {
                 !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit() || b"-TZ".contains(&c))
             })
         {
-            paths.push(entry.path());
+            visit(entry.path());
         }
     }
-    paths.sort();
-    Ok(paths)
+    Ok(())
+}
+
+fn file_stem(prefix: &str) -> String {
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let stamp = backend::timestamp().replace([':', '.'], "");
+    format!("{prefix}-{stamp}-{}-{sequence:020}", std::process::id())
+}
+
+#[derive(Clone, Debug)]
+pub struct RunFiles {
+    dir: PathBuf,
+    prefix: String,
+}
+
+impl RunFiles {
+    pub fn stream(&self, output: &mut impl Write) -> Result<()> {
+        stream_files(&self.dir, &self.prefix, false, output)
+    }
 }
 
 pub struct Session {
     pub dir: PathBuf,
-    prefix: &'static str,
-    file: RefCell<File>,
+    prefix: String,
+    file: RefCell<BufWriter<File>>,
+    size: Cell<u64>,
+    dirty: Cell<bool>,
     last_cleanup: Cell<Instant>,
     _directories: Vec<File>,
 }
 impl Session {
     pub fn new(dir: &Path) -> Result<Self> {
-        Self::new_named(dir, "auto")
+        Self::new_named(dir, "auto".into())
     }
-    pub fn new_program(dir: &Path) -> Result<Self> {
-        Self::new_named(dir, "program")
+
+    fn new_gui(dir: &Path, prefix: &str) -> Result<Self> {
+        Self::new_named(dir, file_stem(prefix))
     }
-    fn new_named(dir: &Path, prefix: &'static str) -> Result<Self> {
+
+    fn new_named(dir: &Path, prefix: String) -> Result<Self> {
         if !local_absolute(dir) {
             return Err("日志目录必须是本地绝对路径，不能含上级路径或数据流".into());
         }
@@ -107,21 +202,26 @@ impl Session {
             Err(e) => return Err(format!("创建日志目录失败：{e}")),
         }
         directories.extend(lock_directories(dir)?);
-        let file = Self::new_file(dir, prefix)?;
+        let file = Self::new_file(dir, &prefix)?;
         Self::cleanup(dir)?;
         Ok(Self {
             dir: dir.to_owned(),
             prefix,
-            file: RefCell::new(file),
+            file: RefCell::new(BufWriter::with_capacity(32 * 1024, file)),
+            size: Cell::new(0),
+            dirty: Cell::new(false),
             last_cleanup: Cell::new(Instant::now()),
             _directories: directories,
         })
     }
     fn new_file(dir: &Path, prefix: &str) -> Result<File> {
         let file = loop {
-            let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-            let stamp = backend::timestamp().replace([':', '.'], "");
-            let name = format!("{prefix}-{stamp}-{}-{sequence:020}.log", std::process::id());
+            let name = if prefix == "auto" {
+                format!("{}.log", file_stem(prefix))
+            } else {
+                let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+                format!("{prefix}-{sequence:020}.log")
+            };
             // Never append to a pre-existing, potentially attacker-controlled file.
             match OpenOptions::new()
                 .write(true)
@@ -138,89 +238,391 @@ impl Session {
     }
     fn cleanup(dir: &Path) -> Result<()> {
         let now = SystemTime::now();
-        for path in files(dir, "auto")?.into_iter().chain(files(dir, "program")?) {
-            let Ok(metadata) = fs::symlink_metadata(&path) else { continue };
-            if metadata.is_file()
-                && metadata.modified().ok()
-                    .and_then(|modified| now.duration_since(modified).ok())
-                    .is_some_and(|age| age >= KEEP_AGE)
-            {
-                // An active file stays locked; retry it at the next cleanup.
-                let _ = fs::remove_file(path);
-            }
+        for prefix in ["auto", "program", "headset"] {
+            for_each_file(dir, prefix, |path| {
+                let Ok(metadata) = fs::symlink_metadata(&path) else { return };
+                if metadata.is_file()
+                    && metadata.modified().ok()
+                        .and_then(|modified| now.duration_since(modified).ok())
+                        .is_some_and(|age| age >= KEEP_AGE)
+                {
+                    // An active file stays locked; retry it at the next cleanup.
+                    let _ = fs::remove_file(path);
+                }
+            })?;
         }
         Ok(())
     }
-    pub fn write(&self, text: &str) -> Result<()> {
+
+    fn append(&self, text: &str) -> Result<()> {
         if self.last_cleanup.get().elapsed() >= CLEANUP_INTERVAL {
             Self::cleanup(&self.dir)?;
             self.last_cleanup.set(Instant::now());
         }
-        let mut file = self.file.borrow_mut();
-        if file.metadata().map_err(|e| e.to_string())?.len() >= MAX_SIZE {
-            *file = Self::new_file(&self.dir, self.prefix)?;
+        if self.size.get() >= MAX_SIZE {
+            self.flush()?;
+            *self.file.borrow_mut() = BufWriter::with_capacity(
+                32 * 1024, Self::new_file(&self.dir, &self.prefix)?,
+            );
+            self.size.set(0);
         }
-        writeln!(file, "[{}] {text}", backend::timestamp()).map_err(|e| e.to_string())?;
-        file.sync_data().map_err(|e| e.to_string())
+        self.dirty.set(true);
+        writeln!(self.file.borrow_mut(), "{text}").map_err(|e| e.to_string())?;
+        self.size.set(self.size.get() + text.len() as u64 + 1);
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<()> {
+        if self.dirty.get() {
+            let mut file = self.file.borrow_mut();
+            file.flush().and_then(|()| file.get_ref().sync_data())
+                .map_err(|e| e.to_string())?;
+            self.dirty.set(false);
+        }
+        Ok(())
+    }
+
+    pub fn write(&self, text: &str) -> Result<()> {
+        self.append(&format!("[{}] {text}", backend::timestamp()))?;
+        self.flush()
+    }
+
+    fn run_files(&self) -> RunFiles {
+        RunFiles { dir: self.dir.clone(), prefix: self.prefix.clone() }
     }
 }
 
-pub fn read(dir: &Path) -> Result<String> {
+fn open_log(path: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    if info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0
+        || info.nNumberOfLinks != 1
+    {
+        return Err("拒绝读取链接或非普通日志文件".into());
+    }
+    Ok(file)
+}
+
+fn stream_files(dir: &Path, prefix: &str, headings: bool, output: &mut impl Write) -> Result<()> {
     if !dir.try_exists().map_err(|e| e.to_string())? {
-        return Ok(String::new());
+        return Ok(());
     }
     let _directories = lock_directories(dir)?;
-    let paths = files(dir, "auto")?;
-    let mut text = String::new();
-    for path in &paths {
-        let file = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
-            .map_err(|e| e.to_string())?;
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-            return Err(std::io::Error::last_os_error().to_string());
+    let mut paths = Vec::new();
+    for_each_file(dir, prefix, |path| paths.push(path))?;
+    paths.sort_unstable();
+    for path in paths {
+        let file = open_log(&path)?;
+        if headings {
+            writeln!(output, "--- {} ---", path.file_name().unwrap().to_string_lossy())
+                .map_err(|e| e.to_string())?;
         }
-        if info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0
-            || info.nNumberOfLinks != 1
-        {
-            return Err("拒绝读取链接或非普通日志文件".into());
-        }
-        text.push_str(&format!(
-            "--- {} ---\n",
-            path.file_name().unwrap().to_string_lossy()
-        ));
-        file.take(MAX_SIZE + 65_536)
-            .read_to_string(&mut text)
-            .map_err(|e| e.to_string())?;
+        // Snapshot the length so an active writer cannot extend the export indefinitely.
+        let len = file.metadata().map_err(|e| e.to_string())?.len();
+        io::copy(&mut file.take(len), output).map_err(|e| e.to_string())?;
     }
-    Ok(text)
+    Ok(())
 }
 
-/// Cheap snapshot key: the UI only reloads text when retained files change.
-pub fn revision(dir: &Path) -> Result<u64> {
+pub fn stream_service(dir: &Path, output: &mut impl Write) -> Result<()> {
+    stream_files(dir, "auto", true, output)
+}
+
+#[cfg(test)]
+pub fn read(dir: &Path) -> Result<String> {
+    let mut data = Vec::new();
+    stream_service(dir, &mut data)?;
+    String::from_utf8(data).map_err(|e| e.to_string())
+}
+
+pub fn service_preview(dir: &Path, previous: Option<u64>) -> Result<(u64, Option<RecentLines>)> {
     let mut hash = DefaultHasher::new();
     dir.hash(&mut hash);
-    if dir.try_exists().map_err(|e| e.to_string())? {
-        let _directories = lock_directories(dir)?;
-        for path in files(dir, "auto")? {
-            let metadata = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
-            path.hash(&mut hash);
-            metadata.len().hash(&mut hash);
-            metadata
-                .modified()
-                .map_err(|e| e.to_string())?
-                .hash(&mut hash);
+    if !dir.try_exists().map_err(|e| e.to_string())? {
+        let revision = hash.finish();
+        return Ok((revision, (previous != Some(revision)).then(RecentLines::default)));
+    }
+    let _directories = lock_directories(dir)?;
+    let mut newest = BTreeSet::new();
+    for_each_file(dir, "auto", |path| {
+        newest.insert(path);
+        if newest.len() > PREVIEW_FILES {
+            newest.pop_first();
+        }
+    })?;
+    for path in &newest {
+        let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+        path.hash(&mut hash);
+        metadata.len().hash(&mut hash);
+        metadata.modified().map_err(|e| e.to_string())?.hash(&mut hash);
+    }
+    let revision = hash.finish();
+    if previous == Some(revision) {
+        return Ok((revision, None));
+    }
+
+    let mut remaining = PREVIEW_BYTES;
+    let mut chunks = Vec::new();
+    for path in newest.iter().rev() {
+        if remaining == 0 {
+            break;
+        }
+        let mut file = open_log(path)?;
+        let len = file.metadata().map_err(|e| e.to_string())?.len();
+        let count = len.min(remaining as u64);
+        let offset = len - count;
+        file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+        let mut bytes = Vec::new();
+        file.take(count).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        remaining -= bytes.len();
+        let start = if offset == 0 {
+            0
+        } else {
+            // The first bytes may be in the middle of a line or a UTF-8 character.
+            bytes.iter().position(|&byte| byte == b'\n').map_or(bytes.len(), |i| i + 1)
+        };
+        chunks.push((bytes, start));
+    }
+
+    let mut preview = RecentLines::default();
+    for (bytes, start) in chunks.into_iter().rev() {
+        for line in String::from_utf8_lossy(&bytes[start..]).lines() {
+            preview.push(line);
         }
     }
-    Ok(hash.finish())
+    Ok((revision, Some(preview)))
+}
+
+pub struct GuiFiles {
+    pub program: Option<RunFiles>,
+    pub headset: Option<RunFiles>,
+    pub omitted: bool,
+}
+
+enum WriteRequest {
+    Record { text: String, headset: bool },
+    Flush(mpsc::Sender<GuiFiles>),
+    Stop,
+}
+
+#[derive(Clone)]
+pub struct GuiLog {
+    sender: SyncSender<WriteRequest>,
+    error: Arc<Mutex<Option<String>>>,
+    omitted: Arc<AtomicBool>,
+}
+
+impl GuiLog {
+    pub fn start() -> io::Result<(Self, JoinHandle<()>)> {
+        let (sender, receiver) = mpsc::sync_channel(WRITE_QUEUE);
+        let log = Self {
+            sender,
+            error: Arc::default(),
+            omitted: Arc::default(),
+        };
+        let error = log.error.clone();
+        let omitted = log.omitted.clone();
+        let worker = thread::Builder::new().name("gui-log".into())
+            .spawn(move || {
+                let directory = std::env::current_exe().map_err(|e| e.to_string())
+                    .and_then(|exe| beside(&exe));
+                write_gui_logs(receiver, &error, &omitted, directory);
+            })?;
+        Ok((log, worker))
+    }
+
+    pub fn record(&self, text: String, headset: bool) {
+        if text.len() > MAX_QUEUED_RECORD {
+            let mut end = MAX_QUEUED_RECORD - '…'.len_utf8();
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            let text = format!("{}…", &text[..end]);
+            self.omitted.store(true, Ordering::Relaxed);
+            self.enqueue(text, headset);
+        } else {
+            self.enqueue(text, headset);
+        }
+    }
+
+    fn enqueue(&self, text: String, headset: bool) {
+        if let Err(error) = self.sender.try_send(WriteRequest::Record { text, headset }) {
+            self.omitted.store(true, Ordering::Relaxed);
+            let message = match error {
+                TrySendError::Full(_) => "日志写入队列已满，部分日志未写入磁盘",
+                TrySendError::Disconnected(_) => "程序日志写入线程已退出",
+            };
+            *self.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(message.into());
+        }
+    }
+
+    pub fn take_error(&self) -> Option<String> {
+        self.error.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    // Only the export worker waits for this barrier.
+    pub fn files(&self) -> Result<GuiFiles> {
+        let (sender, receiver) = mpsc::channel();
+        self.sender.send(WriteRequest::Flush(sender)).map_err(|e| e.to_string())?;
+        receiver.recv().map_err(|e| e.to_string())
+    }
+
+    pub fn finish(&self, worker: JoinHandle<()>) {
+        let _ = self.sender.send(WriteRequest::Stop);
+        let _ = worker.join();
+    }
+}
+
+fn write_gui_logs(
+    receiver: Receiver<WriteRequest>,
+    error: &Mutex<Option<String>>,
+    omitted: &AtomicBool,
+    directory: Result<PathBuf>,
+) {
+    let open = |prefix| directory.as_ref().map_err(Clone::clone)
+        .and_then(|dir| Session::new_gui(dir, prefix));
+    let report = |message| {
+        omitted.store(true, Ordering::Relaxed);
+        *error.lock().unwrap_or_else(|e| e.into_inner()) = Some(message);
+    };
+    let program = open("program");
+    if let Err(message) = &program {
+        report(message.clone());
+    }
+    let mut headset = None;
+    let mut deadline: Option<Instant> = None;
+    let flush = |headset: &Option<Result<Session>>| {
+        for session in program.iter().chain(headset.iter().filter_map(|item| item.as_ref().ok())) {
+            if let Err(message) = session.flush() {
+                report(message);
+            }
+        }
+    };
+    loop {
+        let request = match deadline {
+            Some(at) if Instant::now() >= at => Err(RecvTimeoutError::Timeout),
+            Some(at) => receiver.recv_timeout(at.saturating_duration_since(Instant::now())),
+            None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match request {
+            Ok(WriteRequest::Record { text, headset: is_headset }) => {
+                let stamped = if is_headset {
+                    let session = headset.get_or_insert_with(|| open("headset"));
+                    match session {
+                        Ok(session) => {
+                            if let Err(message) = session.append(&text) {
+                                report(message);
+                            }
+                        }
+                        Err(message) => report(message.clone()),
+                    }
+                    format!("[{}] {text}", backend::timestamp())
+                } else {
+                    text
+                };
+                if let Ok(session) = &program
+                    && let Err(message) = session.append(&stamped)
+                {
+                    report(message);
+                }
+                deadline.get_or_insert_with(|| Instant::now() + WRITE_INTERVAL);
+            }
+            Ok(WriteRequest::Flush(reply)) => {
+                flush(&headset);
+                deadline = None;
+                let _ = reply.send(GuiFiles {
+                    program: program.as_ref().ok().map(Session::run_files),
+                    headset: headset.as_ref().and_then(|item| item.as_ref().ok()).map(Session::run_files),
+                    omitted: omitted.load(Ordering::Relaxed),
+                });
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                flush(&headset);
+                deadline = None;
+            }
+            Ok(WriteRequest::Stop) | Err(RecvTimeoutError::Disconnected) => {
+                flush(&headset);
+                break;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_lines_evict_old_records_and_keep_utf8_when_truncating() {
+        let mut recent = RecentLines::default();
+        for _ in 0..PREVIEW_LINES {
+            recent.push("old");
+        }
+        recent.push("two\nlines");
+        assert_eq!(recent.lines, PREVIEW_LINES);
+        assert_eq!(recent.iter().count(), PREVIEW_LINES - 1);
+        assert_eq!(recent.iter().next_back().unwrap(), "two\nlines");
+
+        recent.push(&"界".repeat(PREVIEW_BYTES));
+        assert_eq!(recent.iter().count(), 1);
+        assert!(recent.bytes <= PREVIEW_BYTES);
+        assert!(recent.iter().next().unwrap().ends_with('…'));
+        assert_eq!(recent.drain().count(), 1);
+        assert!(recent.is_empty() && recent.lines == 0 && recent.bytes == 0);
+    }
+
+    #[test]
+    fn service_preview_is_bounded_but_export_streams_all_retained_files() {
+        let dir = std::env::temp_dir().join(file_stem("steam-frame-preview-test"));
+        let session = Session::new(&dir).unwrap();
+        session.write("first retained entry").unwrap();
+        session.write(&"界".repeat(PREVIEW_BYTES)).unwrap();
+        session.write("latest entry").unwrap();
+        let (revision, preview) = service_preview(&dir, None).unwrap();
+        let preview = preview.unwrap();
+        assert!(preview.bytes <= PREVIEW_BYTES && preview.lines <= PREVIEW_LINES);
+        assert!(preview.iter().any(|line| line.ends_with("latest entry")));
+        assert!(!preview.iter().any(|line| line.ends_with("first retained entry")));
+        assert!(service_preview(&dir, Some(revision)).unwrap().1.is_none());
+        let mut output = Vec::new();
+        stream_service(&dir, &mut output).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.len() > PREVIEW_BYTES);
+        assert!(text.contains("first retained entry") && text.contains("latest entry"));
+        drop(session);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn writer_flushes_before_export_and_keeps_headset_export_separate() {
+        let dir = std::env::temp_dir().join(file_stem("steam-frame-writer-test"));
+        let (sender, receiver) = mpsc::sync_channel(WRITE_QUEUE);
+        let log = GuiLog { sender, error: Arc::default(), omitted: Arc::default() };
+        let (error, omitted, destination) = (log.error.clone(), log.omitted.clone(), dir.clone());
+        let worker = thread::spawn(move || write_gui_logs(receiver, &error, &omitted, Ok(destination)));
+        log.record("app only".into(), false);
+        log.record("headset entry".into(), true);
+        let files = log.files().unwrap();
+        assert!(!files.omitted);
+        let mut program = Vec::new();
+        files.program.unwrap().stream(&mut program).unwrap();
+        let program = String::from_utf8(program).unwrap();
+        assert!(program.contains("app only") && program.contains("headset entry"));
+        let mut headset = Vec::new();
+        files.headset.unwrap().stream(&mut headset).unwrap();
+        assert_eq!(headset, b"headset entry\n");
+        log.finish(worker);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn logs_use_executable_parent_not_working_directory_or_service_copy() {
         assert_eq!(
@@ -267,7 +669,7 @@ mod tests {
     fn program_logs_do_not_appear_in_service_log_reader() {
         let dir = std::env::temp_dir().join(format!("steam-frame-program-log-test-{}-{}",
             std::process::id(), SEQUENCE.fetch_add(1, Ordering::Relaxed)));
-        let program = Session::new_program(&dir).unwrap();
+        let program = Session::new_gui(&dir, "program").unwrap();
         program.write("program only").unwrap();
         assert!(read(&dir).unwrap().is_empty());
         let service = Session::new(&dir).unwrap();

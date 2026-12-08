@@ -11,12 +11,12 @@ pub fn pane(id: &'static str, scroll: &ScrollHandle, content: TextView) -> Div {
         .vertical_scrollbar(scroll)
 }
 
-fn document(rows: impl IntoIterator<Item = (String, bool)>) -> (String, Vec<Range<usize>>) {
+fn document(rows: impl IntoIterator<Item = (impl AsRef<str>, bool)>) -> (String, Vec<Range<usize>>) {
     let mut text = String::new();
     let mut errors = Vec::new();
     for (line, error) in rows {
         let start = text.len();
-        text.push_str(&line);
+        text.push_str(line.as_ref());
         if error && text.len() > start { errors.push(start..text.len()); }
         text.push('\n');
     }
@@ -25,7 +25,7 @@ fn document(rows: impl IntoIterator<Item = (String, bool)>) -> (String, Vec<Rang
     (format!("{fence}\n{text}{fence}"), errors)
 }
 
-pub fn text(id: &'static str, rows: impl IntoIterator<Item = (String, bool)>) -> TextView {
+pub fn text(id: &'static str, rows: impl IntoIterator<Item = (impl AsRef<str>, bool)>) -> TextView {
     let (source, errors) = document(rows);
     TextView::markdown(id, source)
         .selectable(true)
@@ -45,7 +45,7 @@ mod tests {
     use gpui_kit::{AppContext, TestAppContext};
     #[test]
     fn logs_are_literal_and_error_offsets_are_utf8_bytes() {
-        let (source, errors) = document([("<tag> ~~~ `command`".into(), false), ("[ERROR] 错误".into(), true)]);
+        let (source, errors) = document([("<tag> ~~~ `command`", false), ("[ERROR] 错误", true)]);
         assert!(source.starts_with("~~~~\n<tag> ~~~ `command`\n"));
         let body = source.strip_prefix("~~~~\n").unwrap();
         assert_eq!(&body[errors[0].clone()], "[ERROR] 错误");
@@ -55,7 +55,7 @@ mod tests {
     fn select_all_preserves_multiline_plain_text(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
-            let (source, _) = document([("first <&>".into(), false), ("[ERROR] 中文".into(), true)]);
+            let (source, _) = document([("first <&>", false), ("[ERROR] 中文", true)]);
             let state = cx.new(|cx| gpui_kit::base::text::TextViewState::markdown(&source, cx)
                 .selection_format(gpui_kit::base::text::SelectionFormat::Plain));
             state.update(cx, |state, cx| {
@@ -72,7 +72,7 @@ mod tests {
         impl Render for Pane {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
                 div().size_full().child(gpui_kit::base::TextSelectionLayer)
-                    .child(super::text("test-log", [("first <&>".into(), false), ("[ERROR] 中文".into(), true)]))
+                    .child(super::text("test-log", [("first <&>", false), ("[ERROR] 中文", true)]))
             }
         }
         cx.update(gpui_kit::init);
