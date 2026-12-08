@@ -23,12 +23,15 @@ impl FrameView {
         cx.spawn(async move |this, cx| loop {
             let Some(this) = this.upgrade() else { break };
             let interval = this.update(cx, |view, cx| {
-                view.workflow.poll();
-                view.poll_exports();
+                let workflow_changed = view.workflow.poll();
+                let export_finished = view.poll_exports();
                 let lines = view.workflow.take_log();
-                if !lines.is_empty() { view.result_scroll.scroll_to_bottom(); }
+                let logs_changed = !lines.is_empty();
+                if logs_changed { view.result_scroll.scroll_to_bottom(); }
                 share_logs(lines);
-                cx.notify();
+                if workflow_changed || export_finished || logs_changed {
+                    cx.notify();
+                }
                 if view.workflow.scan.is_some() { std::time::Duration::from_millis(16) }
                 else { std::time::Duration::from_millis(180) }
             });
@@ -140,13 +143,15 @@ impl FrameView {
             let _ = tx.send(result);
         });
     }
-    fn poll_exports(&mut self) {
+    fn poll_exports(&mut self) -> bool {
+        let mut finished = false;
         let export = self.export_receiver.as_ref().and_then(|rx| match rx.try_recv() {
             Ok(result) => Some(result),
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("保存对话框线程意外结束".into())),
         });
         if let Some(result) = export {
+            finished = true;
             self.export_receiver = None;
             if let Err(error) = result {
                 self.workflow.error_dialog = Some(format!("{} {error}", t("日志导出失败。", "Could not export the log.")));
@@ -161,6 +166,7 @@ impl FrameView {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("保存对话框线程意外结束".into())),
         });
         if let Some(result) = service_export {
+            finished = true;
             self.service_export_receiver = None;
             match result {
                 Ok(Some(path)) => {
@@ -178,6 +184,7 @@ impl FrameView {
                 }
             }
         }
+        finished
     }
     fn card() -> Div {
         div().w_full().rounded_lg().border_1().border_color(rgb(BORDER)).bg(rgb(0xffffff))

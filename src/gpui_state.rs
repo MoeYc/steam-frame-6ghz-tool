@@ -427,7 +427,32 @@ impl App {
             _ => {}
         }
     }
-    fn poll(&mut self) {
+    fn poll_background(&mut self) -> bool {
+        let previous_service_state = self.auto_state;
+        let logs_were_dirty = self.logs_dirty;
+        let device_changed = self.poll();
+        self.poll_export();
+        self.poll_service();
+        self.poll_update();
+        if let Some(line) = self.settings.poll() {
+            self.record(&line);
+        }
+        if let Some(line) = self.settings.poll_multilink() {
+            self.record(&line);
+        }
+        for line in crate::gpui_frame::take_shared_logs() {
+            self.preview_record(&line);
+        }
+        self.poll_log_writer();
+        if let Some(error) = self.error_popup.take() {
+            self.status = error;
+            return true;
+        }
+        let logs_changed = self.logs_dirty && !logs_were_dirty;
+        device_changed || logs_changed || self.auto_state != previous_service_state
+    }
+
+    fn poll(&mut self) -> bool {
         match self.receiver.as_ref().map(|r| r.try_recv()) {
             Some(Ok(event)) => {
                 self.receiver = None;
@@ -530,6 +555,7 @@ impl App {
                         }
                     }
                 }
+                true
             }
             Some(Err(mpsc::TryRecvError::Disconnected)) => {
                 self.receiver = None;
@@ -543,8 +569,9 @@ impl App {
                     "工作线程意外终止；不自动重试。".into(),
                     true,
                 );
+                true
             }
-            _ => {}
+            _ => false,
         }
     }
     fn apply_snapshot(&mut self, snapshot: ServiceSnapshot) {
@@ -702,7 +729,7 @@ include!("gpui_main_view.rs");
 
 #[cfg(test)]
 mod state_tests {
-    use super::{App, Dashboard, Event, MainModal, Page, demo_adapter};
+    use super::{App, Dashboard, Duration, Event, Instant, MainModal, Page, ServiceSnapshot, demo_adapter};
     use crate::{service, ui_log};
     use crate::ui_log::Filter;
     use std::sync::mpsc;
@@ -733,6 +760,47 @@ mod state_tests {
         app.poll();
         assert_eq!(app.selected, Some(0));
         assert!(app.receiver.is_some(), "selection should launch exactly one status query");
+    }
+
+    #[test]
+    fn background_poll_redraws_for_changes_and_skips_unchanged_service_state() {
+        let mut app = App::empty(false);
+        app.next_service_refresh = Instant::now() + Duration::from_secs(60);
+        let stopped = service::State { installed: true, enabled: true, ..Default::default() };
+        let running = service::State { running: true, ..stopped };
+        app.auto_state = Some(stopped);
+        app.rebuild_logs();
+        assert!(!app.poll_background());
+
+        for (state, changed) in [(stopped, false), (running, true), (running, false)] {
+            let (tx, rx) = mpsc::channel();
+            app.service_receiver = Some(rx);
+            tx.send(ServiceSnapshot {
+                epoch: app.service_epoch,
+                state: Ok(state),
+                logs: Ok((1, None, Default::default())),
+            }).unwrap();
+            assert_eq!(app.poll_background(), changed);
+        }
+
+        let (tx, rx) = mpsc::channel();
+        app.receiver = Some(rx);
+        app.refreshing = true;
+        tx.send(Event::Devices(Ok(vec![]), Ok(running))).unwrap();
+        assert!(app.poll_background(), "an empty device refresh still changes the UI");
+        assert!(!app.logs_dirty);
+        assert!(!app.poll_background());
+
+        let (tx, rx) = mpsc::channel();
+        app.service_receiver = Some(rx);
+        tx.send(ServiceSnapshot {
+            epoch: app.service_epoch,
+            state: Ok(running),
+            logs: Ok((2, Some(Default::default()), Default::default())),
+        }).unwrap();
+        assert!(app.poll_background(), "new logs need a redraw even without a state change");
+        assert!(app.logs_dirty);
+        assert!(!app.poll_background(), "the redraw is already scheduled");
     }
 
     #[test]

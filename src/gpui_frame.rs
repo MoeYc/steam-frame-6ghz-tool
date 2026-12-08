@@ -169,7 +169,8 @@ impl FrameUi {
             result.message().into()
         } else { String::new() };
     }
-    fn poll(&mut self) {
+    fn poll(&mut self) -> bool {
+        let mut changed = self.scan.is_some();
         if let Some(scan) = &self.scan {
             let done = scan.done.load(Ordering::Acquire);
             while let Ok(item) = scan.results.try_recv() {
@@ -198,72 +199,76 @@ impl FrameUi {
                 }
             }
         }
-        loop { match self.receiver.as_ref().map(|rx| rx.try_recv()) {
-            Some(Ok(Event::Probe(ip, username, result))) => {
-                self.receiver = None;
-                match result {
-                    Ok(probe)
-                        if self.ip.trim() == ip.to_string() && self.username.trim() == username =>
-                    {
-                        self.trust_new = probe.previous.as_deref() == Some(probe.fingerprint.as_str());
-                        self.preview = Some((ip, username, probe));
-                        self.status_error = false;
-                        self.status = t(
-                            "请核对并信任主机指纹。",
-                            "Verify and trust the host fingerprint.",
-                        )
-                        .into();
-                        if self.trust_new { self.execute(); }
+        loop {
+            match self.receiver.as_ref().map(|rx| rx.try_recv()) {
+                Some(Ok(Event::Probe(ip, username, result))) => {
+                    self.receiver = None;
+                    match result {
+                        Ok(probe)
+                            if self.ip.trim() == ip.to_string() && self.username.trim() == username =>
+                        {
+                            self.trust_new = probe.previous.as_deref() == Some(probe.fingerprint.as_str());
+                            self.preview = Some((ip, username, probe));
+                            self.status_error = false;
+                            self.status = t(
+                                "请核对并信任主机指纹。",
+                                "Verify and trust the host fingerprint.",
+                            )
+                            .into();
+                            if self.trust_new { self.execute(); }
+                        }
+                        Ok(_) => self.error(
+                            t(
+                                "连接信息已变化，请重新确认。",
+                                "Connection details changed. Please confirm again.",
+                            )
+                            .into(),
+                        ),
+                        Err(e) => self.error(e),
                     }
-                    Ok(_) => self.error(
+                }
+                Some(Ok(Event::Log(line))) => {
+                    self.record(line);
+                }
+                Some(Ok(Event::Execute(outcome))) => {
+                    self.receiver = None;
+                    self.password.zeroize();
+                    self.result = Some(outcome.result);
+                    self.status = outcome.result.message().into();
+                    self.status_error = outcome.error.is_some();
+                    self.error_dialog = Some(match outcome.error {
+                        Some(error) => format!("{}\n{error}", self.status),
+                        None => self.status.clone(),
+                    });
+                }
+                Some(Ok(Event::ServiceLog(result))) => {
+                    self.receiver = None;
+                    self.password.zeroize();
+                    let message = match result {
+                        Ok(path) => format!("{} {}", t("头显服务日志已导出至", "Headset service log saved to"), path.display()),
+                        Err(error) => {
+                            let message = format!("{}: {error}", t("导出头显服务日志失败", "Could not export headset service log"));
+                            self.service_export_error(message.clone());
+                            message
+                        }
+                    };
+                    self.service_export_dialog = Some(message);
+                }
+                Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                    self.receiver = None;
+                    self.error(
                         t(
-                            "连接信息已变化，请重新确认。",
-                            "Connection details changed. Please confirm again.",
+                            "连接线程意外结束；结果未知，请在头显上检查。",
+                            "Connection thread ended unexpectedly. Result unknown; check the headset.",
                         )
                         .into(),
-                    ),
-                    Err(e) => self.error(e),
+                    );
                 }
+                _ => break,
             }
-            Some(Ok(Event::Log(line))) => {
-                self.record(line);
-            }
-            Some(Ok(Event::Execute(outcome))) => {
-                self.receiver = None;
-                self.password.zeroize();
-                self.result = Some(outcome.result);
-                self.status = outcome.result.message().into();
-                self.status_error = outcome.error.is_some();
-                self.error_dialog = Some(match outcome.error {
-                    Some(error) => format!("{}\n{error}", self.status),
-                    None => self.status.clone(),
-                });
-            }
-            Some(Ok(Event::ServiceLog(result))) => {
-                self.receiver = None;
-                self.password.zeroize();
-                let message = match result {
-                    Ok(path) => format!("{} {}", t("头显服务日志已导出至", "Headset service log saved to"), path.display()),
-                    Err(error) => {
-                        let message = format!("{}: {error}", t("导出头显服务日志失败", "Could not export headset service log"));
-                        self.service_export_error(message.clone());
-                        message
-                    }
-                };
-                self.service_export_dialog = Some(message);
-            }
-            Some(Err(mpsc::TryRecvError::Disconnected)) => {
-                self.receiver = None;
-                self.error(
-                    t(
-                        "连接线程意外结束；结果未知，请在头显上检查。",
-                        "Connection thread ended unexpectedly. Result unknown; check the headset.",
-                    )
-                    .into(),
-                );
-            }
-            _ => break,
-        } }
+            changed = true;
+        }
+        changed
     }
     fn error(&mut self, error: String) {
         self.preview = None;
@@ -367,8 +372,11 @@ impl FrameUi {
         self.receiver = Some(rx);
         thread::spawn(move || {
             let result = frame::headset_service_log(ip, credentials).and_then(|log| {
-                std::fs::write(&path, format!("\u{feff}{log}"))
-                    .map_err(|error| error.to_string()).map(|()| path)
+                logs::write_export(&path, |output| {
+                    output.write_all("\u{feff}".as_bytes())
+                        .and_then(|()| output.write_all(log.as_bytes()))
+                        .map_err(|error| error.to_string())
+                }).map(|()| path)
             });
             let _ = tx.send(Event::ServiceLog(result));
         });
@@ -421,13 +429,13 @@ mod error_tests {
             tx.send(Event::Execute(Outcome {
                 result, error: failed.then(|| "failure details".into()),
             })).unwrap();
-            ui.poll();
+            assert!(ui.poll());
             assert!(ui.error_dialog.as_ref().unwrap().contains(result.message()));
             assert_eq!(ui.status_error, failed);
             assert!(ui.lines.iter().any(|line| line == "execution details"));
             assert!(!ui.busy());
             ui.error_dialog = None;
-            ui.poll();
+            assert!(!ui.poll());
             assert!(ui.error_dialog.is_none());
         }
     }

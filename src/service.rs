@@ -217,7 +217,7 @@ fn verify_service(service: &Sc, dir: &Path) -> Result<bool> {
     Ok(config.dwStartType != SERVICE_DISABLED)
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct State {
     pub installed: bool,
     pub paused: bool,

@@ -28,19 +28,16 @@ impl Dashboard {
         cx.spawn(async move |this, cx| loop {
             let Some(this) = this.upgrade() else { break };
             let interval = this.update(cx, |view, cx| {
-                view.data.poll();
-                view.data.poll_export();
-                view.data.poll_service();
-                view.data.poll_update();
-                if let Some(line) = view.data.settings.poll() { view.data.record(&line); }
-                if let Some(line) = view.data.settings.poll_multilink() { view.data.record(&line); }
-                for line in crate::gpui_frame::take_shared_logs() { view.data.preview_record(&line); }
-                view.data.poll_log_writer();
-                if let Some(error) = view.data.error_popup.take() {
-                    view.data.status = error;
+                let changed = view.data.poll_background();
+                let animating = view.page == Page::Local && view.data.refreshing;
+                let close_unblocked = view.close_blocked && !view.operations_pending(cx);
+                if close_unblocked {
+                    view.close_blocked = false;
                 }
-                cx.notify();
-                if view.data.refreshing { Duration::from_millis(16) } else { Duration::from_millis(180) }
+                if changed || animating || close_unblocked {
+                    cx.notify();
+                }
+                if animating { Duration::from_millis(16) } else { Duration::from_millis(180) }
             });
             cx.background_executor().timer(interval).await;
         }).detach();
@@ -86,8 +83,19 @@ impl Dashboard {
             frame.update(cx, |view, cx| view.cancel_preview(window, cx));
         }
     }
+    fn confirmation_blocked(&self, modal: MainModal) -> bool {
+        self.data.receiver.is_some()
+            && matches!(modal, MainModal::SetUs | MainModal::EnableAuto | MainModal::DisableAuto
+                | MainModal::CleanupAuto | MainModal::UpdateService)
+    }
+
     fn confirm(&mut self, cx: &mut Context<Self>) {
-        let Some(modal) = self.modal.take() else { return };
+        let Some(modal) = self.modal else { return };
+        if self.confirmation_blocked(modal) {
+            cx.notify();
+            return;
+        }
+        self.modal = None;
         match modal {
             MainModal::SetUs => {
                 if let Some(adapter) = self.data.selected.and_then(|i| self.data.adapters.get(i)).cloned() {
@@ -259,6 +267,7 @@ impl Dashboard {
                         .on_click(cx.listener(|this, _, _, cx| { this.data.settings.notice = None; cx.notify(); }))))));
         }
         let modal = self.modal?;
+        let blocked = self.confirmation_blocked(modal);
         let (title, detail) = match modal {
             MainModal::SetUs => (t("设置 US？", "Set this adapter to US?"), t("只向当前适配器提交一次设置，然后复查状态。", "Send the setting once, then check the adapter again.")),
             MainModal::EnableAuto => (t("开启自动应用？", "Turn on automatic restore?"), t("安装 Windows 服务；需要管理员权限。", "This installs a Windows service and requires administrator access.")),
@@ -276,10 +285,14 @@ impl Dashboard {
                 .child(Self::muted(detail))
                 .when(matches!(modal, MainModal::DisablePower), |card| card.child(Self::muted(
                     self.data.settings.target.as_ref().map(|a| format!("{} · {}", a.name, a.id)).unwrap_or_default())))
+                .when(blocked, |card| card.child(Self::muted(t(
+                    "当前操作尚未完成，请稍候再确认。",
+                    "Wait for the current operation to finish, then confirm.",
+                )).id("confirm-wait")))
                 .child(div().flex().gap_2().justify_end()
                     .child(Button::new("cancel-confirm").label(t("取消", "Cancel"))
                         .on_click(cx.listener(|this, _, _, cx| { this.modal = None; this.data.settings.target = None; cx.notify(); })))
-                    .child(Button::new("accept-confirm").label(t("确认", "Confirm")).primary()
+                    .child(Button::new("accept-confirm").label(t("确认", "Confirm")).primary().disabled(blocked)
                         .on_click(cx.listener(|this, _, _, cx| this.confirm(cx)))))))
     }
 }
@@ -309,6 +322,8 @@ impl Render for Dashboard {
                 .unwrap_or_default().as_millis() % 840) as f32 * std::f32::consts::TAU / 840.0
         } else { 0.0 };
         let auto = self.data.auto_state.unwrap_or_default();
+        let auto_disabled = auto.installed && !auto.enabled;
+        let worker_busy = self.data.receiver.is_some();
         let (auto_button, auto_modal) = if auto.needs_cleanup {
             (t("清理残留", "Clean up"), MainModal::CleanupAuto)
         } else if auto.installed {
@@ -319,16 +334,16 @@ impl Render for Dashboard {
         let auto_label = if auto.needs_cleanup { t("待清理", "Cleanup needed") }
             else if auto.needs_repair { t("需要修复", "Needs repair") }
             else if auto.needs_start { t("待启动", "Start pending") }
+            else if auto_disabled { t("已禁用", "Disabled") }
             else if auto.installed { t("已开启", "Enabled") } else { t("未开启", "Off") };
         let service_update_label = if auto.needs_repair { t("修复服务", "Repair service") }
             else if auto.needs_start { t("重试启动", "Retry start") }
             else { t("更新服务", "Update service") };
         let service_detail = if auto.needs_cleanup { t("自动应用已关闭，安装目录仍需清理。", "Automatic restore is off. Its installation directory still needs cleanup.") }
             else if auto.needs_repair { t("服务程序副本缺失，自动应用不可用。", "The service executable is missing; automatic restore is unavailable.") }
-            else if auto.running { t("正在处理设备", "Processing an adapter") }
-            else if auto.paused { t("已暂停，等待人工检查", "Paused for manual inspection") }
-            else if auto.installed && !auto.enabled { t("已安装但未启用", "Installed but disabled") }
-            else { t("开机、插拔时按需恢复；处理结束后退出。", "Restores on startup and reconnect, then exits.") };
+            else if auto_disabled { t("已安装但未启用", "Installed but disabled") }
+            else if auto.installed && auto.running { t("正在处理设备", "Processing an adapter") }
+            else { t("开启后，程序将会在必要时自动重设国家码，避免重启等情况导致国家码恢复", "When enabled, the service restores US when needed, including after a restart or reconnect.") };
         let titlebar = div().w_full().h(px(58.)).flex_shrink_0().bg(rgb(0xffffff))
             .flex().items_center()
             .child(div().id("chrome-drag").h_full().flex_1().flex().items_center().gap_3().pl_5()
@@ -407,7 +422,7 @@ impl Render for Dashboard {
             .child(div().flex().items_center().justify_between().gap_3()
                 .child(Self::label(state))
                 .child(Button::new("set-us").label(t("设置 US", "Set US")).primary()
-                    .disabled(self.data.selected.is_none() || self.data.receiver.is_some())
+                    .disabled(self.data.selected.is_none() || worker_busy)
                     .on_click(cx.listener(|this, _, _, cx| {
                         if this.data.selected.is_some() && this.data.receiver.is_none() { this.modal = Some(MainModal::SetUs); cx.notify(); }
                     }))))
@@ -417,20 +432,19 @@ impl Render for Dashboard {
                 .child(Self::label(t("自动应用", "Automatic restore")).text_lg())
                 .child(Self::label(auto_label).text_color(rgb(if auto.paused || auto.needs_repair || auto.needs_start || auto.needs_cleanup { ERROR } else { INK })))
                 .child(div().flex_1())
-                .child(Button::new("toggle-auto").label(auto_button)
+                .child(Button::new("toggle-auto").label(auto_button).disabled(worker_busy)
                     .on_click(cx.listener(move |this, _, _, cx| { this.modal = Some(auto_modal); cx.notify(); })))
-                .when(auto.needs_update || auto.needs_repair || auto.needs_start, |row| row.child(Button::new("update-service").label(service_update_label).primary()
+                .when(auto.needs_update || auto.needs_repair || auto.needs_start, |row| row.child(Button::new("update-service").label(service_update_label).primary().disabled(worker_busy)
                     .on_click(cx.listener(|this, _, _, cx| { this.modal = Some(MainModal::UpdateService); cx.notify(); })))))
-            .child(Self::muted(if auto.needs_cleanup || auto.needs_repair || auto.installed && auto.running { service_detail } else {
-                t("开启后，程序将会在必要时自动重设国家码，避免重启等情况导致国家码恢复", "When enabled, the service restores US when needed, including after a restart or reconnect.")
-            }))
+            .child(Self::muted(service_detail))
             .when(auto.exit_code != 0, |card| card.child(Self::muted(format!("{}: {}", t("服务退出码", "Service exit code"), auto.exit_code))))
             .when(auto.paused, |card| card.child(div().text_color(rgb(ERROR)).child(t("已暂停，请查看日志。", "Paused; check the log."))));
         let mut content = div().id("local-content").w_full().flex_1().min_h(px(0.)).overflow_y_scroll().p_4().flex().flex_col().gap_3()
             .child(device)
             .child(automation)
             .child(div().text_color(rgb(if self.data.status_level == Level::Error { ERROR } else { MUTED })).child(self.data.status.clone()))
-            .child(self.log_panel(cx).h(px(390.)).flex_shrink_0());
+            .when(self.page == Page::Local, |content| content
+                .child(self.log_panel(cx).h(px(390.)).flex_shrink_0()));
         if let Some(release) = &self.data.available_update {
             content = content.child(Button::new("new-version").label(format!("{} {}", t("发现新版本", "New version"), release.version))
                 .on_click(cx.listener(|this, _, _, cx| { this.modal = Some(MainModal::UpdateApp); cx.notify(); })));
@@ -612,6 +626,43 @@ mod interaction_tests {
         }).unwrap();
         handle.update(cx, |view, _, _| {
             assert!(matches!(view.modal, Some(MainModal::UpdateService)));
+        }).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn service_confirmation_waits_for_device_refresh(cx: &mut TestAppContext) {
+        let _lock = UI_TEST_LOCK.lock().unwrap();
+        cx.update(gpui_kit::init);
+        let (tx, rx) = mpsc::channel();
+        let handle = cx.open_window(size(px(720.), px(840.)), |_, _| {
+            let mut data = App::empty(true);
+            data.receiver = Some(rx);
+            data.refreshing = true;
+            Dashboard { data, modal: Some(MainModal::EnableAuto), page: Page::Local, frame: None, adapter_menu: false, close_blocked: false, log_scroll: ScrollHandle::new() }
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("confirm-wait").visible());
+        }).unwrap();
+        handle.update(cx, |view, _, cx| {
+            view.confirm(cx);
+            assert!(matches!(view.modal, Some(MainModal::EnableAuto)));
+            assert!(view.data.refreshing);
+        }).unwrap();
+
+        tx.send(Event::Devices(Ok(vec![]), Ok(Default::default()))).unwrap();
+        handle.update(cx, |view, _, cx| {
+            view.data.poll();
+            assert!(view.data.receiver.is_none());
+            cx.notify();
+        }).unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("accept-confirm", cx);
+        }).unwrap();
+        handle.update(cx, |view, _, _| {
+            assert!(view.modal.is_none());
+            assert!(view.data.receiver.is_some());
         }).unwrap();
     }
 
