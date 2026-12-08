@@ -336,6 +336,19 @@ pub fn stream_service(dir: &Path, output: &mut impl Write) -> Result<()> {
     stream_files(dir, "auto", true, output)
 }
 
+pub fn write_export(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> Result<()>) -> Result<()> {
+    let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let (file, temp_path) = tempfile::NamedTempFile::new_in(dir)
+        .map_err(|e| e.to_string())?.into_parts();
+    let mut output = BufWriter::new(file);
+    write(&mut output)?;
+    output.flush().and_then(|()| output.get_ref().sync_all()).map_err(|e| e.to_string())?;
+    drop(output);
+    temp_path.persist(path).map_err(|e| e.error.to_string())?;
+    Ok(())
+}
+
 #[cfg(test)]
 pub fn read(dir: &Path) -> Result<String> {
     let mut data = Vec::new();
@@ -621,6 +634,23 @@ mod tests {
         assert_eq!(headset, b"headset entry\n");
         log.finish(worker);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn export_failure_keeps_the_previous_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("export.txt");
+        fs::write(&path, b"previous").unwrap();
+        let fail = write_export(&path, |output| {
+            output.write_all(b"incomplete").unwrap();
+            Err("source log disappeared".into())
+        });
+        assert_eq!(fail.unwrap_err(), "source log disappeared");
+        assert_eq!(fs::read(&path).unwrap(), b"previous");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        write_export(&path, |output| output.write_all(b"complete").map_err(|e| e.to_string())).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"complete");
     }
 
     #[test]

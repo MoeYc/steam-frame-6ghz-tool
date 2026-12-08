@@ -1,5 +1,5 @@
 use gpui_kit::{prelude::*, *};
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use gpui_kit::component::{Disableable, Icon, Sizable, button::{Button, ButtonVariants}, checkbox::Checkbox, input::{Input, InputState}, scroll::ScrollableElement};
 
 const INK: u32 = 0x1f3445;
@@ -104,20 +104,21 @@ impl FrameView {
                 if let Some(path) = rfd::FileDialog::new().add_filter(filter.as_str(), &["txt"])
                     .set_file_name("steam-frame-headset-log.txt").save_file() {
                     let files = log.as_ref().map(logs::GuiLog::files).transpose()?;
-                    let mut output = BufWriter::new(std::fs::File::create(&path).map_err(|e| e.to_string())?);
-                    output.write_all("\u{feff}".as_bytes()).map_err(|e| e.to_string())?;
-                    if files.as_ref().is_none_or(|files| files.omitted) {
-                        writeln!(output, "{}", t(
-                            "日志写入异常，导出内容可能不完整。",
-                            "Some log entries may be missing because of a write error.",
-                        )).map_err(|e| e.to_string())?;
-                    }
-                    if let Some(run) = files.as_ref().and_then(|files| files.headset.as_ref()) {
-                        run.stream(&mut output)?;
-                    } else {
-                        preview.write_to(&mut output).map_err(|e| e.to_string())?;
-                    }
-                    output.flush().map_err(|e| e.to_string())?;
+                    logs::write_export(&path, |output| {
+                        output.write_all("\u{feff}".as_bytes()).map_err(|e| e.to_string())?;
+                        if files.as_ref().is_none_or(|files| files.omitted) {
+                            writeln!(output, "{}", t(
+                                "日志写入异常，导出内容可能不完整。",
+                                "Some log entries may be missing because of a write error.",
+                            )).map_err(|e| e.to_string())?;
+                        }
+                        if let Some(run) = files.as_ref().and_then(|files| files.headset.as_ref()) {
+                            run.stream(output)?;
+                        } else {
+                            preview.write_to(output).map_err(|e| e.to_string())?;
+                        }
+                        Ok(())
+                    })?;
                     Ok(Some(path))
                 } else { Ok(None) }
             }).unwrap_or_else(|_| Err("保存对话框意外终止".into()));

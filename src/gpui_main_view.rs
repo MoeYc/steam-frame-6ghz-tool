@@ -265,6 +265,7 @@ impl Dashboard {
             MainModal::DisableAuto => (t("关闭自动应用？", "Turn off automatic restore?"), t("卸载服务，保留日志。", "The service will be removed; logs will be kept.")),
             MainModal::CleanupAuto => (t("继续清理服务残留？", "Continue service cleanup?"), t("清理上次留下的安装文件，保留原程序旁的日志。", "Remove leftover installation files and keep the logs beside the app.")),
             MainModal::UpdateService if self.data.auto_state.is_some_and(|s| s.needs_repair) => (t("修复自动应用服务？", "Repair automatic restore?"), t("服务程序副本缺失。核对服务和安装目录归属后补齐副本，保留现有配置和日志。", "The service executable is missing. Restore the copy after verifying the service and its directory, keeping its configuration and logs.")),
+            MainModal::UpdateService if self.data.auto_state.is_some_and(|s| s.needs_start) => (t("重试启动服务？", "Retry starting the service?"), t("启动已更新的自动应用服务，处理当前连接的适配器。", "Start the updated service to process connected adapters.")),
             MainModal::UpdateService => (t("更新服务副本？", "Update the background service?"), t("替换服务程序副本，保留现有配置和日志。", "Replace the service executable while keeping its configuration and logs.")),
             MainModal::UpdateApp => (t("发现新版本", "New version available"), t("打开对应 Release 页面。下载后请自行替换程序。", "Open the Release page. Download and replace the app manually.")),
             MainModal::DisablePower => (t("关闭网卡节能？", "Disable adapter power saving?"), t("仅取消此网卡的“允许计算机关闭此设备以节约电源”。可能增加耗电；需要管理员权限。不修改其他网卡或全局电源计划。", "Turn off ‘Allow the computer to turn off this device to save power’ for this adapter only. This may increase power usage and requires administrator access. Other adapters and the power plan are unchanged.")),
@@ -317,7 +318,11 @@ impl Render for Dashboard {
         };
         let auto_label = if auto.needs_cleanup { t("待清理", "Cleanup needed") }
             else if auto.needs_repair { t("需要修复", "Needs repair") }
+            else if auto.needs_start { t("待启动", "Start pending") }
             else if auto.installed { t("已开启", "Enabled") } else { t("未开启", "Off") };
+        let service_update_label = if auto.needs_repair { t("修复服务", "Repair service") }
+            else if auto.needs_start { t("重试启动", "Retry start") }
+            else { t("更新服务", "Update service") };
         let service_detail = if auto.needs_cleanup { t("自动应用已关闭，安装目录仍需清理。", "Automatic restore is off. Its installation directory still needs cleanup.") }
             else if auto.needs_repair { t("服务程序副本缺失，自动应用不可用。", "The service executable is missing; automatic restore is unavailable.") }
             else if auto.running { t("正在处理设备", "Processing an adapter") }
@@ -328,7 +333,7 @@ impl Render for Dashboard {
             .flex().items_center()
             .child(div().id("chrome-drag").h_full().flex_1().flex().items_center().gap_3().pl_5()
                 .child(img(Arc::new(Image::from_bytes(ImageFormat::Ico, include_bytes!("../assets/icon.ico").to_vec()))).size(px(34.)))
-                .child(Self::label(crate::WINDOW_TITLE).text_lg())
+                .child(Self::label(crate::window_title(self.data.demo)).text_lg())
                 .child(Self::muted(format!("v{}", env!("CARGO_PKG_VERSION"))))
                 .window_control_area(WindowControlArea::Drag))
             .child(Button::new("language").icon(Icon::default().data(include_bytes!("../assets/languages.svg"))).ghost()
@@ -410,11 +415,11 @@ impl Render for Dashboard {
         let automation = Self::card()
             .child(div().flex().items_center().gap_3()
                 .child(Self::label(t("自动应用", "Automatic restore")).text_lg())
-                .child(Self::label(auto_label).text_color(rgb(if auto.paused || auto.needs_repair || auto.needs_cleanup { ERROR } else { INK })))
+                .child(Self::label(auto_label).text_color(rgb(if auto.paused || auto.needs_repair || auto.needs_start || auto.needs_cleanup { ERROR } else { INK })))
                 .child(div().flex_1())
                 .child(Button::new("toggle-auto").label(auto_button)
                     .on_click(cx.listener(move |this, _, _, cx| { this.modal = Some(auto_modal); cx.notify(); })))
-                .when(auto.needs_update || auto.needs_repair, |row| row.child(Button::new("update-service").label(if auto.needs_repair { t("修复服务", "Repair service") } else { t("更新服务", "Update service") }).primary()
+                .when(auto.needs_update || auto.needs_repair || auto.needs_start, |row| row.child(Button::new("update-service").label(service_update_label).primary()
                     .on_click(cx.listener(|this, _, _, cx| { this.modal = Some(MainModal::UpdateService); cx.notify(); })))))
             .child(Self::muted(if auto.needs_cleanup || auto.needs_repair || auto.installed && auto.running { service_detail } else {
                 t("开启后，程序将会在必要时自动重设国家码，避免重启等情况导致国家码恢复", "When enabled, the service restores US when needed, including after a restart or reconnect.")
@@ -477,7 +482,7 @@ pub(crate) fn open(demo: bool) {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(720.), px(840.)), cx))),
             is_resizable: false,
-            titlebar: Some(TitlebarOptions { title: Some(crate::WINDOW_TITLE.into()), ..TitleBar::title_bar_options() }),
+            titlebar: Some(TitlebarOptions { title: Some(crate::window_title(demo).into()), ..TitleBar::title_bar_options() }),
             ..TitleBar::window_options()
         };
         cx.open_window(options, |window, cx| {
@@ -587,6 +592,26 @@ mod interaction_tests {
         }).unwrap();
         handle.update(cx, |view, _, _| {
             assert!(matches!(view.modal, Some(MainModal::CleanupAuto)));
+        }).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn updated_service_with_pending_start_offers_retry(cx: &mut TestAppContext) {
+        let _lock = UI_TEST_LOCK.lock().unwrap();
+        cx.update(gpui_kit::init);
+        let handle = cx.open_window(size(px(720.), px(840.)), |_, _| {
+            let mut data = App::empty(false);
+            data.auto_state = Some(crate::service::State {
+                installed: true, enabled: true, needs_start: true, ..Default::default()
+            });
+            Dashboard { data, modal: None, page: Page::Local, frame: None, adapter_menu: false, close_blocked: false, log_scroll: ScrollHandle::new() }
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("update-service", cx);
+        }).unwrap();
+        handle.update(cx, |view, _, _| {
+            assert!(matches!(view.modal, Some(MainModal::UpdateService)));
         }).unwrap();
     }
 

@@ -1,5 +1,5 @@
 use crate::{backend::{self, Adapter, Report}, i18n::{self, t}, logs, protocol, service, ui_log::{self, Filter, Level}, updater};
-use std::{fs, io::{BufWriter, Write}, path::PathBuf, sync::mpsc::{self, Receiver}, thread, time::{Duration, Instant}};
+use std::{io::Write, path::PathBuf, sync::mpsc::{self, Receiver}, thread, time::{Duration, Instant}};
 
 enum AutoAction {
     Install,
@@ -230,11 +230,14 @@ impl App {
             return;
         }
         self.confirm_service_update = false;
-        self.busy_status(t(
-            "正在更新自动应用服务…",
-            "Updating the auto-apply service…",
-        ));
-        self.record("用户确认更新自动应用服务副本");
+        let retry_start = self.auto_state.is_some_and(|s| s.needs_start);
+        let (status, log) = if retry_start {
+            (t("正在重试启动自动应用服务…", "Retrying the auto-apply service start…"), "用户确认重试启动自动应用服务")
+        } else {
+            (t("正在更新自动应用服务…", "Updating the auto-apply service…"), "用户确认更新自动应用服务副本")
+        };
+        self.busy_status(status);
+        self.record(log);
         let (tx, rx) = mpsc::channel();
         self.receiver = Some(rx);
         thread::spawn(move || {
@@ -374,31 +377,32 @@ impl App {
                 let Some(path) = dialog.save_file() else { return Ok(None) };
                 let files = program.as_ref().map(logs::GuiLog::files).transpose()?;
                 let service_dir = if demo { None } else { Some(service::log_directory()?) };
-                let mut output = BufWriter::new(fs::File::create(&path).map_err(|e| e.to_string())?);
-                writeln!(output, "\u{feff}{}", t(
-                    "Steam Frame 6 GHz 日志（UTC）", "Steam Frame 6 GHz Log (UTC)",
-                )).map_err(|e| e.to_string())?;
-                if files.as_ref().is_none_or(|files| files.omitted) {
-                    writeln!(output, "{}", t(
-                        "程序日志写入异常，导出内容可能不完整。",
-                        "Some program log entries may be missing because of a write error.",
+                logs::write_export(&path, |output| {
+                    writeln!(output, "\u{feff}{}", t(
+                        "Steam Frame 6 GHz 日志（UTC）", "Steam Frame 6 GHz Log (UTC)",
                     )).map_err(|e| e.to_string())?;
-                }
-                writeln!(output, "{}", t("程序日志", "Program log"))
-                    .map_err(|e| e.to_string())?;
-                if let Some(run) = files.as_ref().and_then(|files| files.program.as_ref()) {
-                    run.stream(&mut output)?;
-                } else {
-                    program_preview.write_to(&mut output).map_err(|e| e.to_string())?;
-                }
-                writeln!(output, "\n{}", t("服务日志", "Service log"))
-                    .map_err(|e| e.to_string())?;
-                if let Some(dir) = service_dir {
-                    logs::stream_service(&dir, &mut output)?;
-                } else {
-                    service_preview.write_to(&mut output).map_err(|e| e.to_string())?;
-                }
-                output.flush().map_err(|e| e.to_string())?;
+                    if files.as_ref().is_none_or(|files| files.omitted) {
+                        writeln!(output, "{}", t(
+                            "程序日志写入异常，导出内容可能不完整。",
+                            "Some program log entries may be missing because of a write error.",
+                        )).map_err(|e| e.to_string())?;
+                    }
+                    writeln!(output, "{}", t("程序日志", "Program log"))
+                        .map_err(|e| e.to_string())?;
+                    if let Some(run) = files.as_ref().and_then(|files| files.program.as_ref()) {
+                        run.stream(output)?;
+                    } else {
+                        program_preview.write_to(output).map_err(|e| e.to_string())?;
+                    }
+                    writeln!(output, "\n{}", t("服务日志", "Service log"))
+                        .map_err(|e| e.to_string())?;
+                    if let Some(dir) = service_dir {
+                        logs::stream_service(&dir, output)?;
+                    } else {
+                        service_preview.write_to(output).map_err(|e| e.to_string())?;
+                    }
+                    Ok(())
+                })?;
                 Ok(Some(path))
             }).unwrap_or_else(|_| Err("保存对话框意外终止".into()));
             let _ = tx.send(result);

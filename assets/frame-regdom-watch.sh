@@ -53,17 +53,24 @@ reserve_attempt() (
 )
 
 warned=0
+read_warned=0
 retry_at=0
 repair() {
-  local delay status
-  case $(reg_state) in
-    us) retry_at=0; warned=0; return 0 ;;
-    mismatch) ;;
-    *)
-      if (( retry_at != 0 )); then retry_at=$((SECONDS + 5)); fi
+  local state delay status
+  if ! state=$(reg_state); then
+    retry_at=$((SECONDS + 5))
+    if (( read_warned == 0 )); then
       echo 'Could not read both regulatory regions; no write requested.' >&2
-      return 0 ;;
-  esac
+      read_warned=1
+    fi
+    return 0
+  fi
+  read_warned=0
+  if [[ $state == us ]]; then
+    retry_at=0
+    warned=0
+    return 0
+  fi
   if delay=$(reserve_attempt); then
     warned=0
     retry_at=$((SECONDS + 5))

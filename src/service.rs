@@ -46,12 +46,14 @@ use windows_sys::{
 const NAME: windows_sys::core::PCWSTR = w!("SteamFrame6GHzAutoApply");
 const EXE: &str = "steam-frame-6ghz-tool.exe";
 const UPDATE_STAGING: &str = "service-update.tmp";
+const UPDATE_START_PENDING: &str = "service-update.start-pending";
 const LOG: &str = "auto-apply.log";
 const PAUSED: &str = "auto-apply.paused";
 const LOG_CONFIG: &str = "log-directory.json";
-const INSTALL_FILES: [&str; 6] = [
+const INSTALL_FILES: [&str; 7] = [
     EXE,
     UPDATE_STAGING,
+    UPDATE_START_PENDING,
     LOG,
     "auto-apply.previous.log",
     PAUSED,
@@ -224,6 +226,7 @@ pub struct State {
     pub exit_code: u32,
     pub needs_update: bool,
     pub needs_repair: bool,
+    pub needs_start: bool,
     pub needs_cleanup: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -336,17 +339,21 @@ fn state_with_cache(cache: &mut CopyCache) -> Result<State> {
     let enabled = verify_service(&service, &dir)?;
     let status = query_service_status(&service)?;
     let running = status.dwCurrentState != SERVICE_STOPPED;
+    let paused = !running && dir.join(PAUSED).exists();
     let current = File::open(std::env::current_exe().map_err(|e| e.to_string())?)
         .map_err(|e| format!("读取当前程序失败：{e}"))?;
     let (needs_update, needs_repair) = copy_state(File::open(dir.join(EXE)), &current, cache)?;
+    let needs_start = enabled && !running && !paused && !needs_update && !needs_repair
+        && check_install_file(&dir.join(UPDATE_START_PENDING))?;
     Ok(State {
         installed: true,
-        paused: !running && dir.join(PAUSED).exists(),
+        paused,
         running,
         enabled,
         exit_code: status.dwWin32ExitCode,
         needs_update,
         needs_repair,
+        needs_start,
         needs_cleanup: false,
     })
 }
@@ -368,6 +375,17 @@ fn ensure_service_idle(service: &Sc, dir: &Path) -> Result<()> {
         return Err("服务正在处理或已暂停；先查看日志并人工复查，暂不更新".into());
     }
     Ok(())
+}
+
+fn start_service(service: &Sc, context: &str) -> Result<()> {
+    if unsafe { StartServiceW(service.0, 0, null()) } != 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(ERROR_SERVICE_ALREADY_RUNNING as i32) {
+        return Ok(());
+    }
+    Err(describe_error(context, error))
 }
 
 pub fn update() -> Result<String> {
@@ -395,24 +413,47 @@ pub fn update() -> Result<String> {
     let source = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut current = File::open(&source).map_err(|e| describe_error("读取当前程序", e))?;
     let (needs_update, needs_repair) = copy_state(File::open(&target), &current, &mut None)?;
-    if !needs_update && !needs_repair {
+    let replace_copy = needs_update || needs_repair;
+    let pending = dir.join(UPDATE_START_PENDING);
+    let start_pending = enabled && check_install_file(&pending)?;
+    if !replace_copy && !start_pending {
         return Ok("服务副本已是当前版本，无需更新".into());
     }
-    current.rewind().map_err(|e| describe_error("读取当前程序", e))?;
-    if !check_install_file(&dir.join(LOG_CONFIG))? {
-        let log_dir = logs::beside(&source)?;
-        logs::Session::new(&log_dir)?.write("修复自动应用服务的日志位置配置")?;
-        let config = serde_json::to_vec(&log_dir).map_err(|e| e.to_string())?;
-        replace_install_file(&dir, LOG_CONFIG, config.as_slice(), || Ok(()))?;
+    if replace_copy {
+        current.rewind().map_err(|e| describe_error("读取当前程序", e))?;
+        if !check_install_file(&dir.join(LOG_CONFIG))? {
+            let log_dir = logs::beside(&source)?;
+            logs::Session::new(&log_dir)?.write("修复自动应用服务的日志位置配置")?;
+            let config = serde_json::to_vec(&log_dir).map_err(|e| e.to_string())?;
+            replace_install_file(&dir, LOG_CONFIG, config.as_slice(), || Ok(()))?;
+        }
+        replace_install_file(&dir, EXE, &mut current, || {
+            ensure_service_idle(&service, &dir)?;
+            // Record the pending start before replacing the executable so an interrupted update can resume.
+            if enabled && !start_pending {
+                File::create_new(&pending)
+                    .and_then(|file| file.sync_all())
+                    .map_err(|e| describe_error("记录待启动状态", e))?;
+            }
+            Ok(())
+        })?;
+    } else {
+        ensure_service_idle(&service, &dir)?;
     }
-    replace_install_file(&dir, EXE, &mut current, || ensure_service_idle(&service, &dir))?;
     // Keep the existing SCM registration and its trigger. Apply to connected devices too.
-    if enabled && unsafe { StartServiceW(service.0, 0, null()) } == 0
-        && unsafe { GetLastError() } != ERROR_SERVICE_ALREADY_RUNNING
-    {
-        return Err(win_error("服务副本已更新，但本次启动失败"));
+    if enabled {
+        start_service(&service, if replace_copy {
+            "服务副本已更新，但本次启动失败，可重试启动"
+        } else {
+            "重试启动服务失败"
+        })?;
+        fs::remove_file(&pending).map_err(|e| describe_error("清除待启动状态", e))?;
     }
-    Ok("自动应用服务副本已更新，原有配置和日志已保留。".into())
+    Ok(if replace_copy {
+        "自动应用服务副本已更新，原有配置和日志已保留。"
+    } else {
+        "已请求启动自动应用服务，执行结果见服务日志。"
+    }.into())
 }
 
 fn replace_install_file(
@@ -676,11 +717,7 @@ fn install_locked() -> Result<String> {
             "启用触发服务",
         )?;
         // Apply to an already-connected device too; a trigger may have raced this call.
-        if unsafe { StartServiceW(service.0, 0, null()) } == 0
-            && unsafe { GetLastError() } != ERROR_SERVICE_ALREADY_RUNNING
-        {
-            return Err(win_error("服务已安装，但首次启动失败；可关闭并卸载后重试"));
-        }
+        start_service(&service, "服务已安装，但首次启动失败；可关闭并卸载后重试")?;
         Ok(format!(
             "自动应用已开启（本机所有 Steam Frame 适配器）。日志：{}",
             log_dir.display()
