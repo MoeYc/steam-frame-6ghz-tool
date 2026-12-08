@@ -736,7 +736,7 @@ mod state_tests {
         let mut app = App::empty(true);
         app.adapters.push(demo_adapter());
         app.selected = Some(0);
-        let mut view = Dashboard { data: app, modal: Some(MainModal::SetUs), page: Page::Local, frame: None, adapter_menu: false, log_scroll: gpui_kit::ScrollHandle::new() };
+        let mut view = Dashboard { data: app, modal: Some(MainModal::SetUs), page: Page::Local, frame: None, adapter_menu: false, close_blocked: false, log_scroll: gpui_kit::ScrollHandle::new() };
         view.modal = None;
         assert!(view.data.receiver.is_none());
         assert!(view.data.device_status.is_none());

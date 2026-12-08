@@ -14,6 +14,7 @@ pub(crate) struct Dashboard {
     page: Page,
     frame: Option<Entity<crate::gpui_frame::FrameView>>,
     adapter_menu: bool,
+    close_blocked: bool,
     log_scroll: ScrollHandle,
 }
 
@@ -43,7 +44,7 @@ impl Dashboard {
             });
             cx.background_executor().timer(interval).await;
         }).detach();
-        Self { data: App::new(demo, program_log), modal: None, page: Page::Local, frame: None, adapter_menu: false, log_scroll: ScrollHandle::new() }
+        Self { data: App::new(demo, program_log), modal: None, page: Page::Local, frame: None, adapter_menu: false, close_blocked: false, log_scroll: ScrollHandle::new() }
     }
     fn show_headset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.frame.is_none() {
@@ -62,6 +63,24 @@ impl Dashboard {
         self.adapter_menu = false;
         cx.notify();
     }
+    fn operations_pending(&self, cx: &Context<Self>) -> bool {
+        self.data.receiver.is_some()
+            || self.data.export_receiver.is_some()
+            || self.data.settings.busy()
+            || self.data.settings.multilink_busy()
+            || self.frame.as_ref().is_some_and(|frame| frame.read(cx).operation_pending())
+    }
+
+    fn can_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.operations_pending(cx) {
+            self.close_blocked = true;
+            cx.notify();
+            return false;
+        }
+        self.clear_headset_secrets(window, cx);
+        true
+    }
+
     fn clear_headset_secrets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(frame) = &self.frame {
             frame.update(cx, |view, cx| view.cancel_preview(window, cx));
@@ -327,7 +346,12 @@ impl Render for Dashboard {
                 .on_click(cx.listener(|_, _, _, cx| cx.open_url(crate::frame::REPO))))
             .child(div().w(px(12.)))
             .child(Button::new("chrome-minimize").label("−").ghost().on_click(|_, window, _| window.minimize_window()))
-            .child(Button::new("chrome-close").label("×").ghost().on_click(|_, window, _| window.remove_window()))
+            .child(Button::new("chrome-close").label("×").ghost()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.can_close(window, cx) {
+                        window.remove_window();
+                    }
+                })))
             .child(div().w(px(8.)));
         let tab = |selected| div().h_full().px_2().flex().items_center()
             .border_b_2().border_color(rgb(if selected { 0x176b91 } else { 0xffffff }))
@@ -412,9 +436,16 @@ impl Render for Dashboard {
                 .child(self.frame.as_ref().expect("headset page initialized").clone()).into_any_element(),
             Page::Settings => self.settings_page(cx).into_any_element(),
         };
+        self.close_blocked = self.close_blocked && self.operations_pending(cx);
         let mut view = div().size_full().relative().bg(rgb(0xf7fafc)).text_color(rgb(INK))
             .flex().flex_col()
             .child(titlebar)
+            .when(self.close_blocked, |view| view.child(
+                div().id("close-wait").px_5().py_2().bg(rgb(0xe7f4fb)).child(Self::muted(t(
+                    "操作正在进行。请等待结果，再关闭窗口。",
+                    "An operation is in progress. Wait for the result, then close the window.",
+                )))
+            ))
             .child(tabs)
             .child(div().flex_1().min_h(px(0.)).child(page));
         if let Some(modal) = self.modal_view(cx) { view = view.child(modal); }
@@ -460,10 +491,9 @@ pub(crate) fn open(demo: bool) {
             });
             let closing_view = view.downgrade();
             window.on_window_should_close(cx, move |window, cx| {
-                if let Some(view) = closing_view.upgrade() {
-                    view.update(cx, |view, cx| view.clear_headset_secrets(window, cx));
-                }
-                true
+                closing_view.upgrade().is_none_or(|view| {
+                    view.update(cx, |view, cx| view.can_close(window, cx))
+                })
             });
             cx.new(|cx| Root::new(view, window, cx))
         }).expect("could not open GPUI window");
@@ -475,7 +505,7 @@ pub(crate) fn open(demo: bool) {
 
 #[cfg(test)]
 mod interaction_tests {
-    use super::{App, Dashboard, MainModal, Page, demo_adapter};
+    use super::{App, Dashboard, Event, MainModal, Page, demo_adapter, mpsc};
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext, ScrollHandle, TestAppContext, px, size};
     static UI_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -489,7 +519,7 @@ mod interaction_tests {
             data.adapters.push(demo_adapter());
             data.selected = Some(0);
             data.settings.power = Some((demo_adapter().id, true));
-            Dashboard { data, modal: None, page: Page::Settings, frame: None, adapter_menu: false, log_scroll: ScrollHandle::new() }
+            Dashboard { data, modal: None, page: Page::Settings, frame: None, adapter_menu: false, close_blocked: false, log_scroll: ScrollHandle::new() }
         });
         cx.update_window(handle.into(), |_, window, cx| {
             for _ in 0..2 {
@@ -526,7 +556,7 @@ mod interaction_tests {
             data.settings.power = Some((first.id.clone(), true));
             data.adapters = vec![first, second];
             data.selected = Some(0);
-            Dashboard { data, modal: None, page: Page::Settings, frame: None, adapter_menu: false, log_scroll: ScrollHandle::new() }
+            Dashboard { data, modal: None, page: Page::Settings, frame: None, adapter_menu: false, close_blocked: false, log_scroll: ScrollHandle::new() }
         });
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -549,7 +579,7 @@ mod interaction_tests {
         let handle = cx.open_window(size(px(720.), px(840.)), |_, _| {
             let mut data = App::empty(true);
             data.auto_state = Some(crate::service::State { needs_cleanup: true, ..Default::default() });
-            Dashboard { data, modal: None, page: Page::Local, frame: None, adapter_menu: false, log_scroll: ScrollHandle::new() }
+            Dashboard { data, modal: None, page: Page::Local, frame: None, adapter_menu: false, close_blocked: false, log_scroll: ScrollHandle::new() }
         });
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -568,7 +598,7 @@ mod interaction_tests {
             let mut data = App::empty(true);
             data.adapters.push(demo_adapter());
             data.selected = Some(0);
-            Dashboard { data, modal: Some(MainModal::SetUs), page: Page::Local, frame: None, adapter_menu: false, log_scroll: ScrollHandle::new() }
+            Dashboard { data, modal: Some(MainModal::SetUs), page: Page::Local, frame: None, adapter_menu: false, close_blocked: false, log_scroll: ScrollHandle::new() }
         });
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -581,11 +611,39 @@ mod interaction_tests {
     }
 
     #[gpui_kit::test]
+    fn titlebar_close_waits_for_the_service_result(cx: &mut TestAppContext) {
+        let _lock = UI_TEST_LOCK.lock().unwrap();
+        cx.update(gpui_kit::init);
+        let (tx, rx) = mpsc::channel();
+        let handle = cx.open_window(size(px(720.), px(840.)), |_, _| {
+            let mut data = App::empty(true);
+            data.receiver = Some(rx);
+            Dashboard { data, modal: None, page: Page::Local, frame: None, adapter_menu: false, close_blocked: false, log_scroll: ScrollHandle::new() }
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("chrome-close", cx);
+            window.render_frame(cx);
+            assert!(window.find("close-wait").visible());
+        }).unwrap();
+
+        tx.send(Event::AutoApply(
+            Ok("service installed".into()),
+            Ok(crate::service::State { installed: true, ..Default::default() }),
+        )).unwrap();
+        handle.update(cx, |view, window, cx| {
+            view.data.poll();
+            assert!(view.data.auto_state.is_some_and(|state| state.installed));
+            assert!(view.can_close(window, cx));
+        }).unwrap();
+    }
+
+    #[gpui_kit::test]
     fn tabs_switch_within_one_window(cx: &mut TestAppContext) {
         let _lock = UI_TEST_LOCK.lock().unwrap();
         cx.update(gpui_kit::init);
         let handle = cx.open_window(size(px(720.), px(900.)), |_, _| Dashboard {
-            data: App::empty(true), modal: None, page: Page::Local, frame: None, adapter_menu: false, log_scroll: ScrollHandle::new(),
+            data: App::empty(true), modal: None, page: Page::Local, frame: None, adapter_menu: false, close_blocked: false, log_scroll: ScrollHandle::new(),
         });
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -605,7 +663,7 @@ mod interaction_tests {
             let mut data = App::empty(true);
             data.adapters.push(demo_adapter());
             data.selected = Some(0);
-            Dashboard { data, modal: None, page: Page::Local, frame: None, adapter_menu: false, log_scroll: ScrollHandle::new() }
+            Dashboard { data, modal: None, page: Page::Local, frame: None, adapter_menu: false, close_blocked: false, log_scroll: ScrollHandle::new() }
         });
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);

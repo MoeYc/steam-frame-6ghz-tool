@@ -73,6 +73,12 @@ impl FrameView {
         self.workflow.execute();
         cx.notify();
     }
+    pub(crate) fn operation_pending(&self) -> bool {
+        self.workflow.receiver.is_some()
+            || self.export_receiver.is_some()
+            || self.service_export_receiver.is_some()
+    }
+
     pub(crate) fn cancel_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // A pending handshake may finish after leaving the page; discard its reply.
         if !self.workflow.password.is_empty() { self.workflow.receiver = None; }

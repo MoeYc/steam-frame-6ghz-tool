@@ -854,14 +854,23 @@ fn create_pause_marker(marker: &Path) -> io::Result<()> {
     result
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Attempt {
+    Complete,
+    Contended,
+    FailedBeforePermit(String),
+}
+
 fn attempt_once(
     run: &Run,
     attempt: impl FnOnce(&mut backend::AuthorizeCommit<'_>) -> Option<backend::Report>,
-) -> Result<bool> {
+) -> Result<Attempt> {
     ensure_unpaused(run)?;
     let marker = run.state_dir.join(PAUSED);
+    let mut requested_permit = false;
     let mut submitted = false;
     let report = attempt(&mut |submit| {
+        requested_permit = true;
         create_pause_marker(&marker)
             .map_err(|e| io::Error::new(e.kind(), format!("无法建立执行保护标记：{e}")))?;
         let result = authorize_commit(&mut || {
@@ -874,7 +883,7 @@ fn attempt_once(
         result
     });
     let Some(report) = report else {
-        return Ok(false); // Lock contention only; no driver operation to retry.
+        return Ok(Attempt::Contended);
     };
     let cleanup = if submitted && !report.uncertain {
         fs::remove_file(marker)
@@ -895,10 +904,12 @@ fn attempt_once(
         return Err("操作结果不确定，自动应用暂停；没有重发".into());
     }
     cleanup.map_err(|e| e.to_string())?;
-    report
-        .status
-        .map_err(|e| format!("本次失败，不重发：{e}"))?;
-    Ok(true)
+    match report.status {
+        Ok(_) => Ok(Attempt::Complete),
+        // Permit/marker errors and failures after submission still stop the batch.
+        Err(e) if !requested_permit => Ok(Attempt::FailedBeforePermit(e)),
+        Err(e) => Err(format!("本次失败，不重发：{e}")),
+    }
 }
 
 #[derive(Default)]
@@ -991,6 +1002,18 @@ fn apply_batch(dir: &Run) -> Result<()> {
             return Err("等待适配器就绪超时；未发送设置".into());
         }
     };
+    apply_adapters(dir, adapters, deadline, |adapter, authorize| {
+        backend::try_auto_operate(adapter, stopping, authorize)
+    })
+}
+
+fn apply_adapters(
+    dir: &Run,
+    adapters: Vec<backend::Adapter>,
+    deadline: Instant,
+    mut operate: impl FnMut(&backend::Adapter, &mut backend::AuthorizeCommit<'_>) -> Option<backend::Report>,
+) -> Result<()> {
+    let mut failures = Vec::new();
     for adapter in adapters {
         if stopping() {
             break;
@@ -1004,24 +1027,32 @@ fn apply_batch(dir: &Run) -> Result<()> {
         }
         log(dir, &format!("自动检查 {} / {}", adapter.id, adapter.pnp))?;
         while !stopping() {
-            match attempt_once(dir, |authorize| {
-                backend::try_auto_operate(&adapter, stopping, authorize)
-            }) {
-                Ok(true) => break,
-                Ok(false) => {}
-                Err(_) if stopping() && !dir.state_dir.join(PAUSED).exists() => return Ok(()),
+            match attempt_once(dir, |authorize| operate(&adapter, authorize)) {
+                Ok(Attempt::Complete) => break,
+                Ok(Attempt::Contended) => {}
+                Ok(Attempt::FailedBeforePermit(error)) => {
+                    if !stopping() {
+                        failures.push(format!("{}：{error}", adapter.id));
+                    }
+                    break;
+                }
+                Err(_) if stopping() && !dir.state_dir.join(PAUSED).exists() => break,
                 Err(e) => return Err(e),
             }
             log(dir, "另一实例正在操作；仅等待互斥锁，尚未访问设备")?;
             if Instant::now() >= deadline {
-                return Err("等待互斥锁超时；未发送设置".into());
+                return Err(format!("等待互斥锁超时，未向适配器 {} 发送设置", adapter.id));
             }
             if !delay(Duration::from_secs(2)) {
                 break;
             }
         }
     }
-    Ok(())
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("以下适配器未提交设置：{}", failures.join("；")))
+    }
 }
 
 fn report_status(handle: SERVICE_STATUS_HANDLE, state: u32, exit: u32) -> Result<()> {
@@ -1311,19 +1342,24 @@ mod tests {
             logs: logs::Session::new(&dir.0.join("logs")).unwrap(),
         };
         let marker = dir.0.join(PAUSED);
-        assert!(!attempt_once(&run, |_| {
-            assert!(!marker.exists());
-            None
-        }).unwrap());
-        let error = attempt_once(&run, |_| {
-            assert!(!marker.exists());
-            Some(backend::Report {
-                status: Err("无法取得诊断互斥锁".into()),
-                logs: vec![],
-                uncertain: false,
-            })
-        }).unwrap_err();
-        assert!(error.contains("无法取得诊断互斥锁"));
+        assert_eq!(
+            attempt_once(&run, |_| {
+                assert!(!marker.exists());
+                None
+            }).unwrap(),
+            Attempt::Contended,
+        );
+        assert_eq!(
+            attempt_once(&run, |_| {
+                assert!(!marker.exists());
+                Some(backend::Report {
+                    status: Err("无法取得诊断互斥锁".into()),
+                    logs: vec![],
+                    uncertain: false,
+                })
+            }).unwrap(),
+            Attempt::FailedBeforePermit("无法取得诊断互斥锁".into()),
+        );
         assert!(!marker.exists());
 
         let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1332,13 +1368,16 @@ mod tests {
         assert!(interrupted.is_err());
         assert!(!marker.exists());
 
-        assert!(attempt_once(&run, |authorize| {
-            authorize(&mut || {
-                assert!(marker.exists());
-                Ok(())
-            }).unwrap();
-            Some(report(false))
-        }).unwrap());
+        assert_eq!(
+            attempt_once(&run, |authorize| {
+                authorize(&mut || {
+                    assert!(marker.exists());
+                    Ok(())
+                }).unwrap();
+                Some(report(false))
+            }).unwrap(),
+            Attempt::Complete,
+        );
         assert!(!marker.exists());
         let text = logs::read(&run.logs.dir).unwrap();
         assert!(text.contains("模拟请求和复查"));
@@ -1362,6 +1401,49 @@ mod tests {
         assert!(marker.exists());
         assert!(attempt_once(&run, |_| panic!("must not retry an interrupted operation")).is_err());
     }
+    #[test]
+    fn batch_continues_after_an_unplugged_adapter_and_stops_on_uncertainty() {
+        for uncertain in [false, true] {
+            let dir = TestDir::new();
+            let run = Run {
+                state_dir: dir.0.clone(),
+                logs: logs::Session::new(&dir.0.join("logs")).unwrap(),
+            };
+            let adapters = ["removed", "second", "third"]
+                .map(|id| backend::Adapter {
+                    id: id.into(),
+                    name: id.into(),
+                    pnp: "test".into(),
+                    service: "test".into(),
+                    compatibility: Ok("test".into()),
+                    unverified_driver: false,
+                })
+                .to_vec();
+            let mut attempted = Vec::new();
+            let error = apply_adapters(&run, adapters, Instant::now() + READY_TIMEOUT, |adapter, authorize| {
+                attempted.push(adapter.id.clone());
+                if adapter.id == "removed" {
+                    return Some(backend::Report {
+                        status: Err("适配器已移除".into()),
+                        logs: vec![],
+                        uncertain: false,
+                    });
+                }
+                authorize(&mut || Ok(())).unwrap();
+                Some(report(uncertain))
+            }).unwrap_err();
+
+            if uncertain {
+                assert_eq!(attempted, ["removed", "second"]);
+                assert!(error.contains("自动应用暂停"));
+            } else {
+                assert_eq!(attempted, ["removed", "second", "third"]);
+                assert!(error.contains("removed：适配器已移除"));
+            }
+            assert_eq!(run.state_dir.join(PAUSED).exists(), uncertain);
+        }
+    }
+
     #[test]
     fn automatic_log_rotates_and_keeps_latest_error() {
         let dir = TestDir::new();
