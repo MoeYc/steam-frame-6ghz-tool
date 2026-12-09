@@ -224,8 +224,8 @@ impl Render for FrameView {
                 .accessibility_label("重新扫描")
                 .tooltip("重新扫描")
                 .on_click(cx.listener(|this, _, _, cx| { this.workflow.scan(); cx.notify(); })));
-        let body = div().id("frame-content").flex_shrink_0().max_h(px(570.)).min_w(px(0.)).overflow_y_scroll()
-            .text_color(rgb(INK)).flex().flex_col().items_center().px_4().pt_4().pb_3().gap_3()
+        let body = div().size_full().text_color(rgb(INK)).flex().flex_col().items_center().p_4().gap_3()
+            .overflow_y_scrollbar().id("frame-content")
             .child(Self::card().max_w(px(760.)).flex_shrink_0().gap_1()
                 .child(scan_header)
                 .child(div().h(px(122.)).flex_shrink_0().w_full().rounded_md().border_1().border_color(rgb(0xd8e4ea))
@@ -254,21 +254,19 @@ impl Render for FrameView {
                             .on_click(cx.listener(|this, _, window, cx| this.run_probe(FrameAction::Setup, window, cx)))))));
         let lines = crate::gpui_log::text("headset-log-text", self.workflow.lines.iter()
             .map(|line| (line.as_str(), crate::ui_log::level(line) == crate::ui_log::Level::Error)));
-        let mut page = div().size_full().relative().bg(rgb(0xf7fafc)).flex().flex_col()
-            .child(body)
-            .child(div().flex_1().min_h(px(0.)).px_4().pb_4().flex()
-                .child(Self::card().flex_1().min_h(px(0.))
-                    .child(div().flex().items_center().justify_between()
-                        .child(Self::label("执行日志").text_lg())
-                        .child(Button::new("export-headset-log").label("导出日志").ghost().small().text_color(rgb(MUTED))
-                            .on_click(cx.listener(|this, _, _, cx| { this.export_log(); cx.notify(); }))))
-                    .when(!self.workflow.status_error && !workflow_status.is_empty(), |card| card.child(Self::muted(workflow_status)))
-                    .child(crate::gpui_log::pane("frame-results", &self.result_scroll, lines))));
+        let body = body.child(Self::card().max_w(px(760.)).min_h(px(240.)).flex_1()
+            .child(div().flex().items_center().justify_between()
+                .child(Self::label("执行日志").text_lg())
+                .child(Button::new("export-headset-log").label("导出日志").ghost().small().text_color(rgb(MUTED))
+                    .on_click(cx.listener(|this, _, _, cx| { this.export_log(); cx.notify(); }))))
+            .when(!self.workflow.status_error && !workflow_status.is_empty(), |card| card.child(Self::muted(workflow_status)))
+            .child(crate::gpui_log::pane("frame-results", &self.result_scroll, lines)));
+        let mut page = div().size_full().relative().bg(rgb(0xf7fafc)).child(body);
         if let Some((action, ip, user, fingerprint, previous)) = preview {
             let uninstall = action == FrameAction::Uninstall;
             let changed = previous.as_ref().is_some_and(|old| old != &fingerprint);
             let needs_trust = previous.is_none() || changed;
-            let confirmation = Self::card().w(px(670.)).p_6().gap_5()
+            let confirmation = Self::card().max_w(px(670.)).p_6().gap_5()
                 .child(Self::label(if uninstall { "卸载头显自启服务？" }
                     else if changed { "SSH 主机指纹已更改" } else { "信任此头显？" }).text_xl())
                 .child(Self::label(format!("目标: {user}@{ip}")))
@@ -291,7 +289,7 @@ impl Render for FrameView {
                         else if changed { "重新信任并继续" } else { "信任并继续" }).primary()
                         .disabled(!self.workflow.trust_new)
                         .on_click(cx.listener(|this, _, window, cx| this.run_execute(window, cx)))));
-            page = page.child(div().absolute().inset_0().occlude().bg(rgba(0x1f3445b0)).flex().items_center().justify_center().child(confirmation));
+            page = page.child(div().absolute().inset_0().occlude().bg(rgba(0x1f3445b0)).px_4().flex().items_center().justify_center().child(confirmation));
         }
         if let Some(error) = self.workflow.error_dialog.clone() {
             let (title, color) = match self.workflow.result {
@@ -304,7 +302,7 @@ impl Render for FrameView {
             page = page.child(div().absolute().inset_0().occlude().bg(rgba(0x1f3445b0)).flex().items_center().justify_center()
                 .child(Self::card().w(px(520.)).p_6().gap_5()
                     .child(Self::label(title).text_xl().text_color(rgb(color)))
-                    .child(Self::label(error))
+                    .child(Self::label(error).h_auto().max_h(px(180.)).pr_3().overflow_y_scrollbar())
                     .child(div().flex().justify_end().child(Button::new("dismiss-frame-error").label("知道了").primary()
                         .on_click(cx.listener(|this, _, _, cx| { this.workflow.error_dialog = None; cx.notify(); }))))));
         }
@@ -312,7 +310,7 @@ impl Render for FrameView {
             page = page.child(div().absolute().inset_0().occlude().bg(rgba(0x1f3445b0)).flex().items_center().justify_center()
                 .child(Self::card().w(px(520.)).p_6().gap_5()
                     .child(Self::label("日志导出").text_xl())
-                    .child(Self::label(message))
+                    .child(Self::label(message).h_auto().max_h(px(180.)).pr_3().overflow_y_scrollbar())
                     .child(div().flex().justify_end().child(Button::new("dismiss-service-export").label("知道了").primary()
                         .on_click(cx.listener(|this, _, _, cx| { this.workflow.service_export_dialog = None; cx.notify(); }))))));
         }

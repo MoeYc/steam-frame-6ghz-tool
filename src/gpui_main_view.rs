@@ -1,5 +1,5 @@
 use gpui_kit::{prelude::*, *};
-use gpui_kit::component::{Disableable, Icon, Root, Sizable, TitleBar, button::{Button, ButtonVariants}, checkbox::Checkbox, scroll::ScrollbarMode};
+use gpui_kit::component::{Disableable, Icon, Root, Sizable, TitleBar, button::{Button, ButtonVariants}, checkbox::Checkbox, scroll::{ScrollableElement, ScrollbarMode}};
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use std::sync::Arc;
 
@@ -174,7 +174,7 @@ impl Dashboard {
     fn muted(text: impl Into<SharedString>) -> Div {
         div().text_color(rgb(MUTED)).text_sm().child(text.into())
     }
-    fn settings_page(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn settings_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         use crate::settings::Action;
         let busy = self.data.settings.busy();
         let multilink_busy = self.data.settings.multilink_busy();
@@ -204,7 +204,8 @@ impl Dashboard {
         if self.data.adapters.is_empty() {
             adapters = adapters.child(Self::muted("未发现适配器，请在本机设置中刷新设备。"));
         }
-        div().id("settings-content").size_full().overflow_y_scroll().p_4().flex().flex_col().gap_3()
+        div().size_full().p_4().flex().flex_col().gap_3()
+            .overflow_y_scrollbar().id("settings-content")
             .child(Self::card().flex_shrink_0()
                 .child(Self::label("快捷方式").text_lg())
                 .child(Self::muted("为当前用户创建快捷方式，指向当前程序。创建后请保持程序位置不变。"))
@@ -460,20 +461,19 @@ impl Render for Dashboard {
             .child(Self::muted(service_detail))
             .when(auto.exit_code != 0, |card| card.child(Self::muted(format!("服务退出码: {}", auto.exit_code))))
             .when(auto.paused, |card| card.child(div().text_color(rgb(ERROR)).child("已暂停，请查看日志。")));
-        let mut content = div().id("local-content").w_full().flex_1().min_h(px(0.)).overflow_y_scroll().p_4().flex().flex_col().gap_3()
-            .child(device)
-            .child(automation)
+        let mut content = div().size_full().p_4().flex().flex_col().gap_3()
+            .overflow_y_scrollbar().id("local-content")
+            .child(device.flex_shrink_0())
+            .child(automation.flex_shrink_0())
             .child(div().text_color(rgb(if self.data.status_level == Level::Error { ERROR } else { MUTED })).child(self.data.status.clone()))
-            .when(self.page == Page::Local, |content| content
-                .child(self.log_panel(cx).h(px(390.)).flex_shrink_0()));
+            .child(self.log_panel(cx).min_h(px(300.)).flex_1());
         if let Some(release) = &self.data.available_update {
             content = content.child(Button::new("new-version").label(format!("发现新版本 {}", release.version))
                 .on_click(cx.listener(|this, _, _, cx| { this.modal = Some(MainModal::UpdateApp); cx.notify(); })));
         }
         let page = match self.page {
-            Page::Local => div().size_full().child(content).into_any_element(),
-            Page::Headset => div().size_full()
-                .child(self.frame.as_ref().expect("headset page initialized").clone()).into_any_element(),
+            Page::Local => content.into_any_element(),
+            Page::Headset => self.frame.as_ref().expect("headset page initialized").clone().into_any_element(),
             Page::Settings => self.settings_page(cx).into_any_element(),
         };
         self.close_blocked = self.close_blocked && self.operations_pending(cx);
@@ -484,7 +484,7 @@ impl Render for Dashboard {
                 div().id("close-wait").px_5().py_2().bg(rgb(0xe7f4fb)).child(Self::muted("操作正在进行。请等待结果，再关闭窗口。"))
             ))
             .child(tabs)
-            .child(div().flex_1().min_h(px(0.)).child(page));
+            .child(div().flex_1().min_h(px(0.)).overflow_hidden().child(page));
         if let Some(modal) = self.modal_view(cx) { view = view.child(modal); }
         view
     }
@@ -513,7 +513,8 @@ pub(crate) fn open(demo: bool) {
         Theme::set_scrollbar_mode(ScrollbarMode::Always, cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(720.), px(840.)), cx))),
-            is_resizable: false,
+            is_resizable: true,
+            window_min_size: Some(size(px(640.), px(480.))),
             titlebar: Some(TitlebarOptions { title: Some(crate::window_title(demo).into()), ..TitleBar::title_bar_options() }),
             ..TitleBar::window_options()
         };
@@ -549,7 +550,7 @@ pub(crate) fn open(demo: bool) {
 mod interaction_tests {
     use super::{App, Dashboard, Event, MainModal, Page, demo_adapter, mpsc};
     use gpui_kit::test::TestWindowExt;
-    use gpui_kit::{AppContext, ScrollHandle, TestAppContext, px, size};
+    use gpui_kit::{AppContext, PlatformInput, ScrollDelta, ScrollHandle, ScrollWheelEvent, TestAppContext, point, px, size};
     static UI_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[gpui_kit::test]
@@ -791,6 +792,53 @@ mod interaction_tests {
         handle.update(cx, |view, _, _| {
             assert_eq!(view.page, Page::Headset);
             assert!(view.frame.is_some());
+        }).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn short_window_scrolls_each_page_and_keeps_log_scrolling_independent(cx: &mut TestAppContext) {
+        let _lock = UI_TEST_LOCK.lock().unwrap();
+        cx.update(gpui_kit::init);
+        let window_size = size(px(640.), px(480.));
+        let log_scroll = ScrollHandle::new();
+        let handle = cx.open_window(window_size, |_, _| {
+            let mut data = App::empty(true);
+            for index in 0..100 {
+                data.log.push(&format!("test log line {index}"));
+            }
+            Dashboard { data, modal: None, page: Page::Local, frame: None, adapter_menu: false, close_blocked: false, log_scroll: log_scroll.clone() }
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            let scroll = |window: &mut gpui_kit::Window, cx: &mut gpui_kit::App, position, dy| {
+                window.dispatch_event(PlatformInput::ScrollWheel(ScrollWheelEvent {
+                    position,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+                    ..Default::default()
+                }), cx);
+                window.render_frame(cx);
+            };
+            let page_margin = point(px(8.), px(260.));
+            window.render_frame(cx);
+            scroll(window, cx, page_margin, -2000.);
+            let log_bounds = log_scroll.bounds();
+            let export_bounds = window.find("export-log").bounds();
+            assert!(window.find("export-log").visible());
+            assert!(log_bounds.bottom() <= window_size.height);
+            assert!(log_bounds.size.height > px(100.));
+            assert!(log_scroll.max_offset().y > px(100.));
+            let before = log_scroll.offset().y;
+            scroll(window, cx, log_bounds.center(), 60.);
+            assert!(log_scroll.offset().y > before);
+            assert_eq!(window.find("export-log").bounds(), export_bounds);
+
+            window.click("headset-tab", cx);
+            scroll(window, cx, page_margin, -2000.);
+            assert!(window.find("export-headset-log").visible());
+
+            window.click("settings-tab", cx);
+            scroll(window, cx, page_margin, -2000.);
+            assert!(window.find("toggle-multilink").visible());
+            assert!(window.find("settings-tab").visible());
         }).unwrap();
     }
 

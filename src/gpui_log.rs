@@ -1,13 +1,24 @@
 //! One selectable document per log pane; selection, copy and scrolling belong to GPUI Kit.
-use gpui_kit::{base::{TextView, TextViewStyle}, HighlightStyle, StyleRefinement, Styled, rgb};
+use gpui_kit::{base::{InteractiveElementExt, TextView, TextViewStyle}, HighlightStyle, StyleRefinement, Styled, rgb};
 use std::ops::Range;
 use gpui_kit::{Div, ParentElement, ScrollHandle, StatefulInteractiveElement, InteractiveElement, div, px};
 use gpui_kit::component::scroll::ScrollableElement;
 
 pub fn pane(id: &'static str, scroll: &ScrollHandle, content: TextView) -> Div {
     // The native scrollbar overlays the fixed viewport, not its translated content.
-    div().relative().min_h(px(0.)).flex_1()
-        .child(div().id(id).size_full().pr_3().overflow_y_scroll().track_scroll(scroll).child(content))
+    let wheel_scroll = scroll.clone();
+    div().relative().min_h(px(0.)).flex_1().overflow_hidden()
+        .child(div().id(id).absolute().inset_0().pr_3()
+            .overflow_y_scroll().lock_scroll_axis().track_scroll(scroll)
+            .on_scroll_wheel(move |_, _, cx| {
+                // GPUI updates the log offset before this listener runs.
+                // Consume wheel events within the log's range and let them reach the page at either end.
+                let offset = wheel_scroll.offset().y;
+                if offset < px(0.) && offset > -wheel_scroll.max_offset().y {
+                    cx.stop_propagation();
+                }
+            })
+            .child(content))
         .vertical_scrollbar(scroll)
 }
 
