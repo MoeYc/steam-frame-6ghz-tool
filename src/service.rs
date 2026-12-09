@@ -169,7 +169,8 @@ fn command(dir: &Path) -> String {
 fn configured_log_directory() -> Result<PathBuf> {
     let bytes = fs::read(directory()?.join(LOG_CONFIG))
         .map_err(|e| format!("读取日志位置失败，请重新安装自动服务：{e}"))?;
-    serde_json::from_slice(&bytes).map_err(|e| format!("日志位置配置无效：{e}"))
+    let dir = serde_json::from_slice(&bytes).map_err(|e| format!("日志位置配置无效：{e}"))?;
+    logs::from_service_config(dir)
 }
 pub fn log_directory() -> Result<PathBuf> {
     if directory()?
@@ -672,7 +673,7 @@ fn install_locked() -> Result<String> {
         let source = std::env::current_exe().map_err(|e| e.to_string())?;
         let log_dir = logs::beside(&source)?;
         let install_log = logs::Session::new(&log_dir)?;
-        install_log.write("安装自动应用服务；日志位置为原程序旁的 logs 目录")?;
+        install_log.write(&format!("安装自动应用服务；日志位置：{}", log_dir.display()))?;
         fs::write(
             dir.join(LOG_CONFIG),
             serde_json::to_vec(&log_dir).map_err(|e| e.to_string())?,
@@ -764,7 +765,7 @@ fn uninstall_locked(remove_registered: bool) -> Result<String> {
         unregister_service(service, &dir)?;
     }
     if cleanup_install_directory(&dir)? || was_installed {
-        Ok("自动应用已关闭并卸载；原程序旁的 logs 目录保留。不会撤销适配器当前的运行时设置。".into())
+        Ok("自动应用已关闭并卸载；原程序旁的缓存日志目录保留。不会撤销适配器当前的运行时设置。".into())
     } else {
         Ok("自动应用未安装".into())
     }

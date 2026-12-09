@@ -233,25 +233,20 @@ impl Render for FrameView {
             .child(Self::card().max_w(px(760.)).flex_shrink_0().gap_1()
                 .child(Self::label("Frame IP 地址"))
                 .child(Input::new(&self.ip).id("frame-ip").w_full().disabled(busy))
-                .child(div().flex().child(Self::help_link(Button::new("ip-help").label("如何查看 Frame IP"))
-                    .on_click(cx.listener(|_, _, _, cx| cx.open_url(frame::IP_HELP)))))
                 .child(div().flex().gap_3()
                     .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap_1().child(Self::label("用户名")).child(Input::new(&self.username).id("username").w_full().disabled(busy)))
                     .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap_1().child(Self::label("SSH 密码")).child(Input::new(&self.password).id("ssh-password").w_full().disabled(busy))))
                 .child(Self::muted("程序不会收集、保存或上传你的密码；仅在本机内存用于本次 SSH / sudo 验证，不写入日志。"))
                 .child(Self::muted("将在头显安装自动维护：开机或区域变化时按需恢复 US。"))
-                .child(div().flex().justify_between()
-                    .child(Self::help_link(Button::new("ssh-help").label("如何开启 SSH"))
-                        .on_click(cx.listener(|_, _, _, cx| cx.open_url(frame::SSH_HELP))))
-                    .child(div().flex().items_center().gap_2()
-                        .child(Button::new("export-service-log").label("导出头显日志")
-                            .ghost().small().text_color(rgb(MUTED)).disabled(busy || self.workflow.demo)
-                            .on_click(cx.listener(|this, _, window, cx| this.export_service_log(window, cx))))
-                        .child(Button::new("uninstall-headset-service").label("卸载头显自启服务")
-                            .ghost().small().text_color(rgb(ERROR)).disabled(busy || self.workflow.demo)
-                            .on_click(cx.listener(|this, _, window, cx| this.run_probe(FrameAction::Uninstall, window, cx))))
-                        .child(Button::new("probe").label("连接并设置").primary().disabled(busy || self.workflow.demo)
-                            .on_click(cx.listener(|this, _, window, cx| this.run_probe(FrameAction::Setup, window, cx)))))));
+                .child(div().flex().items_center().justify_end().gap_2()
+                    .child(Button::new("export-service-log").label("导出头显日志")
+                        .ghost().small().text_color(rgb(MUTED)).disabled(busy || self.workflow.demo)
+                        .on_click(cx.listener(|this, _, window, cx| this.export_service_log(window, cx))))
+                    .child(Button::new("uninstall-headset-service").label("卸载头显自启服务")
+                        .ghost().small().text_color(rgb(ERROR)).disabled(busy || self.workflow.demo)
+                        .on_click(cx.listener(|this, _, window, cx| this.run_probe(FrameAction::Uninstall, window, cx))))
+                    .child(Button::new("probe").label("连接并设置").primary().disabled(busy || self.workflow.demo)
+                        .on_click(cx.listener(|this, _, window, cx| this.run_probe(FrameAction::Setup, window, cx))))));
         let lines = crate::gpui_log::text("headset-log-text", self.workflow.lines.iter()
             .map(|line| (line.as_str(), crate::ui_log::level(line) == crate::ui_log::Level::Error)));
         let body = body.child(Self::card().max_w(px(760.)).min_h(px(240.)).flex_1()
@@ -330,6 +325,8 @@ mod interaction_tests {
         let handle = cx.open_window(size(px(860.), px(760.)), |window, cx| FrameView::new(true, None, window, cx));
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
+            assert!(window.try_find("ip-help").is_none());
+            assert!(window.try_find("ssh-help").is_none());
             window.click("ssh-password", cx);
             window.input("private-ssh", cx);
         }).unwrap();

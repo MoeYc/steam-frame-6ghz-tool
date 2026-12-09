@@ -1,4 +1,4 @@
-use crate::{backend::{self, Adapter, Report}, logs, protocol, service, ui_log::{self, Filter, Level}, updater};
+use crate::{backend::{self, Adapter, Report}, logs, protocol, service, ui_log::{self, Filter, Level}};
 use std::{io::Write, path::PathBuf, sync::mpsc::{self, Receiver}, thread, time::{Duration, Instant}};
 
 enum AutoAction {
@@ -39,7 +39,6 @@ struct App {
     confirm: Option<Adapter>,
     confirm_auto: Option<bool>,
     confirm_service_update: bool,
-    confirm_update: bool,
     error_popup: Option<String>,
     uncertain: bool,
     demo: bool,
@@ -52,10 +51,6 @@ struct App {
     service_epoch: u64,
     log_dir: Option<PathBuf>,
     export_receiver: Option<Receiver<logs::ExportResult>>,
-    update_receiver: Option<Receiver<Result<Option<updater::Release>, String>>>,
-    available_update: Option<updater::Release>,
-    manual_update: bool,
-    update_status: String,
     settings: crate::settings::Settings,
 }
 impl App {
@@ -79,7 +74,6 @@ impl App {
             confirm: None,
             confirm_auto: None,
             confirm_service_update: false,
-            confirm_update: false,
             error_popup: None,
             uncertain: false,
             demo,
@@ -92,10 +86,6 @@ impl App {
             service_epoch: 0,
             log_dir: None,
             export_receiver: None,
-            update_receiver: None,
-            available_update: None,
-            manual_update: false,
-            update_status: String::new(),
             settings: Default::default(),
         }
     }
@@ -116,9 +106,6 @@ impl App {
             ));
         }
         app.refresh();
-        if !demo {
-            app.check_updates(false);
-        }
         app
     }
     fn record(&mut self, text: &str) {
@@ -240,45 +227,6 @@ impl App {
         thread::spawn(move || {
             let _ = tx.send(Event::AutoApply(service::update(), service::state()));
         });
-    }
-    fn check_updates(&mut self, manual: bool) {
-        if self.update_receiver.is_some() { return; }
-        self.manual_update = manual;
-        self.update_status = "正在检查更新…".into();
-        let (tx, rx) = mpsc::channel();
-        self.update_receiver = Some(rx);
-        let demo = self.demo;
-        thread::spawn(move || { let _ = tx.send(if demo { Ok(None) } else { updater::check() }); });
-    }
-    fn finish_update(&mut self, result: Result<Option<updater::Release>, String>) {
-        let notice = match result {
-            Ok(release) => {
-                self.update_status = release.as_ref().map(|r| format!("发现新版本 {}", r.version))
-                    .unwrap_or_else(|| "当前已是最新版本。".into());
-                self.available_update = release;
-                Ok(self.update_status.clone())
-            }
-            Err(error) => {
-                self.update_status = format!("检查更新失败，请稍后重试。\n{error}");
-                Err(self.update_status.clone())
-            }
-        };
-        self.record(&format!("{}{}", if notice.is_err() { "[WARN] " } else { "" }, self.update_status));
-        if self.manual_update { self.settings.notice = Some(notice); }
-        self.manual_update = false;
-    }
-    fn poll_update(&mut self) {
-        match self.update_receiver.as_ref().map(|rx| rx.try_recv()) {
-            Some(Ok(result)) => {
-                self.update_receiver = None;
-                self.finish_update(result);
-            }
-            Some(Err(mpsc::TryRecvError::Disconnected)) => {
-                self.update_receiver = None;
-                self.finish_update(Err("检查更新线程意外结束。".into()));
-            }
-            _ => {}
-        }
     }
     fn update_auto_state(&mut self, result: protocol::Result<service::State>) {
         match result {
@@ -419,7 +367,6 @@ impl App {
         let device_changed = self.poll();
         self.poll_export();
         self.poll_service();
-        self.poll_update();
         if let Some(line) = self.settings.poll_multilink() {
             self.record(&line);
         }
@@ -609,7 +556,6 @@ impl App {
         self.confirm.is_some()
             || self.confirm_auto.is_some()
             || self.confirm_service_update
-            || self.confirm_update
             || self.error_popup.is_some()
     }
     fn rebuild_logs(&mut self) {
@@ -684,23 +630,6 @@ mod state_tests {
     use crate::{service, ui_log};
     use crate::ui_log::Filter;
     use std::sync::mpsc;
-
-    #[test]
-    fn manual_updates_report_latest_failure_and_new_release() {
-        let mut app = App::empty(true);
-        app.manual_update = true;
-        app.finish_update(Ok(None));
-        assert!(app.settings.notice.as_ref().unwrap().is_ok());
-        app.manual_update = true;
-        app.finish_update(Err("offline".into()));
-        assert!(app.settings.notice.as_ref().unwrap().is_err());
-        app.manual_update = true;
-        app.finish_update(Ok(Some(crate::updater::Release {
-            version: "9.0.0".parse().unwrap(), page: "https://github.com/toorux/steam-frame-6ghz-tool/releases/tag/v9.0.0".into(),
-        })));
-        assert!(app.settings.notice.as_ref().unwrap().is_ok());
-        assert_eq!(app.available_update.unwrap().version.to_string(), "9.0.0");
-    }
 
     #[test]
     fn one_adapter_is_selected_and_queried() {

@@ -33,9 +33,6 @@ use windows_sys::Win32::{
 };
 use zeroize::Zeroize;
 
-pub const SSH_HELP: &str = "https://github.com/toorux/steam-frame-6ghz-tool#frame-如何开启ssh";
-pub const REPO: &str = "https://github.com/toorux/steam-frame-6ghz-tool";
-pub const IP_HELP: &str = "https://github.com/toorux/steam-frame-6ghz-tool#如何查看-frame-ip";
 const GET_CONFIG: &str = "sudo -S -p '' cat /etc/conf.d/wireless-regdom";
 const WATCH_SCRIPT: &str = include_str!("../assets/frame-regdom-watch.sh");
 const WATCH_UNIT: &str = include_str!("../assets/frame-regdom-watch.service");

@@ -19,7 +19,7 @@ pub(crate) struct Dashboard {
 }
 
 #[derive(Clone, Copy)]
-enum MainModal { SetUs, EnableAuto, DisableAuto, CleanupAuto, UpdateService, UpdateApp, ExitDuringExport }
+enum MainModal { SetUs, EnableAuto, DisableAuto, CleanupAuto, UpdateService, ExitDuringExport }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page { Local, Headset, Settings }
 
@@ -111,9 +111,6 @@ impl Dashboard {
             MainModal::DisableAuto => self.data.set_auto(AutoAction::Uninstall),
             MainModal::CleanupAuto => self.data.set_auto(AutoAction::Cleanup),
             MainModal::UpdateService => self.data.update_service(),
-            MainModal::UpdateApp => {
-                if let Some(release) = &self.data.available_update { cx.open_url(&release.page); }
-            }
             MainModal::ExitDuringExport => {
                 if self.operations_pending(cx) {
                     self.close_blocked = true;
@@ -173,17 +170,6 @@ impl Dashboard {
         let multilink_busy = self.data.settings.multilink_busy();
         div().size_full().p_4().flex().flex_col().gap_3()
             .overflow_y_scrollbar().id("settings-content")
-            .child(Self::card().flex_shrink_0()
-                .child(div().flex().items_center().justify_between()
-                    .child(Self::label("程序更新").text_lg())
-                    .child(Button::new("check-updates").label(if self.data.update_receiver.is_some() { "检查中…" } else { "检查更新" })
-                        .disabled(self.data.update_receiver.is_some())
-                        .on_click(cx.listener(|this, _, _, cx| { this.data.check_updates(true); cx.notify(); }))))
-                .child(Self::muted(format!("当前版本 v{}", env!("CARGO_PKG_VERSION"))))
-                .when(!self.data.update_status.is_empty(), |card| card.child(Self::muted(self.data.update_status.clone())))
-                .child(Self::muted("发现更新后，打开 Release 页面自行下载替换；不会自动覆盖程序。"))
-                .when(self.data.available_update.is_some(), |card| card.child(Button::new("settings-release").label("打开 Release 页面 ↗").primary()
-                    .on_click(cx.listener(|this, _, _, cx| { if let Some(release) = &this.data.available_update { cx.open_url(&release.page); } })))))
             .child(Self::card().flex_shrink_0()
                 .child(Self::label("多链路串流").text_lg())
                 .child(Self::muted("允许 SteamVR 同时使用 Frame USB 适配器和普通 Wi-Fi。请先关闭 SteamVR；修改前会备份配置，重新启动 SteamVR 后生效。"))
@@ -251,7 +237,6 @@ impl Dashboard {
             MainModal::UpdateService if self.data.auto_state.is_some_and(|s| s.needs_repair) => ("修复自动应用服务？", "服务程序副本缺失。核对服务和安装目录归属后补齐副本，保留现有配置和日志。"),
             MainModal::UpdateService if self.data.auto_state.is_some_and(|s| s.needs_start) => ("重试启动服务？", "启动已更新的自动应用服务，处理当前连接的适配器。"),
             MainModal::UpdateService => ("更新服务副本？", "替换服务程序副本，保留现有配置和日志。"),
-            MainModal::UpdateApp => ("发现新版本", "打开对应 Release 页面。下载后请自行替换程序。"),
         };
         Some(div().absolute().inset_0().occlude().bg(rgba(0x1f3445b0)).flex().items_center().justify_center()
             .child(Self::card().w(px(470.)).gap_4()
@@ -310,10 +295,6 @@ impl Render for Dashboard {
                 .child(Self::label(crate::window_title(self.data.demo)).text_lg())
                 .child(Self::muted(format!("v{}", env!("CARGO_PKG_VERSION"))))
                 .window_control_area(WindowControlArea::Drag))
-            .child(Button::new("github").icon(Icon::default().data(include_bytes!("../assets/github.svg"))).ghost()
-                .accessibility_label("GitHub").tooltip("GitHub")
-                .on_click(cx.listener(|_, _, _, cx| cx.open_url(crate::frame::REPO))))
-            .child(div().w(px(12.)))
             .child(Button::new("chrome-minimize").label("−").ghost().on_click(|_, window, _| window.minimize_window()))
             .child(Button::new("chrome-close").label("×").ghost()
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -342,11 +323,6 @@ impl Render for Dashboard {
                         this.page = Page::Settings;
                         this.data.settings.start_multilink(None, this.data.demo);
                         cx.notify();
-                    }))))
-            .child(div().h_full().px_2().flex().items_center()
-                .child(Button::new("guide-tab").label("使用教程 ↗").ghost()
-                    .on_click(cx.listener(|_, _, _, cx| {
-                        cx.open_url("https://github.com/toorux/steam-frame-6ghz-tool/blob/main/README.md");
                     }))));
         let device = Self::card()
             .child(div().flex().justify_between().items_center()
@@ -382,16 +358,12 @@ impl Render for Dashboard {
             .child(Self::muted(service_detail))
             .when(auto.exit_code != 0, |card| card.child(Self::muted(format!("服务退出码: {}", auto.exit_code))))
             .when(auto.paused, |card| card.child(div().text_color(rgb(ERROR)).child("已暂停，请查看日志。")));
-        let mut content = div().size_full().p_4().flex().flex_col().gap_3()
+        let content = div().size_full().p_4().flex().flex_col().gap_3()
             .overflow_y_scrollbar().id("local-content")
             .child(device.flex_shrink_0())
             .child(automation.flex_shrink_0())
             .child(div().text_color(rgb(if self.data.status_level == Level::Error { ERROR } else { MUTED })).child(self.data.status.clone()))
             .child(self.log_panel(cx).min_h(px(300.)).flex_1());
-        if let Some(release) = &self.data.available_update {
-            content = content.child(Button::new("new-version").label(format!("发现新版本 {}", release.version))
-                .on_click(cx.listener(|this, _, _, cx| { this.modal = Some(MainModal::UpdateApp); cx.notify(); })));
-        }
         let page = match self.page {
             Page::Local => content.into_any_element(),
             Page::Headset => self.frame.as_ref().expect("headset page initialized").clone().into_any_element(),
@@ -475,7 +447,7 @@ mod interaction_tests {
     static UI_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[gpui_kit::test]
-    fn settings_shows_updates_and_multilink(cx: &mut TestAppContext) {
+    fn settings_shows_multilink_without_external_links_or_version_check(cx: &mut TestAppContext) {
         let _lock = UI_TEST_LOCK.lock().unwrap();
         cx.update(gpui_kit::init);
         let handle = cx.open_window(size(px(720.), px(840.)), |_, _| {
@@ -485,10 +457,11 @@ mod interaction_tests {
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             for id in ["language", "create-desktop", "create-start-menu", "remove-start-menu",
-                "settings-adapter-select", "read-power", "disable-power"] {
+                "settings-adapter-select", "read-power", "disable-power",
+                "github", "guide-tab", "check-updates", "settings-release"] {
                 assert!(window.try_find(id).is_none(), "{id} must be absent");
             }
-            for id in ["settings-tab", "guide-tab", "check-updates", "refresh-multilink", "toggle-multilink"] {
+            for id in ["settings-tab", "refresh-multilink", "toggle-multilink"] {
                 let element = window.find(id);
                 assert!(element.visible(), "{id} must be visible");
                 assert!(element.bounds().right() <= px(720.), "{id} extends past the window");

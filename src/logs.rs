@@ -1,4 +1,4 @@
-//! Per-run logs beside the original executable, never relative to the service CWD.
+//! Per-run logs in the cache beside the original executable.
 use crate::{backend, protocol::Result};
 use std::{
     cell::{Cell, RefCell},
@@ -21,6 +21,8 @@ use std::{
 };
 use windows_sys::Win32::Storage::FileSystem::*;
 
+const CACHE_DIR: &str = "steam-frame-6ghz-tool-cache";
+const LOG_DIR: &str = "logs";
 const MAX_SIZE: u64 = 1_048_576;
 const KEEP_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(60 * 60);
@@ -94,8 +96,25 @@ fn line_count(record: &str) -> usize {
     1 + record.bytes().filter(|&byte| byte == b'\n').count()
 }
 
+fn cache_logs(program_dir: &Path) -> PathBuf {
+    program_dir.join(CACHE_DIR).join(LOG_DIR)
+}
+
 pub fn beside(exe: &Path) -> Result<PathBuf> {
-    Ok(exe.parent().ok_or("无法确定程序目录")?.join("logs"))
+    Ok(cache_logs(exe.parent().ok_or("无法确定程序目录")?))
+}
+
+pub fn from_service_config(dir: PathBuf) -> Result<PathBuf> {
+    if !local_absolute(&dir) || !dir.ends_with(LOG_DIR) {
+        return Err("日志位置配置无效：需要本地绝对日志目录".into());
+    }
+    let parent = dir.parent().ok_or("无效的日志目录")?;
+    if parent.ends_with(CACHE_DIR) {
+        Ok(dir)
+    } else {
+        // Older installations stored the logs directory directly beside the original executable.
+        Ok(cache_logs(parent))
+    }
 }
 
 fn local_absolute(path: &Path) -> bool {
@@ -114,24 +133,31 @@ fn lock_directories(dir: &Path) -> Result<Vec<File>> {
     if !local_absolute(dir) {
         return Err("日志目录必须是本地绝对路径，不能含链接或上级路径".into());
     }
-    let mut handles = Vec::new();
-    for ancestor in dir.ancestors().collect::<Vec<_>>().into_iter().rev() {
-        let handle = OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(ancestor)
-            .map_err(|e| format!("无法访问日志目录 {}：{e}", ancestor.display()))?;
-        let metadata = handle.metadata().map_err(|e| e.to_string())?;
-        if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(format!(
-                "日志目录包含链接或不是目录：{}",
-                ancestor.display()
-            ));
-        }
-        handles.push(handle);
+    dir.ancestors().collect::<Vec<_>>().into_iter().rev()
+        .map(lock_directory).collect()
+}
+
+fn lock_directory(dir: &Path) -> Result<File> {
+    let handle = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(dir)
+        .map_err(|e| format!("无法访问日志目录 {}：{e}", dir.display()))?;
+    let metadata = handle.metadata().map_err(|e| e.to_string())?;
+    if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(format!("日志目录包含链接或不是目录：{}", dir.display()));
     }
-    Ok(handles)
+    Ok(handle)
+}
+
+fn create_log_directory(dir: &Path) -> Result<File> {
+    match fs::create_dir(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("创建日志目录 {} 失败：{e}", dir.display())),
+    }
+    lock_directory(dir)
 }
 
 fn for_each_file(
@@ -197,13 +223,15 @@ impl Session {
             return Err("日志目录必须是本地绝对路径，不能含上级路径或数据流".into());
         }
         let parent = dir.parent().ok_or("无效的日志目录")?;
-        let mut directories = lock_directories(parent)?;
-        match fs::create_dir(dir) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(format!("创建日志目录失败：{e}")),
-        }
-        directories.extend(lock_directories(dir)?);
+        let mut directories = if parent.ends_with(CACHE_DIR) && dir.ends_with(LOG_DIR) {
+            let program_dir = parent.parent().ok_or("无法确定程序目录")?;
+            let mut directories = lock_directories(program_dir)?;
+            directories.push(create_log_directory(parent)?);
+            directories
+        } else {
+            lock_directories(parent)?
+        };
+        directories.push(create_log_directory(dir)?);
         let file = Self::new_file(dir, &prefix)?;
         Self::cleanup(dir)?;
         Ok(Self {
@@ -833,11 +861,12 @@ mod tests {
 
     #[test]
     fn logs_use_executable_parent_not_working_directory_or_service_copy() {
-        assert_eq!(
-            beside(Path::new(r"F:\tools\steam-frame-6ghz-tool.exe")).unwrap(),
-            PathBuf::from(r"F:\tools\logs")
-        );
-        assert!(local_absolute(Path::new(r"F:\tools\logs")));
+        let expected = PathBuf::from(r"F:\tools\steam-frame-6ghz-tool-cache\logs");
+        assert_eq!(beside(Path::new(r"F:\tools\steam-frame-6ghz-tool.exe")).unwrap(), expected);
+        let legacy = PathBuf::from(r"F:\tools\logs");
+        assert_eq!(from_service_config(legacy).unwrap(), expected);
+        assert_eq!(from_service_config(expected.clone()).unwrap(), expected);
+        assert!(local_absolute(&expected));
         for path in [
             r"logs",
             r"F:logs",
@@ -848,6 +877,18 @@ mod tests {
             assert!(!local_absolute(Path::new(path)), "{path}");
         }
     }
+    #[test]
+    fn fresh_cache_contains_program_and_service_logs() {
+        let program_dir = tempfile::tempdir().unwrap();
+        let dir = beside(&program_dir.path().join("steam-frame-6ghz-tool.exe")).unwrap();
+
+        let program = Session::new_gui(&dir, "program").unwrap();
+        let service = Session::new(&dir).unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        assert!(!program_dir.path().join(LOG_DIR).exists());
+        drop((program, service));
+    }
+
     #[test]
     fn cleanup_removes_only_named_logs_older_than_30_days() {
         let dir = std::env::temp_dir().join(format!("steam-frame-log-test-{}-{}",

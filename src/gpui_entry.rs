@@ -10,7 +10,6 @@ mod protocol;
 mod service;
 mod settings;
 mod ui_log;
-mod updater;
 mod windows_process;
 
 use std::{os::windows::ffi::OsStrExt, ptr::{null, null_mut}, thread, time::{Duration, Instant}};
