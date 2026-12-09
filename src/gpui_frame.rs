@@ -17,10 +17,14 @@ fn share_logs(lines: Vec<String>) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameAction { Setup, Uninstall }
+
 enum Event {
-    Probe(Ipv4Addr, String, Result<Probe, String>),
+    Probe(FrameAction, Ipv4Addr, String, Result<Probe, String>),
     Log(String),
     Execute(Outcome),
+    Uninstall(Result<(), String>),
 }
 pub struct FrameUi {
     scan: Option<Scan>,
@@ -34,7 +38,7 @@ pub struct FrameUi {
     password: String,
     receiver: Option<Receiver<Event>>,
     service_log_export: Option<Receiver<Result<PathBuf, String>>>,
-    preview: Option<(Ipv4Addr, String, Probe)>,
+    preview: Option<(FrameAction, Ipv4Addr, String, Probe)>,
     trust_new: bool,
     status: String,
     status_error: bool,
@@ -179,17 +183,17 @@ impl FrameUi {
         }
         loop {
             match self.receiver.as_ref().map(|rx| rx.try_recv()) {
-                Some(Ok(Event::Probe(ip, username, result))) => {
+                Some(Ok(Event::Probe(action, ip, username, result))) => {
                     self.receiver = None;
                     match result {
                         Ok(probe)
                             if self.ip.trim() == ip.to_string() && self.username.trim() == username =>
                         {
                             self.trust_new = probe.previous.as_deref() == Some(probe.fingerprint.as_str());
-                            self.preview = Some((ip, username, probe));
+                            self.preview = Some((action, ip, username, probe));
                             self.status_error = false;
                             self.status = "请核对并信任主机指纹。".into();
-                            if self.trust_new { self.execute(); }
+                            if self.trust_new && action == FrameAction::Setup { self.execute(); }
                         }
                         Ok(_) => self.error("连接信息已变化，请重新确认。".into()),
                         Err(e) => self.error(e),
@@ -209,6 +213,18 @@ impl FrameUi {
                         None => self.status.clone(),
                     });
                 }
+                Some(Ok(Event::Uninstall(result))) => {
+                    self.receiver = None;
+                    self.password.zeroize();
+                    match result {
+                        Ok(()) => {
+                            self.status = "头显自启服务已卸载，服务文件和独立日志已清理。".into();
+                            self.status_error = false;
+                            self.record(self.status.clone());
+                        }
+                        Err(error) => self.error(format!("卸载未完成。{error}")),
+                    }
+                }
                 Some(Err(mpsc::TryRecvError::Disconnected)) => {
                     self.receiver = None;
                     self.error("连接线程意外结束；结果未知，请在头显上检查。".into());
@@ -227,7 +243,7 @@ impl FrameUi {
             self.password.zeroize();
             match result {
                 Ok(path) => self.service_export_dialog = Some(logs::export_message(&path, true)),
-                Err(error) => self.service_export_error(format!("导出头显服务日志失败: {error}")),
+                Err(error) => self.service_export_error(format!("导出头显日志失败。{error}")),
             }
             changed = true;
         }
@@ -242,7 +258,7 @@ impl FrameUi {
         self.status_error = true;
         self.record(format!("[ERROR] {error}"));
     }
-    fn probe(&mut self) {
+    fn probe(&mut self, action: FrameAction) {
         if self.busy() { return; }
         self.result = None;
         self.error_dialog = None;
@@ -260,11 +276,11 @@ impl FrameUi {
         let (tx, rx) = mpsc::channel();
         self.receiver = Some(rx);
         thread::spawn(move || {
-            let _ = tx.send(Event::Probe(ip, username, frame::probe(ip)));
+            let _ = tx.send(Event::Probe(action, ip, username, frame::probe(ip)));
         });
     }
     fn execute(&mut self) {
-        let Some((ip, username, preview)) = self.preview.take() else {
+        let Some((action, ip, username, preview)) = self.preview.take() else {
             return;
         };
         if self.ip.trim() != ip.to_string() || self.username.trim() != username {
@@ -276,18 +292,22 @@ impl FrameUi {
             password: std::mem::take(&mut self.password),
             sudo_password: String::new(),
         };
-        self.status = "正在通过 SSH 设置并复查…".into();
+        self.status = match action {
+            FrameAction::Setup => "正在通过 SSH 设置并复查…",
+            FrameAction::Uninstall => "正在卸载头显自启服务…",
+        }.into();
         self.status_error = false;
         let (tx, rx) = mpsc::sync_channel(256);
         self.receiver = Some(rx);
         thread::spawn(move || {
-            let _ = tx.send(Event::Execute(frame::execute(
-                ip,
-                &preview.fingerprint,
-                preview.previous.as_deref(),
-                credentials,
-                |line| { let _ = tx.send(Event::Log(line)); },
-            )));
+            let result = match action {
+                FrameAction::Setup => Event::Execute(frame::execute(ip, &preview.fingerprint,
+                    preview.previous.as_deref(), credentials,
+                    |line| { let _ = tx.send(Event::Log(line)); })),
+                FrameAction::Uninstall => Event::Uninstall(frame::uninstall(ip, &preview.fingerprint,
+                    preview.previous.as_deref(), credentials)),
+            };
+            let _ = tx.send(result);
         });
     }
     fn export_service_log(&mut self, path: PathBuf) {
@@ -341,7 +361,7 @@ impl FrameUi {
 
 #[cfg(test)]
 mod error_tests {
-    use super::{Event, FrameUi, Outcome, mpsc, frame};
+    use super::{Event, FrameAction, FrameUi, Outcome, mpsc, frame};
 
     #[test]
     fn demo_never_enters_either_scan_path() {
@@ -402,13 +422,13 @@ mod error_tests {
         ui.password = "secret".into();
         let (tx, rx) = mpsc::channel();
         ui.receiver = Some(rx);
-        tx.send(Event::Probe(ui.ip.parse().unwrap(), "steamos".into(), Ok(frame::Probe {
+        tx.send(Event::Probe(FrameAction::Setup, ui.ip.parse().unwrap(), "steamos".into(), Ok(frame::Probe {
             fingerprint: "SHA256:test".into(), previous: None,
         }))).unwrap();
         ui.poll();
         assert!(ui.preview.is_some() && ui.busy());
         assert!(!ui.trust_new);
-        ui.probe();
+        ui.probe(FrameAction::Setup);
         assert!(ui.receiver.is_none());
         assert_eq!(ui.password, "secret");
         ui.error("changed fingerprint".into());
@@ -422,22 +442,40 @@ mod error_tests {
         ui.password = "secret".into();
         let (tx, rx) = mpsc::channel();
         ui.receiver = Some(rx);
-        tx.send(Event::Probe(ui.ip.parse().unwrap(), "steamos".into(), Ok(frame::Probe {
+        tx.send(Event::Probe(FrameAction::Setup, ui.ip.parse().unwrap(), "steamos".into(), Ok(frame::Probe {
             fingerprint: "SHA256:new".into(), previous: Some("SHA256:old".into()),
         }))).unwrap();
         ui.poll();
         assert!(ui.preview.is_some() && ui.busy());
         assert!(!ui.trust_new);
         assert_eq!(ui.password, "secret");
-        ui.probe();
+        ui.probe(FrameAction::Setup);
         assert!(ui.receiver.is_none());
+    }
+
+    #[test]
+    fn uninstall_waits_for_confirmation_even_with_a_trusted_host() {
+        let mut ui = FrameUi::new(true);
+        ui.ip = "192.0.2.1".into();
+        ui.password = "secret".into();
+        let (tx, rx) = mpsc::channel();
+        ui.receiver = Some(rx);
+        tx.send(Event::Probe(FrameAction::Uninstall, ui.ip.parse().unwrap(), "steamos".into(), Ok(frame::Probe {
+            fingerprint: "SHA256:test".into(),
+            previous: Some("SHA256:test".into()),
+        }))).unwrap();
+        ui.poll();
+        assert!(matches!(ui.preview, Some((FrameAction::Uninstall, ..))));
+        assert!(ui.trust_new && ui.busy());
+        assert!(ui.receiver.is_none());
+        assert_eq!(ui.password, "secret");
     }
 
     #[test]
     fn validation_and_partial_failure_show_dialog_and_keep_logs() {
         let mut ui = FrameUi::new(true);
         ui.ip = "invalid".into();
-        ui.probe();
+        ui.probe(FrameAction::Setup);
         let validation = ui.error_dialog.take().expect("validation dialog");
         assert!(ui.lines.iter().next_back().unwrap().contains(&validation));
         assert!(ui.take_log().last().unwrap().contains(&validation));

@@ -63,11 +63,11 @@ impl FrameView {
         self.workflow.preview = None;
         cx.notify();
     }
-    fn run_probe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workflow.busy() { return; }
+    fn run_probe(&mut self, action: FrameAction, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workflow.busy() || self.workflow.demo || self.service_export_receiver.is_some() { return; }
         self.sync_fields(cx);
         self.clear_passwords(window, cx);
-        self.workflow.probe();
+        self.workflow.probe(action);
         cx.notify();
     }
     fn run_execute(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -124,7 +124,7 @@ impl FrameView {
         std::thread::spawn(move || {
             let result = std::panic::catch_unwind(|| Ok(rfd::FileDialog::new()
                 .add_filter("日志", &["txt"])
-                .set_file_name("steam-frame-headset-service-log.txt").save_file()))
+                .set_file_name("steam-frame-headset-logs.txt").save_file()))
                 .unwrap_or_else(|_| Err("保存对话框意外终止".into()));
             let _ = tx.send(result);
         });
@@ -201,7 +201,8 @@ impl Render for FrameView {
             candidates = candidates.child(Self::muted("未发现 Frame；可直接填写 IP。"));
         }
         let workflow_status = self.workflow.status.clone();
-        let preview = self.workflow.preview.as_ref().map(|(ip, user, probe)| (ip.to_string(), user.clone(), probe.fingerprint.clone(), probe.previous.clone()));
+        let preview = self.workflow.preview.as_ref().map(|(action, ip, user, probe)|
+            (*action, ip.to_string(), user.clone(), probe.fingerprint.clone(), probe.previous.clone()));
         let refresh_angle = if scan_running {
             (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default().as_millis() % 840) as f32 * std::f32::consts::TAU / 840.0
@@ -243,11 +244,14 @@ impl Render for FrameView {
                     .child(Self::help_link(Button::new("ssh-help").label("如何开启 SSH"))
                         .on_click(cx.listener(|_, _, _, cx| cx.open_url(frame::SSH_HELP))))
                     .child(div().flex().items_center().gap_2()
-                        .child(Button::new("export-service-log").label("导出头显服务日志")
+                        .child(Button::new("export-service-log").label("导出头显日志")
                             .ghost().small().text_color(rgb(MUTED)).disabled(busy || self.workflow.demo)
                             .on_click(cx.listener(|this, _, window, cx| this.export_service_log(window, cx))))
-                        .child(Button::new("probe").label("连接并设置").primary().disabled(busy)
-                            .on_click(cx.listener(|this, _, window, cx| { if !this.workflow.busy() && !this.workflow.demo { this.run_probe(window, cx); } }))))));
+                        .child(Button::new("uninstall-headset-service").label("卸载头显自启服务")
+                            .ghost().small().text_color(rgb(ERROR)).disabled(busy || self.workflow.demo)
+                            .on_click(cx.listener(|this, _, window, cx| this.run_probe(FrameAction::Uninstall, window, cx))))
+                        .child(Button::new("probe").label("连接并设置").primary().disabled(busy || self.workflow.demo)
+                            .on_click(cx.listener(|this, _, window, cx| this.run_probe(FrameAction::Setup, window, cx)))))));
         let lines = crate::gpui_log::text("headset-log-text", self.workflow.lines.iter()
             .map(|line| (line.as_str(), crate::ui_log::level(line) == crate::ui_log::Level::Error)));
         let mut page = div().size_full().relative().bg(rgb(0xf7fafc)).flex().flex_col()
@@ -260,11 +264,13 @@ impl Render for FrameView {
                             .on_click(cx.listener(|this, _, _, cx| { this.export_log(); cx.notify(); }))))
                     .when(!self.workflow.status_error && !workflow_status.is_empty(), |card| card.child(Self::muted(workflow_status)))
                     .child(crate::gpui_log::pane("frame-results", &self.result_scroll, lines))));
-        if let Some((ip, user, fingerprint, previous)) = preview {
+        if let Some((action, ip, user, fingerprint, previous)) = preview {
+            let uninstall = action == FrameAction::Uninstall;
             let changed = previous.as_ref().is_some_and(|old| old != &fingerprint);
             let needs_trust = previous.is_none() || changed;
             let confirmation = Self::card().w(px(670.)).p_6().gap_5()
-                .child(Self::label(if changed { "SSH 主机指纹已更改" } else { "信任此头显？" }).text_xl())
+                .child(Self::label(if uninstall { "卸载头显自启服务？" }
+                    else if changed { "SSH 主机指纹已更改" } else { "信任此头显？" }).text_xl())
                 .child(Self::label(format!("目标: {user}@{ip}")))
                 .when(changed, |card| card.child(Self::muted(format!("原指纹: {}", previous.as_deref().unwrap_or_default()))))
                 .child(Self::label(format!("当前指纹: {fingerprint}")))
@@ -272,11 +278,17 @@ impl Render for FrameView {
                     .label(if changed { "我已通过可信渠道核对新指纹，确认重新信任此头显" } else { "首次连接：我已核对并信任此指纹" })
                     .checked(self.workflow.trust_new)
                     .on_change(cx.listener(|this, value, _, cx| { this.workflow.trust_new = *value; cx.notify(); }))))
-                .child(Self::muted(if changed { "指纹变化可能是重装系统，也可能是连接到了其他设备。核对前不会发送密码。" } else { "请通过可信渠道核对指纹。继续后将设置 US 并安装自动维护服务；不会自动重启。" }))
+                .when(changed, |card| card.child(Self::muted("SSH 主机指纹已更改。请核对指纹和目标设备。")))
+                .child(Self::muted(if uninstall {
+                    "将停止并移除自启服务、服务备份和头显日志。US 区域设置会保留。"
+                } else {
+                    "请通过可信渠道核对指纹。继续后将设置 US 并安装自动维护服务。"
+                }))
                 .child(div().flex().justify_end().gap_2()
                     .child(Button::new("cancel-preview").label("取消")
                         .on_click(cx.listener(|this, _, window, cx| this.cancel_preview(window, cx))))
-                    .child(Button::new("execute").label(if changed { "重新信任并继续" } else { "信任并继续" }).primary()
+                    .child(Button::new("execute").label(if uninstall { "确认卸载" }
+                        else if changed { "重新信任并继续" } else { "信任并继续" }).primary()
                         .disabled(!self.workflow.trust_new)
                         .on_click(cx.listener(|this, _, window, cx| this.run_execute(window, cx)))));
             page = page.child(div().absolute().inset_0().occlude().bg(rgba(0x1f3445b0)).flex().items_center().justify_center().child(confirmation));

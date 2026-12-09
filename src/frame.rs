@@ -40,7 +40,10 @@ const GET_CONFIG: &str = "sudo -S -p '' cat /etc/conf.d/wireless-regdom";
 const WATCH_SCRIPT: &str = include_str!("../assets/frame-regdom-watch.sh");
 const WATCH_UNIT: &str = include_str!("../assets/frame-regdom-watch.service");
 const WATCH_SERVICE: &str = "steam-frame-regdom-watch.service";
+const WATCH_DIR: &str = "/var/lib/steam-frame-6ghz-tool";
 const WATCH_APPLIED: &str = "/var/lib/steam-frame-6ghz-tool/regdom-watch.applied";
+const COMMAND_OUTPUT_LIMIT: usize = 64 * 1024;
+const WATCH_LOG_EXPORT_LIMIT: usize = 516 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Network {
@@ -487,28 +490,33 @@ pub fn headset_service_log(ip: Ipv4Addr, credentials: Credentials) -> Result<Str
     match known_hosts(&known_hosts_path()?)?.0.get(&ip.to_string()) {
         Some(saved) if saved == &fingerprint => {}
         Some(_) => return Err("SSH 主机密钥已变化；拒绝发送密码".into()),
-        None => return Err("请先通过“连接并设置”信任头显，再导出服务日志。".into()),
+        None => return Err("请先信任此头显的 SSH 主机指纹，再导出头显日志。".into()),
     }
     authenticate(&session, &credentials)?;
-    let sudo = if credentials.sudo_password.is_empty() { &credentials.password } else { &credentials.sudo_password };
-    let mut output_log = |_line: String| {};
-    let code = format!("sudo -S -p '' journalctl -u {WATCH_SERVICE} -b -n 500 --no-pager -o short-iso");
-    let (status, output) = command(&session, &code, Some(sudo), &mut output_log)?;
-    let mut redacted = output;
-    for secret in [&credentials.password, &credentials.sudo_password] {
-        if !secret.is_empty() { redacted = redacted.replace(secret, "[REDACTED]"); }
+    let log = watcher_command(&session, &credentials, &watcher_export(), WATCH_LOG_EXPORT_LIMIT)?;
+    if log.is_empty() {
+        Err("头显上没有自启服务日志。旧版服务需要更新后才会生成独立日志。".into())
+    } else {
+        Ok(log)
     }
-    if status != 0 {
-        return Err(format!("无法读取头显服务日志 (exit {status}): {}",
-            redacted.trim()));
-    }
-    Ok(redacted)
 }
 
 pub struct Credentials {
     pub username: String,
     pub password: String,
     pub sudo_password: String,
+}
+impl Credentials {
+    fn sudo(&self) -> &str {
+        if self.sudo_password.is_empty() { &self.password } else { &self.sudo_password }
+    }
+
+    fn redact(&self, mut text: String) -> String {
+        for secret in [&self.password, &self.sudo_password] {
+            if !secret.is_empty() { text = text.replace(secret, "[REDACTED]"); }
+        }
+        text
+    }
 }
 impl Drop for Credentials {
     fn drop(&mut self) {
@@ -539,6 +547,7 @@ fn shell_quote(value: &str) -> String {
 }
 fn command(
     session: &Session, code: &str, sudo_password: Option<&str>,
+    limit: usize,
     log: &mut impl FnMut(String),
 ) -> Result<(i32, String), String> {
     log(format!("$ {code}"));
@@ -563,7 +572,7 @@ fn command(
         if started.elapsed() > Duration::from_secs(60) { return Err("远端命令超时，结果可能不完整。".into()); }
         let count = channel.read(&mut buffer).map_err(|e| e.to_string())?;
         if count == 0 { break; }
-        let keep = count.min((64 * 1024usize).saturating_sub(output.len()));
+        let keep = count.min(limit.saturating_sub(output.len()));
         output.extend_from_slice(&buffer[..keep]);
         pending.extend_from_slice(&buffer[..keep]);
         while let Some(end) = pending.iter().position(|b| *b == b'\n') {
@@ -577,7 +586,7 @@ fn command(
     let status = channel.exit_status().map_err(|e| e.to_string())?;
     if truncated { log("[输出已截断]".into()); }
     log(format!("[exit {status}]"));
-    if truncated { return Err("输出过长，停止处理以避免使用不完整配置。".into()); }
+    if truncated { return Err("远端输出超过大小上限，未使用不完整结果。".into()); }
     Ok((status, String::from_utf8(output).map_err(|_| "输出不是有效 UTF-8；未继续处理")?))
 }
 #[derive(Debug)]
@@ -684,7 +693,7 @@ command -v iw >/dev/null; command -v stdbuf >/dev/null; command -v awk >/dev/nul
 test "$(findmnt -T /var -n -o TARGET)" = /var
 grep -Fxq '/etc/systemd/system/*.service' /usr/lib/rauc/atomic-update-keep.conf
 grep -Fxq '/etc/systemd/system/*.wants/**' /usr/lib/rauc/atomic-update-keep.conf
-test ! -L /var/lib/steam-frame-6ghz-tool
+{directory_guard}
 test ! -L {script}
 test ! -L {unit}
 if test -e {script}; then
@@ -695,7 +704,7 @@ if test -e {unit}; then
   test -f {unit}
   tr -d '\r' < {unit} | grep -Fxq '# Managed by Steam Frame 6 GHz Tool. Do not edit in place.' || {{ echo 'Existing watcher service is not managed by this program.' >&2; exit 1; }}
 fi
-if test ! -L {applied} && test -f {applied} && test "$(cat {applied})" = {version} &&
+if test -d {dir}/logs && test ! -L {applied} && test -f {applied} && test "$(cat {applied})" = {version} &&
   test -e {script} && test -e {unit} && test "$(sha256sum {script} | cut -d ' ' -f1)" = {script_hash} &&
   test "$(sha256sum {unit} | cut -d ' ' -f1)" = {unit_hash} &&
   systemctl is-enabled --quiet {service} && systemctl is-active --quiet {service}; then
@@ -704,6 +713,7 @@ else
   printf install
 fi"#,
         script = shell_quote(script), unit = shell_quote(unit),
+        directory_guard = watcher_directory_guard(), dir = shell_quote(WATCH_DIR),
         applied = shell_quote(WATCH_APPLIED), version = shell_quote(&watcher_version()),
         script_hash = shell_quote(&watcher_hash(WATCH_SCRIPT)),
         unit_hash = shell_quote(&watcher_hash(WATCH_UNIT)), service = WATCH_SERVICE)
@@ -711,13 +721,13 @@ fi"#,
 fn watcher_install() -> String {
     let (script, unit) = watcher_paths();
     format!(r#"set -eu
-test ! -L /var/lib/steam-frame-6ghz-tool
-install -d -m 755 /var/lib/steam-frame-6ghz-tool
-test "$(stat -c %u /var/lib/steam-frame-6ghz-tool)" = 0
-exec 9</var/lib/steam-frame-6ghz-tool
+# Use an existing directory so the same lock survives removal of the state directory.
+exec 9</var/lib
 flock -w 5 -x 9
 state=$(sh -c {probe})
 if test "$state" = ready; then exit 0; fi
+install -d -m 755 {dir}
+install -d -m 700 {dir}/logs
 # Invalidate the previous confirmation before making any changes.
 rm -f -- {applied}
 if test ! -e {script} || test "$(sha256sum {script} | cut -d ' ' -f1)" != {script_hash}; then
@@ -762,11 +772,116 @@ mv -f -- "$tmp" {applied}
 trap - EXIT
 printf 'Automatic regulatory watcher installed and running.'"#,
         script = shell_quote(script), unit = shell_quote(unit),
+        dir = shell_quote(WATCH_DIR),
         probe = shell_quote(&watcher_probe()),
         applied = shell_quote(WATCH_APPLIED), version = shell_quote(&watcher_version()),
         script_content = shell_quote(&watcher_content(WATCH_SCRIPT)), unit_content = shell_quote(&watcher_content(WATCH_UNIT)),
         script_hash = shell_quote(&watcher_hash(WATCH_SCRIPT)),
         unit_hash = shell_quote(&watcher_hash(WATCH_UNIT)), service = WATCH_SERVICE)
+}
+fn watcher_directory_guard() -> String {
+    format!(r#"dir={dir}
+test ! -L "$dir"
+if test -e "$dir"; then
+  test -d "$dir"
+  test "$(stat -c '%u' "$dir")" = 0
+  mode=$(stat -c '%a' "$dir")
+  test "$((0$mode & 022))" -eq 0
+  test ! -L "$dir/logs"
+  if test -e "$dir/logs"; then
+    test -d "$dir/logs"
+    test "$(stat -c '%u:%a' "$dir/logs")" = 0:700
+  fi
+fi"#, dir = shell_quote(WATCH_DIR))
+}
+
+fn watcher_uninstall() -> String {
+    let (script, unit) = watcher_paths();
+    format!(r#"set -eu
+export LC_ALL=C
+service={service}
+unit={unit}
+script={script}
+wants=/etc/systemd/system/multi-user.target.wants
+enabled=$wants/$service
+exec 9</var/lib
+flock -w 5 -x 9
+{directory_guard}
+test ! -L "$wants"
+for file in "$unit" "$script"; do
+  if test -e "$file" || test -L "$file"; then
+    if ! test -f "$file" || test -L "$file" ||
+       ! tr -d '\r' < "$file" | grep -Fxq '# Managed by Steam Frame 6 GHz Tool. Do not edit in place.'; then
+      printf 'Refusing to remove an unmanaged file: %s\n' "$file" >&2
+      exit 1
+    fi
+  fi
+done
+if test -e "$enabled" || test -L "$enabled"; then
+  test -L "$enabled"
+  case "$(readlink "$enabled")" in
+    "$unit"|"../$service") ;;
+    *) printf 'Refusing to remove an unmanaged autostart link: %s\n' "$enabled" >&2; exit 1 ;;
+  esac
+fi
+fragment=$(systemctl show "$service" -p FragmentPath --value)
+if test -n "$fragment" && test "$fragment" != "$unit"; then
+  printf 'Refusing to stop an unmanaged service: %s\n' "$fragment" >&2
+  exit 1
+fi
+if test -n "$fragment" || test "$(systemctl show "$service" -p ActiveState --value)" != inactive; then
+  systemctl stop "$service"
+fi
+if test -f "$unit"; then systemctl --no-reload disable "$service"; fi
+rm -f -- "$enabled" "$unit" "$unit".backup.?????? /etc/systemd/system/.steam-frame-regdom-watch.??????
+systemctl daemon-reload
+test "$(systemctl show "$service" -p ActiveState --value)" = inactive
+test "$(systemctl show "$service" -p LoadState --value)" = not-found
+if test -d "$dir"; then
+  rm -f -- "$script" "$script".backup.?????? "$dir"/.regdom-watch.?????? \
+    "$dir"/regdom-watch.applied "$dir"/.regdom-watch.applied.?????? \
+    "$dir"/regdom-watch.attempts "$dir"/regdom-watch.attempts.lock "$dir"/regdom-watch.attempts.tmp
+  if test -d "$dir/logs"; then
+    rm -f -- "$dir"/logs/watcher.log "$dir"/logs/watcher.log.[123]
+    rmdir -- "$dir/logs"
+  fi
+  rmdir -- "$dir"
+fi"#, service = shell_quote(WATCH_SERVICE), script = shell_quote(script),
+        unit = shell_quote(unit), directory_guard = watcher_directory_guard())
+}
+
+fn watcher_export() -> String {
+    format!(r#"set -eu
+exec 9</var/lib
+flock -w 5 -s 9
+{directory_guard}
+logs=$dir/logs
+if ! test -d "$logs"; then exit 0; fi
+exec 8<"$logs"
+# Keep rotation from moving files while producing the export.
+flock -w 5 -s 8
+for name in watcher.log.3 watcher.log.2 watcher.log.1 watcher.log; do
+  file=$logs/$name
+  test ! -L "$file"
+  if test -e "$file"; then
+    test -f "$file"
+    printf -- '--- %s ---\n' "$name"
+    cat -- "$file"
+    printf '\n'
+  fi
+done"#, directory_guard = watcher_directory_guard())
+}
+
+fn watcher_command(session: &Session, credentials: &Credentials, script: &str, limit: usize) -> Result<String, String> {
+    let code = format!("sudo -S -p '' sh -c {}", shell_quote(script));
+    let (status, output) = command(session, &code, Some(credentials.sudo()), limit, &mut |_| {})?;
+    if status != 0 {
+        let output = credentials.redact(output);
+        let detail = output.trim();
+        return Err(if detail.is_empty() { format!("头显命令失败 (exit {status})") }
+            else { format!("头显命令失败 (exit {status})\n{detail}") });
+    }
+    Ok(output)
 }
 fn ensure_watcher(run: &mut impl FnMut(&str) -> Result<String, String>, changed: &mut bool) -> Result<(), String> {
     let state = run(&format!("sudo -S -p '' sh -c {}", shell_quote(&watcher_probe())))?;
@@ -800,28 +915,33 @@ fn apply_settings(run: &mut impl FnMut(&str) -> Result<String, String>, changed:
         if !reg_is_us(&state) { return Err("配置已写入，但未确认全局及 phy#0 都为 US".into()); }
         Ok(())
 }
+fn confirmed_session(ip: Ipv4Addr, expected: &str, previous: Option<&str>, credentials: &Credentials) -> Result<Session, String> {
+    let (session, fingerprint) = connect(ip)?;
+    if fingerprint != expected {
+        return Err("SSH 主机密钥在确认后发生变化；拒绝发送密码".into());
+    }
+    save_host(&known_hosts_path()?, ip, expected, previous)?;
+    authenticate(&session, credentials)?;
+    Ok(session)
+}
+
+pub fn uninstall(ip: Ipv4Addr, expected: &str, previous: Option<&str>, credentials: Credentials) -> Result<(), String> {
+    let session = confirmed_session(ip, expected, previous, &credentials)?;
+    watcher_command(&session, &credentials, &watcher_uninstall(), COMMAND_OUTPUT_LIMIT)?;
+    Ok(())
+}
+
 pub fn execute(ip: Ipv4Addr, expected: &str, previous: Option<&str>, credentials: Credentials, mut emit: impl FnMut(String)) -> Outcome {
     // Redact complete lines, including secrets split across SSH read chunks.
-    let mut log = |mut line: String| {
-        for secret in [&credentials.password, &credentials.sudo_password] {
-            if !secret.is_empty() { line = line.replace(secret, "[REDACTED]"); }
-        }
-        emit(line);
-    };
+    let mut log = |line| emit(credentials.redact(line));
     let mut changed = false;
     let mut abnormal = false;
     let result = (|| -> Result<(), String> {
-        let (session, fingerprint) = connect(ip)?;
-        if fingerprint != expected {
-            return Err("SSH 主机密钥在确认后发生变化；拒绝发送密码".into());
-        }
-        save_host(&known_hosts_path()?, ip, expected, previous)?;
-        authenticate(&session, &credentials)?;
+        let session = confirmed_session(ip, expected, previous, &credentials)?;
 
         log("SSH 登录成功；检查环境…".into());
-        let sudo = if credentials.sudo_password.is_empty() { &credentials.password } else { &credentials.sudo_password };
         let mut run = |code: &str| -> Result<String, String> {
-            let (status, output) = command(&session, code, Some(sudo), &mut log)?;
+            let (status, output) = command(&session, code, Some(credentials.sudo()), COMMAND_OUTPUT_LIMIT, &mut log)?;
             if status != 0 { return Err(format!("远端命令失败，请查看日志 (exit {status})")); }
             Ok(output)
         };
