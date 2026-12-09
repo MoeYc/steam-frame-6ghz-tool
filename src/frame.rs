@@ -34,6 +34,9 @@ use windows_sys::Win32::{
 use zeroize::Zeroize;
 
 const GET_CONFIG: &str = "sudo -S -p '' cat /etc/conf.d/wireless-regdom";
+const GET_REGDOM: &str = "sudo -S -p '' sh -c 'iw reg get'";
+const REGDOM_VERIFY_WINDOW: Duration = Duration::from_secs(5);
+const REGDOM_VERIFY_INTERVAL: Duration = Duration::from_millis(250);
 const WATCH_SCRIPT: &str = include_str!("../assets/frame-regdom-watch.sh");
 const WATCH_UNIT: &str = include_str!("../assets/frame-regdom-watch.service");
 const WATCH_SERVICE: &str = "steam-frame-regdom-watch.service";
@@ -677,6 +680,19 @@ fn reg_is_us(output: &str) -> bool {
     }
     global && phy0
 }
+fn confirm_regdom(
+    run: &mut impl FnMut(&str) -> Result<String, String>,
+    window: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + window;
+    while !reg_is_us(&run(GET_REGDOM)?) {
+        thread::sleep(REGDOM_VERIFY_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
+        if Instant::now() >= deadline {
+            return Err("配置已写入，但在复查时限内未确认全局及 phy#0 都为 US".into());
+        }
+    }
+    Ok(())
+}
 fn watcher_paths() -> (&'static str, &'static str) {
     ("/var/lib/steam-frame-6ghz-tool/regdom-watch.sh", "/etc/systemd/system/steam-frame-regdom-watch.service")
 }
@@ -901,7 +917,7 @@ fn apply_settings(run: &mut impl FnMut(&str) -> Result<String, String>, changed:
         let before = if exists == "present" { Some(run(GET_CONFIG)?) } else if exists == "absent" { None } else { return Err("Unexpected configuration probe response".into()); };
         let plan = config_plan(before.as_deref())?;
         *abnormal = plan.abnormal;
-        if !plan.changed && reg_is_us(&run("sudo -S -p '' sh -c 'iw reg get'")?) { return Ok(()); }
+        if !plan.changed && reg_is_us(&run(GET_REGDOM)?) { return Ok(()); }
         // From this point a disconnect may leave a runtime change, even if no reply arrives.
         *changed = true;
         run("sudo -S -p '' sh -c 'iw reg set US'")?;
@@ -910,9 +926,7 @@ fn apply_settings(run: &mut impl FnMut(&str) -> Result<String, String>, changed:
         }
         let after = run(GET_CONFIG)?;
         if after != plan.content { return Err("配置写入复查失败".into()); }
-        let state = run("sudo -S -p '' sh -c 'iw reg get'")?;
-        if !reg_is_us(&state) { return Err("配置已写入，但未确认全局及 phy#0 都为 US".into()); }
-        Ok(())
+        confirm_regdom(run, REGDOM_VERIFY_WINDOW)
 }
 fn confirmed_session(ip: Ipv4Addr, expected: &str, previous: Option<&str>, credentials: &Credentials) -> Result<Session, String> {
     let (session, fingerprint) = connect(ip)?;
@@ -1124,6 +1138,61 @@ mod tests {
         assert_eq!(runtime_sets, 1);
         assert!(changed);
     }
+    #[test]
+    fn setup_waits_for_phy0_before_installing_watcher() {
+        let mut changed = false;
+        let mut abnormal = false;
+        let mut writes = 0;
+        let mut sets = 0;
+        let mut polls = 0;
+        let mut installs = 0;
+        let mut run = |code: &str| {
+            Ok(match code {
+                GET_CONFIG => "WIRELESS_REGDOM=\"US\"\n",
+                "sudo -S -p '' sh -c 'iw reg set US'" => {
+                    sets += 1;
+                    ""
+                }
+                GET_REGDOM => {
+                    polls += 1;
+                    if polls == 1 {
+                        "global\ncountry US:\nphy#0\ncountry CN:"
+                    } else {
+                        "global\ncountry US:\nphy#0\ncountry US:"
+                    }
+                }
+                // An absent config takes the path that writes it before checking the live state.
+                _ if code.contains("printf present") => "absent",
+                _ if code.contains("p=/etc/conf.d/wireless-regdom") => {
+                    writes += 1;
+                    ""
+                }
+                _ if code.contains("systemctl restart") => {
+                    assert_eq!(polls, 2);
+                    installs += 1;
+                    ""
+                }
+                _ if code.contains("steam-frame-regdom-watch.service") => "install",
+                _ => "",
+            }.into())
+        };
+        apply_settings(&mut run, &mut changed, &mut abnormal).unwrap();
+        ensure_watcher(&mut run, &mut changed).unwrap();
+        assert_eq!((sets, writes, polls, installs), (1, 1, 2, 1));
+    }
+
+    #[test]
+    fn regdom_readback_stops_at_the_deadline() {
+        let mut polls = 0;
+        let error = confirm_regdom(&mut |code| {
+            assert_eq!(code, GET_REGDOM);
+            polls += 1;
+            Ok("global\ncountry US:\nphy#0\ncountry CN:".into())
+        }, Duration::ZERO).unwrap_err();
+        assert!(error.contains("复查时限内"));
+        assert_eq!(polls, 1);
+    }
+
     #[test]
     fn automatic_watcher_is_idempotent_and_reports_install_failures() {
         let mut changed = false;

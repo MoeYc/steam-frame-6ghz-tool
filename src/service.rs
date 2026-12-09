@@ -35,7 +35,9 @@ use windows_sys::{
             MoveFileExW, SetFileInformationByHandle,
         },
         System::{
-            Com::CoTaskMemFree, Services::*, SystemServices::ACCESS_ALLOWED_ACE_TYPE,
+            Com::CoTaskMemFree,
+            EventLog::{DeregisterEventSource, EVENTLOG_ERROR_TYPE, RegisterEventSourceW, ReportEventW},
+            Services::*, SystemServices::ACCESS_ALLOWED_ACE_TYPE,
             Threading::{CreateMutexW, ReleaseMutex},
         },
         UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath},
@@ -44,6 +46,7 @@ use windows_sys::{
 };
 
 const NAME: windows_sys::core::PCWSTR = w!("SteamFrame6GHzAutoApply");
+const STARTUP_FAILURE: u32 = 1;
 const EXE: &str = "steam-frame-6ghz-tool.exe";
 const UPDATE_STAGING: &str = "service-update.tmp";
 const UPDATE_START_PENDING: &str = "service-update.start-pending";
@@ -166,19 +169,20 @@ fn command(dir: &Path) -> String {
     format!("\"{}\" --service", dir.join(EXE).display())
 }
 
-fn configured_log_directory() -> Result<PathBuf> {
-    let bytes = fs::read(directory()?.join(LOG_CONFIG))
+fn configured_log_directory(dir: &Path) -> Result<PathBuf> {
+    let bytes = fs::read(dir.join(LOG_CONFIG))
         .map_err(|e| format!("读取日志位置失败，请重新安装自动服务：{e}"))?;
     let dir = serde_json::from_slice(&bytes).map_err(|e| format!("日志位置配置无效：{e}"))?;
     logs::from_service_config(dir)
 }
 pub fn log_directory() -> Result<PathBuf> {
-    if directory()?
+    let dir = directory()?;
+    if dir
         .join(LOG_CONFIG)
         .try_exists()
         .map_err(|e| e.to_string())?
     {
-        configured_log_directory()
+        configured_log_directory(&dir)
     } else {
         logs::beside(&std::env::current_exe().map_err(|e| e.to_string())?)
     }
@@ -223,6 +227,8 @@ pub struct State {
     pub installed: bool,
     pub paused: bool,
     pub running: bool,
+    pub starting: bool,
+    pub startup_failed: bool,
     pub enabled: bool,
     pub exit_code: u32,
     pub needs_update: bool,
@@ -350,6 +356,8 @@ fn state_with_cache(cache: &mut CopyCache) -> Result<State> {
         installed: true,
         paused,
         running,
+        starting: status.dwCurrentState == SERVICE_START_PENDING,
+        startup_failed: startup_failed(&status),
         enabled,
         exit_code: status.dwWin32ExitCode,
         needs_update,
@@ -357,6 +365,12 @@ fn state_with_cache(cache: &mut CopyCache) -> Result<State> {
         needs_start,
         needs_cleanup: false,
     })
+}
+
+fn startup_failed(status: &SERVICE_STATUS) -> bool {
+    status.dwCurrentState == SERVICE_STOPPED
+        && status.dwWin32ExitCode == ERROR_SERVICE_SPECIFIC_ERROR
+        && status.dwServiceSpecificExitCode == STARTUP_FAILURE
 }
 
 fn query_service_status(service: &Sc) -> Result<SERVICE_STATUS> {
@@ -729,7 +743,7 @@ fn install_locked() -> Result<String> {
         // Apply to an already-connected device too; a trigger may have raced this call.
         start_service(&service, "服务已安装，但首次启动失败；可关闭并卸载后重试")?;
         Ok(format!(
-            "自动应用已开启（本机所有 Steam Frame 适配器）。日志：{}",
+            "自动应用服务已安装，已请求启动。日志：{}",
             log_dir.display()
         ))
     })();
@@ -1104,7 +1118,7 @@ fn apply_adapters(
     }
 }
 
-fn report_status(handle: SERVICE_STATUS_HANDLE, state: u32, exit: u32) -> Result<()> {
+fn report_status(handle: SERVICE_STATUS_HANDLE, state: u32, exit: u32, service_exit: u32) -> Result<()> {
     let status = SERVICE_STATUS {
         dwServiceType: SERVICE_WIN32_OWN_PROCESS,
         dwCurrentState: state,
@@ -1114,7 +1128,7 @@ fn report_status(handle: SERVICE_STATUS_HANDLE, state: u32, exit: u32) -> Result
             0
         },
         dwWin32ExitCode: exit,
-        dwServiceSpecificExitCode: 0,
+        dwServiceSpecificExitCode: service_exit,
         dwCheckPoint: u32::from(state == SERVICE_START_PENDING),
         dwWaitHint: if state == SERVICE_START_PENDING { 15_000 } else { 0 },
     };
@@ -1122,8 +1136,11 @@ fn report_status(handle: SERVICE_STATUS_HANDLE, state: u32, exit: u32) -> Result
 }
 
 fn initialize_run(state_dir: PathBuf, log_dir: &Path, report_ready: impl FnOnce() -> Result<()>) -> Result<Run> {
-    let run = Run { state_dir, logs: logs::Session::new(log_dir)? };
-    log(&run, "设备触发服务启动")?;
+    let logs = logs::Session::new(log_dir)
+        .map_err(|error| format!("创建服务日志（{}）失败：{error}", log_dir.display()))?;
+    let run = Run { state_dir, logs };
+    log(&run, "设备触发服务启动")
+        .map_err(|error| format!("写入服务启动日志（{}）失败：{error}", log_dir.display()))?;
     report_ready()?;
     // StartServiceW only acknowledges the request. Leave the marker intact
     // until the service has initialized its logs and reported readiness.
@@ -1139,59 +1156,78 @@ fn initialize_run(state_dir: PathBuf, log_dir: &Path, report_ready: impl FnOnce(
     Ok(run)
 }
 
+fn report_startup_failure(error: &str) {
+    let message = format!("自动应用服务启动失败：{error}");
+    // The Application event can be written even when the configured log is unavailable.
+    let source = unsafe { RegisterEventSourceW(null(), NAME) };
+    if !source.is_null() {
+        let text = wide(&message);
+        let strings = [text.as_ptr()];
+        let written = unsafe {
+            let written = ReportEventW(source, EVENTLOG_ERROR_TYPE, 0, STARTUP_FAILURE,
+                null_mut(), 1, 0, strings.as_ptr(), null());
+            DeregisterEventSource(source);
+            written
+        };
+        if written != 0 {
+            return;
+        }
+    }
+    let _ = writeln!(io::stderr(), "{message}");
+}
+
+fn run_service(dir: &Run) -> Result<()> {
+    let mut failed = false;
+    loop {
+        if let Err(e) = apply_batch(dir) {
+            failed = true;
+            log(dir, &e)?;
+        }
+        // Serialize the last pending-event check with the SCM callback. Events
+        // after this point return SHUTDOWN_IN_PROGRESS and are requeued by SCM.
+        if CONTROL.lock().map_or(true, |mut s| s.finish_unless_pending()) {
+            break;
+        }
+        log(dir, "收到新的设备到达通知，再次检查状态")?;
+    }
+    log(dir, if stopping() { "收到停止请求，服务退出" } else { "本次处理结束，服务退出" })?;
+    if failed {
+        Err("本次存在失败，详情见执行日志".into())
+    } else {
+        Ok(())
+    }
+}
+
 unsafe extern "system" fn service_main(_: u32, _: *mut windows_sys::core::PWSTR) {
     let handle = unsafe { RegisterServiceCtrlHandlerExW(NAME, Some(handler), null()) };
     if handle.is_null() {
+        report_startup_failure(&win_error("注册服务控制处理程序"));
         return;
     }
-    let result = std::panic::catch_unwind(|| -> Result<()> {
-        report_status(handle, SERVICE_START_PENDING, NO_ERROR)?;
-        let dir = initialize_run(directory()?, &configured_log_directory()?, || {
-            report_status(handle, SERVICE_RUNNING, NO_ERROR)
-        })?;
-        let mut failed = false;
-        loop {
-            if let Err(e) = apply_batch(&dir) {
-                failed = true;
-                log(&dir, &e)?;
-            }
-            // Serialize the last pending-event check with the SCM callback. Events
-            // after this point return SHUTDOWN_IN_PROGRESS and are requeued by SCM.
-            if CONTROL
-                .lock()
-                .map_or(true, |mut s| s.finish_unless_pending())
-            {
-                break;
-            }
-            log(&dir, "收到新的设备到达通知，再次检查状态")?;
-        }
-        log(
-            &dir,
-            if stopping() {
-                "收到停止请求，服务退出"
-            } else {
-                "本次处理结束，服务退出"
-            },
-        )?;
-        if failed {
-            Err("本次存在失败，详情见执行日志".into())
-        } else {
-            Ok(())
-        }
-    });
+    let started = std::panic::catch_unwind(|| {
+        report_status(handle, SERVICE_START_PENDING, NO_ERROR, 0)?;
+        let dir = directory()?;
+        let log_dir = configured_log_directory(&dir)?;
+        initialize_run(dir, &log_dir, || report_status(handle, SERVICE_RUNNING, NO_ERROR, 0))
+    }).unwrap_or_else(|_| Err("初始化时发生内部错误".into()));
+    let (exit, startup_error) = match started {
+        Ok(run) => match std::panic::catch_unwind(move || run_service(&run)) {
+            Ok(Ok(())) => (NO_ERROR, None),
+            _ => (ERROR_GEN_FAILURE, None),
+        },
+        Err(error) => (ERROR_SERVICE_SPECIFIC_ERROR, Some(error)),
+    };
     // Even an early error must close the race with a new trigger before reporting stopped.
     if let Ok(mut control) = CONTROL.lock() {
         control.finishing = true;
     }
-    let _ = report_status(
-        handle,
-        SERVICE_STOPPED,
-        if matches!(result, Ok(Ok(()))) {
-            NO_ERROR
-        } else {
-            ERROR_GEN_FAILURE
-        },
-    );
+    let service_exit = if let Some(error) = startup_error {
+        report_startup_failure(&error);
+        STARTUP_FAILURE
+    } else {
+        0
+    };
+    let _ = report_status(handle, SERVICE_STOPPED, exit, service_exit);
 }
 
 pub fn dispatch() -> Result<()> {
@@ -1223,9 +1259,11 @@ mod tests {
 
         let bad_log_dir = dir.path().join("not-a-directory");
         fs::write(&bad_log_dir, []).unwrap();
-        assert!(initialize_run(dir.path().into(), &bad_log_dir, || {
+        let error = initialize_run(dir.path().into(), &bad_log_dir, || {
             panic!("failed log initialization reported the service ready");
-        }).is_err());
+        }).err().unwrap();
+        assert!(error.contains("创建服务日志"));
+        assert!(error.contains("not-a-directory"));
         assert!(marker.exists());
 
         let log_dir = dir.path().join("logs");
@@ -1238,6 +1276,22 @@ mod tests {
         }).unwrap();
         assert!(!marker.exists());
         drop(run);
+    }
+
+    #[test]
+    fn scm_status_distinguishes_startup_failure_from_an_apply_failure() {
+        let mut status = SERVICE_STATUS {
+            dwCurrentState: SERVICE_STOPPED,
+            dwWin32ExitCode: ERROR_SERVICE_SPECIFIC_ERROR,
+            dwServiceSpecificExitCode: STARTUP_FAILURE,
+            ..Default::default()
+        };
+        assert!(startup_failed(&status));
+        status.dwCurrentState = SERVICE_START_PENDING;
+        assert!(!startup_failed(&status));
+        status.dwCurrentState = SERVICE_STOPPED;
+        status.dwWin32ExitCode = ERROR_GEN_FAILURE;
+        assert!(!startup_failed(&status));
     }
 
     #[test]

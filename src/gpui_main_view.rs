@@ -141,6 +141,15 @@ impl Dashboard {
                 "服务程序副本缺失，自动应用不可用。",
             );
         }
+        if auto.startup_failed {
+            return (
+                "启动失败",
+                "请在事件查看器的“Windows 日志 → 应用程序”中查看 SteamFrame6GHzAutoApply 事件的详细信息。",
+            );
+        }
+        if auto.starting {
+            return ("正在启动", "正在初始化自动应用服务。");
+        }
         let label = if auto.needs_start {
             "待启动"
         } else if auto.installed {
@@ -349,14 +358,14 @@ impl Render for Dashboard {
         let automation = Self::card()
             .child(div().flex().items_center().gap_3()
                 .child(Self::label("自动应用").text_lg())
-                .child(Self::label(auto_label).text_color(rgb(if auto.paused || auto.needs_repair || auto.needs_start || auto.needs_cleanup { ERROR } else { INK })))
+                .child(Self::label(auto_label).text_color(rgb(if auto.paused || auto.needs_repair || auto.needs_start || auto.needs_cleanup || auto.startup_failed { ERROR } else { INK })))
                 .child(div().flex_1())
                 .child(Button::new("toggle-auto").label(auto_button).disabled(worker_busy)
                     .on_click(cx.listener(move |this, _, _, cx| { this.modal = Some(auto_modal); cx.notify(); })))
                 .when(auto.needs_update || auto.needs_repair || auto.needs_start, |row| row.child(Button::new("update-service").label(service_update_label).primary().disabled(worker_busy)
                     .on_click(cx.listener(|this, _, _, cx| { this.modal = Some(MainModal::UpdateService); cx.notify(); })))))
             .child(Self::muted(service_detail))
-            .when(auto.exit_code != 0, |card| card.child(Self::muted(format!("服务退出码: {}", auto.exit_code))))
+            .when(auto.exit_code != 0 && !auto.startup_failed, |card| card.child(Self::muted(format!("服务退出码: {}", auto.exit_code))))
             .when(auto.paused, |card| card.child(div().text_color(rgb(ERROR)).child("已暂停，请查看日志。")));
         let content = div().size_full().p_4().flex().flex_col().gap_3()
             .overflow_y_scrollbar().id("local-content")
@@ -506,6 +515,19 @@ mod interaction_tests {
         handle.update(cx, |view, _, _| {
             assert!(matches!(view.modal, Some(MainModal::UpdateService)));
         }).unwrap();
+    }
+
+    #[test]
+    fn startup_failure_is_visible_when_an_installed_service_needs_to_start() {
+        let (label, detail) = Dashboard::automation_status(crate::service::State {
+            installed: true,
+            enabled: true,
+            startup_failed: true,
+            needs_start: true,
+            ..Default::default()
+        });
+        assert_eq!(label, "启动失败");
+        assert!(detail.contains("SteamFrame6GHzAutoApply"));
     }
 
     #[test]

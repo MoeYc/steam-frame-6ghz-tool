@@ -422,7 +422,7 @@ impl App {
                             Ok(message) => {
                                 self.record(&message);
                                 self.busy_status(if self.auto_state.is_some_and(|s| s.installed) {
-                                    "自动应用已安装，执行结果见下方服务日志。"
+                                    "自动应用已安装，启动和运行状态见上方。"
                                 } else {
                                     "自动应用已关闭，日志已保留。"
                                 });
@@ -488,7 +488,7 @@ impl App {
             return;
         }
         let finished = self.auto_state.is_some_and(|s| s.running)
-            && snapshot.state.as_ref().is_ok_and(|s| !s.running);
+            && snapshot.state.as_ref().is_ok_and(|s| !s.running && !s.startup_failed);
         self.update_auto_state(snapshot.state);
         match snapshot.logs {
             Ok((revision, text, dir)) => {
