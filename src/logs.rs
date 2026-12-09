@@ -1,4 +1,4 @@
-//! Per-run logs in the cache beside the original executable.
+//! Per-run logs for the GUI and Windows service.
 use crate::{backend, protocol::Result};
 use std::{
     cell::{Cell, RefCell},
@@ -19,11 +19,12 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime},
 };
-use windows_sys::Win32::Storage::FileSystem::*;
+use windows_sys::Win32::{Foundation::ERROR_SHARING_VIOLATION, Storage::FileSystem::*};
 
 const CACHE_DIR: &str = "steam-frame-6ghz-tool-cache";
 const LOG_DIR: &str = "logs";
 const MAX_SIZE: u64 = 1_048_576;
+const SERVICE_LOG_FILES: usize = 16;
 const KEEP_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const PREVIEW_BYTES: usize = 256 * 1024;
@@ -233,7 +234,9 @@ impl Session {
         };
         directories.push(create_log_directory(dir)?);
         let file = Self::new_file(dir, &prefix)?;
-        Self::cleanup(dir)?;
+        if prefix != "auto" {
+            Self::cleanup(dir)?;
+        }
         Ok(Self {
             dir: dir.to_owned(),
             prefix,
@@ -245,6 +248,9 @@ impl Session {
         })
     }
     fn new_file(dir: &Path, prefix: &str) -> Result<File> {
+        if prefix == "auto" {
+            Self::prune_service_logs(dir)?;
+        }
         let file = loop {
             let name = if prefix == "auto" {
                 format!("{}.log", file_stem(prefix))
@@ -266,6 +272,43 @@ impl Session {
         };
         Ok(file)
     }
+    fn prune_service_logs(dir: &Path) -> Result<()> {
+        let now = SystemTime::now();
+        let mut paths = Vec::new();
+        for_each_file(dir, "auto", |path| paths.push(path))?;
+        let mut logs = Vec::with_capacity(paths.len());
+        for path in paths {
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("读取服务日志属性 {} 失败：{e}", path.display())),
+            };
+            if metadata.is_file() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+                let modified = metadata.modified().unwrap_or(now);
+                let expired = now.duration_since(modified).is_ok_and(|age| age >= KEEP_AGE);
+                logs.push((path, modified, expired || metadata.len() > MAX_SIZE));
+            }
+        }
+        logs.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let mut retained = logs.len();
+        for (path, _, expired) in logs {
+            if !expired && retained < SERVICE_LOG_FILES {
+                continue;
+            }
+            match fs::remove_file(&path) {
+                Ok(()) => retained -= 1,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => retained -= 1,
+                // The current log can still be open during rotation. Try the next oldest file.
+                Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) && !expired => {}
+                Err(e) => return Err(format!("清理服务日志 {} 失败：{e}", path.display())),
+            }
+        }
+        if retained >= SERVICE_LOG_FILES {
+            return Err("服务日志已达文件数上限，无法轮转".into());
+        }
+        Ok(())
+    }
+
     fn cleanup(dir: &Path) -> Result<()> {
         let now = SystemTime::now();
         for prefix in ["auto", "program", "headset"] {
@@ -285,11 +328,30 @@ impl Session {
     }
 
     fn append(&self, text: &str) -> Result<()> {
-        if self.last_cleanup.get().elapsed() >= CLEANUP_INTERVAL {
+        let is_service = self.prefix == "auto";
+        if !is_service && self.last_cleanup.get().elapsed() >= CLEANUP_INTERVAL {
             Self::cleanup(&self.dir)?;
             self.last_cleanup.set(Instant::now());
         }
-        if self.size.get() >= MAX_SIZE {
+
+        let mut end = text.len();
+        let suffix = if is_service && end as u64 >= MAX_SIZE {
+            let omitted = "…[日志记录已截断]";
+            end = MAX_SIZE as usize - omitted.len() - 1;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            omitted
+        } else {
+            ""
+        };
+        let size = (end + suffix.len()) as u64 + 1;
+        let rotate = if is_service {
+            self.size.get() + size > MAX_SIZE
+        } else {
+            self.size.get() >= MAX_SIZE
+        };
+        if rotate {
             self.flush()?;
             *self.file.borrow_mut() = BufWriter::with_capacity(
                 32 * 1024, Self::new_file(&self.dir, &self.prefix)?,
@@ -297,8 +359,8 @@ impl Session {
             self.size.set(0);
         }
         self.dirty.set(true);
-        writeln!(self.file.borrow_mut(), "{text}").map_err(|e| e.to_string())?;
-        self.size.set(self.size.get() + text.len() as u64 + 1);
+        writeln!(self.file.borrow_mut(), "{}{suffix}", &text[..end]).map_err(|e| e.to_string())?;
+        self.size.set(self.size.get() + size);
         Ok(())
     }
 
@@ -325,7 +387,7 @@ impl Session {
 fn open_log(path: &Path) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
         .map_err(|e| e.to_string())?;

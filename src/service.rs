@@ -40,7 +40,7 @@ use windows_sys::{
             Services::*, SystemServices::ACCESS_ALLOWED_ACE_TYPE,
             Threading::{CreateMutexW, ReleaseMutex},
         },
-        UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath},
+        UI::Shell::{FOLDERID_ProgramData, FOLDERID_ProgramFiles, SHGetKnownFolderPath},
     },
     core::w,
 };
@@ -53,6 +53,7 @@ const UPDATE_START_PENDING: &str = "service-update.start-pending";
 const LOG: &str = "auto-apply.log";
 const PAUSED: &str = "auto-apply.paused";
 const LOG_CONFIG: &str = "log-directory.json";
+const STATE_FILES: [&str; 2] = [UPDATE_START_PENDING, PAUSED];
 const INSTALL_FILES: [&str; 7] = [
     EXE,
     UPDATE_STAGING,
@@ -150,10 +151,18 @@ impl Drop for KnownFolderPath {
 }
 
 pub fn directory() -> Result<PathBuf> {
+    service_folder(&FOLDERID_ProgramFiles, "Program Files")
+}
+
+fn data_directory() -> Result<PathBuf> {
+    service_folder(&FOLDERID_ProgramData, "ProgramData")
+}
+
+fn service_folder(folder: &windows_sys::core::GUID, name: &str) -> Result<PathBuf> {
     let mut path = KnownFolderPath(null_mut());
-    let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramFiles, 0, null_mut(), &mut path.0) };
+    let hr = unsafe { SHGetKnownFolderPath(folder, 0, null_mut(), &mut path.0) };
     if hr < 0 || path.0.is_null() {
-        return Err(format!("读取 Program Files 失败：{hr:#x}"));
+        return Err(format!("读取 {name} 失败：{hr:#x}"));
     }
     let value = unsafe {
         let mut len = 0;
@@ -176,15 +185,16 @@ fn configured_log_directory(dir: &Path) -> Result<PathBuf> {
     logs::from_service_config(dir)
 }
 pub fn log_directory() -> Result<PathBuf> {
-    let dir = directory()?;
-    if dir
-        .join(LOG_CONFIG)
-        .try_exists()
-        .map_err(|e| e.to_string())?
-    {
-        configured_log_directory(&dir)
+    let data = data_directory()?;
+    if data.try_exists().map_err(|e| e.to_string())? {
+        return Ok(data);
+    }
+    // Allow the GUI to read the old location until the installed copy is upgraded.
+    let installed = directory()?;
+    if check_install_file(&installed.join(LOG_CONFIG))? {
+        configured_log_directory(&installed)
     } else {
-        logs::beside(&std::env::current_exe().map_err(|e| e.to_string())?)
+        Ok(data)
     }
 }
 
@@ -339,6 +349,10 @@ fn state_with_cache(cache: &mut CopyCache) -> Result<State> {
         let needs_cleanup = match open_install_directory(&directory()?, false)? {
             Some(dir) => is_owned_install_directory(&dir)?,
             None => false,
+        } || {
+            let data = data_directory()?;
+            check_install_file(&data.join(UPDATE_START_PENDING))?
+                || check_install_file(&data.join(PAUSED))?
         };
         return Ok(State { needs_cleanup, ..State::default() });
     };
@@ -346,12 +360,14 @@ fn state_with_cache(cache: &mut CopyCache) -> Result<State> {
     let enabled = verify_service(&service, &dir)?;
     let status = query_service_status(&service)?;
     let running = status.dwCurrentState != SERVICE_STOPPED;
-    let paused = !running && dir.join(PAUSED).exists();
+    let data = data_directory()?;
+    let paused = !running && service_paused(&dir, &data)?;
     let current = File::open(std::env::current_exe().map_err(|e| e.to_string())?)
         .map_err(|e| format!("读取当前程序失败：{e}"))?;
     let (needs_update, needs_repair) = copy_state(File::open(dir.join(EXE)), &current, cache)?;
     let needs_start = enabled && !running && !paused && !needs_update && !needs_repair
-        && check_install_file(&dir.join(UPDATE_START_PENDING))?;
+        && (check_install_file(&data.join(UPDATE_START_PENDING))?
+            || check_install_file(&dir.join(UPDATE_START_PENDING))?);
     Ok(State {
         installed: true,
         paused,
@@ -382,10 +398,13 @@ fn query_service_status(service: &Sc) -> Result<SERVICE_STATUS> {
     Ok(status)
 }
 
-fn ensure_service_idle(service: &Sc, dir: &Path) -> Result<()> {
+fn service_paused(installed: &Path, data: &Path) -> Result<bool> {
+    Ok(check_install_file(&data.join(PAUSED))? || check_install_file(&installed.join(PAUSED))?)
+}
+
+fn ensure_service_idle(service: &Sc, dir: &Path, data: &Path) -> Result<()> {
     if query_service_status(service)?.dwCurrentState != SERVICE_STOPPED
-        || dir.join(PAUSED).try_exists()
-            .map_err(|e| describe_error("检查服务暂停状态", e))?
+        || service_paused(dir, data)?
     {
         return Err("服务正在处理或已暂停；先查看日志并人工复查，暂不更新".into());
     }
@@ -400,7 +419,9 @@ fn start_service(service: &Sc, context: &str) -> Result<()> {
     if error.raw_os_error() == Some(ERROR_SERVICE_ALREADY_RUNNING as i32) {
         return Ok(());
     }
-    Err(describe_error(context, error))
+    let error = describe_error(context, error);
+    report_startup_failure(&error);
+    Err(error)
 }
 
 pub fn update() -> Result<String> {
@@ -412,7 +433,8 @@ pub fn update() -> Result<String> {
     };
     let dir = directory()?;
     let enabled = verify_service(&service, &dir)?;
-    ensure_service_idle(&service, &dir)?;
+    let data = data_directory()?;
+    ensure_service_idle(&service, &dir, &data)?;
     let install_dir = match open_install_directory(&dir, false)? {
         Some(handle) => handle,
         None => {
@@ -429,24 +451,20 @@ pub fn update() -> Result<String> {
     let mut current = File::open(&source).map_err(|e| describe_error("读取当前程序", e))?;
     let (needs_update, needs_repair) = copy_state(File::open(&target), &current, &mut None)?;
     let replace_copy = needs_update || needs_repair;
-    let pending = dir.join(UPDATE_START_PENDING);
+    let pending = data.join(UPDATE_START_PENDING);
     let start_pending = enabled && check_install_file(&pending)?;
-    if !replace_copy && !start_pending {
+    let legacy_start_pending = enabled && check_install_file(&dir.join(UPDATE_START_PENDING))?;
+    if !replace_copy && !start_pending && !legacy_start_pending {
         return Ok("服务副本已是当前版本，无需更新".into());
     }
+    let _data = prepare_data_directory(&data)?;
     if replace_copy {
         current.rewind().map_err(|e| describe_error("读取当前程序", e))?;
-        if !check_install_file(&dir.join(LOG_CONFIG))? {
-            let log_dir = logs::beside(&source)?;
-            logs::Session::new(&log_dir)?.write("修复自动应用服务的日志位置配置")?;
-            let config = serde_json::to_vec(&log_dir).map_err(|e| e.to_string())?;
-            replace_install_file(&dir, LOG_CONFIG, config.as_slice(), || Ok(()))?;
-        }
         let mut pending_marker = None;
         replace_install_file(&dir, EXE, &mut current, || {
-            ensure_service_idle(&service, &dir)?;
+            ensure_service_idle(&service, &dir, &data)?;
             // Record the pending start before replacing the executable so an interrupted update can resume.
-            // Deny deletion during replacement in case a device trigger starts the old service.
+            // Deny deletion if the new copy is triggered before replacement finishes.
             if enabled {
                 let mut marker = OpenOptions::new();
                 marker.read(true).share_mode(FILE_SHARE_READ);
@@ -459,11 +477,11 @@ pub fn update() -> Result<String> {
                 }
                 pending_marker = Some(file);
             }
-            ensure_service_idle(&service, &dir)
+            ensure_service_idle(&service, &dir, &data)
         })?;
         drop(pending_marker);
     } else {
-        ensure_service_idle(&service, &dir)?;
+        ensure_service_idle(&service, &dir, &data)?;
     }
     // Keep the existing SCM registration and its trigger. Apply to connected devices too.
     if enabled {
@@ -548,6 +566,10 @@ fn open_install_directory(dir: &Path, cleanup: bool) -> Result<Option<File>> {
     } else {
         (FILE_GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
     };
+    open_directory(dir, access, share)
+}
+
+fn open_directory(dir: &Path, access: u32, share: u32) -> Result<Option<File>> {
     match OpenOptions::new()
         .access_mode(access)
         .share_mode(share)
@@ -556,11 +578,15 @@ fn open_install_directory(dir: &Path, cleanup: bool) -> Result<Option<File>> {
     {
         Ok(handle) => Ok(Some(handle)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(describe_error("打开服务安装目录", e)),
+        Err(e) => Err(describe_error(&format!("打开服务目录 {}", dir.display()), e)),
     }
 }
 
 fn is_owned_install_directory(dir: &File) -> Result<bool> {
+    verify_directory_acl(dir, true)
+}
+
+fn verify_directory_acl(dir: &File, allow_user_read: bool) -> Result<bool> {
     let metadata = dir.metadata().map_err(|e| describe_error("读取服务安装目录属性", e))?;
     if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Ok(false);
@@ -603,7 +629,8 @@ fn is_owned_install_directory(dir: &File) -> Result<bool> {
         let sid = (&raw const ace.SidStart).cast_mut().cast();
         if unsafe { IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
             || IsWellKnownSid(sid, WinLocalSystemSid) != 0
-            || IsWellKnownSid(sid, WinBuiltinUsersSid) != 0 && ace.Mask & !read_execute == 0
+            || allow_user_read && IsWellKnownSid(sid, WinBuiltinUsersSid) != 0
+                && ace.Mask & !read_execute == 0
         } {
             continue;
         }
@@ -613,13 +640,16 @@ fn is_owned_install_directory(dir: &File) -> Result<bool> {
 }
 
 fn secure_directory(dir: &Path) -> Result<()> {
-    // Created atomically with a protected DACL. Never adopt an existing directory,
-    // junction or user-controlled executable for a LocalSystem service.
+    create_secure_directory(dir, w!("O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)"))
+}
+
+fn create_secure_directory(dir: &Path, acl: windows_sys::core::PCWSTR) -> Result<()> {
+    // Create the directory and its protected DACL atomically.
     let mut descriptor = SecurityDescriptor(null_mut());
     check(
         unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                w!("O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)"),
+                acl,
                 SDDL_REVISION_1,
                 &mut descriptor.0,
                 null_mut(),
@@ -636,6 +666,26 @@ fn secure_directory(dir: &Path) -> Result<()> {
         unsafe { CreateDirectoryW(wide(dir).as_ptr(), &attributes) },
         "创建受保护目录（已有目录不会覆盖）",
     )
+}
+
+fn open_data_directory(data: &Path) -> Result<Option<File>> {
+    // Deny renames while privileged callers use the verified data path.
+    let Some(handle) = open_directory(data, FILE_GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE)?
+    else {
+        return Ok(None);
+    };
+    if !verify_directory_acl(&handle, false)? {
+        return Err(format!("无法核验服务数据目录归属和 ACL：{}", data.display()));
+    }
+    Ok(Some(handle))
+}
+
+fn prepare_data_directory(data: &Path) -> Result<File> {
+    if let Some(handle) = open_data_directory(data)? {
+        return Ok(handle);
+    }
+    create_secure_directory(data, w!("O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"))?;
+    open_data_directory(data)?.ok_or_else(|| format!("服务数据目录已不存在：{}", data.display()))
 }
 
 fn set_trigger(service: &Sc) -> Result<()> {
@@ -685,14 +735,9 @@ fn install_locked() -> Result<String> {
     secure_directory(&dir)?;
     let result = (|| {
         let source = std::env::current_exe().map_err(|e| e.to_string())?;
-        let log_dir = logs::beside(&source)?;
-        let install_log = logs::Session::new(&log_dir)?;
-        install_log.write(&format!("安装自动应用服务；日志位置：{}", log_dir.display()))?;
-        fs::write(
-            dir.join(LOG_CONFIG),
-            serde_json::to_vec(&log_dir).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
+        let data = data_directory()?;
+        let _data = prepare_data_directory(&data)?;
+        logs::Session::new(&data)?.write("安装自动应用服务")?;
         fs::copy(source, dir.join(EXE)).map_err(|e| e.to_string())?;
         // Disabled until trigger registration succeeds, so partial installation cannot run.
         let raw = unsafe {
@@ -744,13 +789,12 @@ fn install_locked() -> Result<String> {
         start_service(&service, "服务已安装，但首次启动失败；可关闭并卸载后重试")?;
         Ok(format!(
             "自动应用服务已安装，已请求启动。日志：{}",
-            log_dir.display()
+            data.display()
         ))
     })();
     // Only remove our freshly-created files if there is no registered service left.
     if result.is_err() && matches!(manager.open(SERVICE_QUERY_CONFIG), Ok(None)) {
         let _ = fs::remove_file(dir.join(EXE));
-        let _ = fs::remove_file(dir.join(LOG_CONFIG));
         let _ = fs::remove_dir(&dir);
     }
     result
@@ -778,8 +822,18 @@ fn uninstall_locked(remove_registered: bool) -> Result<String> {
         }
         unregister_service(service, &dir)?;
     }
-    if cleanup_install_directory(&dir)? || was_installed {
-        Ok("自动应用已关闭并卸载；原程序旁的缓存日志目录保留。不会撤销适配器当前的运行时设置。".into())
+    let data = data_directory()?;
+    let mut cleaned_state = false;
+    if check_install_file(&data.join(UPDATE_START_PENDING))?
+        || check_install_file(&data.join(PAUSED))?
+    {
+        let _data = open_data_directory(&data)?.ok_or("服务数据目录已不存在，请重试")?;
+        for name in STATE_FILES {
+            cleaned_state |= remove_install_file(&data.join(name))?;
+        }
+    }
+    if cleanup_install_directory(&dir)? || was_installed || cleaned_state {
+        Ok("自动应用已关闭并卸载，服务日志已保留。适配器当前运行时设置继续生效。".into())
     } else {
         Ok("自动应用未安装".into())
     }
@@ -805,33 +859,51 @@ fn unregister_service(service: Sc, dir: &Path) -> Result<()> {
         },
         "禁用自动应用",
     )?;
-    let mut status = SERVICE_STATUS::default();
-    check(
-        unsafe { QueryServiceStatus(service.0, &mut status) },
-        "读取服务状态",
+    let deadline = Instant::now() + Duration::from_secs(90);
+    wait_for_service_stop(
+        || Ok(query_service_status(&service)?.dwCurrentState),
+        || {
+            let mut status = SERVICE_STATUS::default();
+            if unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        },
+        || {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(200)));
+            true
+        },
     )?;
-    if status.dwCurrentState != SERVICE_STOPPED {
-        if unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) } == 0
-            && unsafe { GetLastError() } != ERROR_SERVICE_NOT_ACTIVE
-        {
-            return Err(win_error("服务已禁用，但停止失败；稍后再卸载"));
+    check(unsafe { DeleteService(service.0) }, "删除自动应用服务")
+}
+
+fn wait_for_service_stop(
+    mut current_state: impl FnMut() -> Result<u32>,
+    mut request_stop: impl FnMut() -> io::Result<()>,
+    mut wait: impl FnMut() -> bool,
+) -> Result<()> {
+    let mut stop_sent = false;
+    loop {
+        match current_state()? {
+            SERVICE_STOPPED => return Ok(()),
+            SERVICE_START_PENDING | SERVICE_STOP_PENDING => {}
+            _ if !stop_sent => match request_stop() {
+                Ok(()) => stop_sent = true,
+                Err(e) if matches!(e.raw_os_error(), Some(code)
+                    if code == ERROR_SERVICE_CANNOT_ACCEPT_CTRL as i32
+                        || code == ERROR_SERVICE_NOT_ACTIVE as i32) => {}
+                Err(e) => return Err(describe_error("服务已禁用，但停止失败；稍后再卸载", e)),
+            },
+            _ => {}
         }
-        let deadline = Instant::now() + Duration::from_secs(90);
-        loop {
-            check(
-                unsafe { QueryServiceStatus(service.0, &mut status) },
-                "等待服务停止",
-            )?;
-            if status.dwCurrentState == SERVICE_STOPPED {
-                break;
-            }
-            if Instant::now() >= deadline {
-                return Err("服务已禁用，当前操作尚未结束；稍后再卸载".into());
-            }
-            thread::sleep(Duration::from_millis(200));
+        if !wait() {
+            return Err("服务已禁用，但在等待期限内未停止；稍后再卸载".into());
         }
     }
-    check(unsafe { DeleteService(service.0) }, "删除自动应用服务")
 }
 
 fn check_install_file(path: &Path) -> Result<bool> {
@@ -853,19 +925,7 @@ fn cleanup_install_directory(dir: &Path) -> Result<bool> {
     }
 
     for name in INSTALL_FILES {
-        let file = dir.join(name);
-        if !check_install_file(&file)? {
-            continue;
-        }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match fs::remove_file(&file) {
-                Ok(()) => break,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
-                Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(200)),
-                Err(e) => return Err(format!("未能删除残留文件 {}，可重试清理：{e}", file.display())),
-            }
-        }
+        remove_install_file(&dir.join(name))?;
     }
     let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
     check(
@@ -878,6 +938,21 @@ fn cleanup_install_directory(dir: &Path) -> Result<bool> {
         "删除空的服务安装目录",
     )?;
     Ok(true)
+}
+
+fn remove_install_file(file: &Path) -> Result<bool> {
+    if !check_install_file(file)? {
+        return Ok(false);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match fs::remove_file(file) {
+            Ok(()) => return Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(200)),
+            Err(e) => return Err(format!("未能删除残留文件 {}，可重试清理：{e}", file.display())),
+        }
+    }
 }
 
 fn log(run: &Run, text: &str) -> Result<()> {
@@ -1204,11 +1279,21 @@ unsafe extern "system" fn service_main(_: u32, _: *mut windows_sys::core::PWSTR)
         report_startup_failure(&win_error("注册服务控制处理程序"));
         return;
     }
-    let started = std::panic::catch_unwind(|| {
+    let started = std::panic::catch_unwind(|| -> Result<Run> {
         report_status(handle, SERVICE_START_PENDING, NO_ERROR, 0)?;
-        let dir = directory()?;
-        let log_dir = configured_log_directory(&dir)?;
-        initialize_run(dir, &log_dir, || report_status(handle, SERVICE_RUNNING, NO_ERROR, 0))
+        let installed = directory()?;
+        let data = data_directory()?;
+        let _data = open_data_directory(&data)?
+            .ok_or_else(|| format!("服务数据目录不存在：{}", data.display()))?;
+        if check_install_file(&installed.join(PAUSED))? {
+            return Err("旧版服务处于暂停状态，请复查后卸载并重新开启".into());
+        }
+        let run = initialize_run(data.clone(), &data, || {
+            report_status(handle, SERVICE_RUNNING, NO_ERROR, 0)
+        })?;
+        // Old pending state survives a failed update until the new copy is ready.
+        remove_install_file(&installed.join(UPDATE_START_PENDING))?;
+        Ok(run)
     }).unwrap_or_else(|_| Err("初始化时发生内部错误".into()));
     let (exit, startup_error) = match started {
         Ok(run) => match std::panic::catch_unwind(move || run_service(&run)) {
@@ -1242,10 +1327,17 @@ pub fn dispatch() -> Result<()> {
             lpServiceProc: None,
         },
     ];
-    check(
-        unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) },
-        "连接服务管理器",
-    )
+    if unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) } != 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    let launched_outside_scm =
+        error.raw_os_error() == Some(ERROR_FAILED_SERVICE_CONTROLLER_CONNECT as i32);
+    let error = describe_error("连接服务管理器", error);
+    if !launched_outside_scm {
+        report_startup_failure(&error);
+    }
+    Err(error)
 }
 
 #[cfg(test)]
@@ -1276,6 +1368,44 @@ mod tests {
         }).unwrap();
         assert!(!marker.exists());
         drop(run);
+    }
+
+    #[test]
+    fn uninstall_waits_to_send_stop_until_start_pending_finishes() {
+        let mut states = [SERVICE_START_PENDING, SERVICE_START_PENDING, SERVICE_RUNNING,
+            SERVICE_STOP_PENDING, SERVICE_STOPPED].into_iter();
+        let mut stops = 0;
+        wait_for_service_stop(|| Ok(states.next().unwrap()), || {
+            stops += 1;
+            Ok(())
+        }, || true).unwrap();
+        assert_eq!(stops, 1);
+        assert!(states.next().is_none());
+    }
+
+    #[test]
+    fn uninstall_accepts_a_service_that_exits_while_starting() {
+        let mut states = [SERVICE_START_PENDING, SERVICE_STOPPED].into_iter();
+        wait_for_service_stop(|| Ok(states.next().unwrap()), || {
+            panic!("no stop request is needed")
+        }, || true).unwrap();
+        assert!(states.next().is_none());
+    }
+
+    #[test]
+    fn uninstall_rechecks_state_after_a_stop_race_and_bounds_the_wait() {
+        let mut states = [SERVICE_RUNNING, SERVICE_STOP_PENDING, SERVICE_STOPPED].into_iter();
+        let mut stops = 0;
+        wait_for_service_stop(|| Ok(states.next().unwrap()), || {
+            stops += 1;
+            Err(io::Error::from_raw_os_error(ERROR_SERVICE_CANNOT_ACCEPT_CTRL as i32))
+        }, || true).unwrap();
+        assert_eq!(stops, 1);
+
+        let result = wait_for_service_stop(|| Ok(SERVICE_START_PENDING), || {
+            panic!("SCM does not accept stop while starting")
+        }, || false);
+        assert!(result.is_err());
     }
 
     #[test]
@@ -1606,20 +1736,27 @@ mod tests {
         };
         log(&run, &"x".repeat(1_048_576)).unwrap();
         log(&run, "错误：模拟失败，无密码").unwrap();
-        assert_eq!(fs::read_dir(&run.logs.dir).unwrap().count(), 2);
+        let files: Vec<_> = fs::read_dir(&run.logs.dir).unwrap().map(|file| file.unwrap()).collect();
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().all(|file| file.metadata().unwrap().len() <= 1_048_576));
         let current = logs::read(&run.logs.dir).unwrap();
+        assert!(current.contains("日志记录已截断"));
         assert!(current.contains("错误：模拟失败"));
         assert!(current.contains("Z]"));
-        // Recent logs and unrelated files are retained.
-        fs::write(run.logs.dir.join("notes.txt"), "keep").unwrap();
-        for _ in 0..25 {
-            logs::Session::new(&run.logs.dir)
+        let log_dir = run.logs.dir.clone();
+        drop(run);
+        fs::write(log_dir.join("notes.txt"), "keep").unwrap();
+        for index in 0..25 {
+            logs::Session::new(&log_dir)
                 .unwrap()
-                .write("next run")
+                .write(&format!("next run {index:02}"))
                 .unwrap();
         }
-        assert!(run.logs.dir.join("notes.txt").exists());
-        assert_eq!(fs::read_dir(&run.logs.dir).unwrap().count(), 28);
+        assert!(log_dir.join("notes.txt").exists());
+        assert_eq!(fs::read_dir(&log_dir).unwrap().count(), 17);
+        let retained = logs::read(&log_dir).unwrap();
+        assert!(!retained.contains("next run 00"));
+        assert!(retained.contains("next run 24"));
     }
     #[test]
     fn log_reader_rejects_hard_links_and_active_paths_cannot_be_replaced() {
