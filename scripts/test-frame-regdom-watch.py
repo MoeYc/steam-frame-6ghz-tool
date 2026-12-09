@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Exercise the deployed watcher with a fake radio and clock."""
+
+import contextlib
+import errno
+import fcntl
+import io
+from pathlib import Path
+import shlex
+import tempfile
+import types
+import unittest
+from unittest.mock import Mock, call, patch
+
+
+SCRIPT = Path(__file__).resolve().parents[1] / "assets/frame-regdom-watch.sh"
+COMMAND = shlex.split(SCRIPT.read_text().split("exec /usr/bin/python3 ", 1)[1])
+watch = types.ModuleType("frame_regdom_watch")
+exec(compile(COMMAND[COMMAND.index("-c") + 1], str(SCRIPT), "exec"), vars(watch))
+
+BOOT = "01234567-0123-4567-89ab-0123456789ab"
+INVOCATION = "0123456789abcdef0123456789abcdef"
+
+
+class FrameRegdomWatchTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
+        self.logs = self.directory / "logs"
+        self.logs.mkdir()
+        self.watcher = watch.Watcher(self.directory, BOOT, INVOCATION)
+
+    def test_periodic_drift_is_repaired_and_verified(self):
+        with patch.object(watch, "regions", side_effect=[("CN", "US"), ("US", "US")]), \
+             patch.object(watch, "uptime", return_value=10), patch.object(watch, "iw") as iw:
+            self.assertEqual(self.watcher.check(True), (5, False))
+            self.assertEqual(self.watcher.check(False), (float("inf"), False))
+        iw.assert_called_once_with("set", "US")
+        history = (self.logs / "watcher.log").read_text()
+        self.assertIn(f"{INVOCATION} 1 REQUEST_US global=CN phy#0=US", history)
+        self.assertIn(f"{INVOCATION} 2 REPAIRED global=US phy#0=US", history)
+
+    def test_read_failures_back_off_and_recover_without_writes(self):
+        with patch.object(watch, "regions", side_effect=ValueError("missing phy#0")), \
+             patch.object(watch, "iw") as iw:
+            retries = [self.watcher.check(False) for _ in range(7)]
+        self.assertEqual(retries, [(delay, True) for delay in (5, 10, 20, 40, 60, 60, 60)])
+        iw.assert_not_called()
+        history = (self.logs / "watcher.log").read_text()
+        self.assertEqual(history.count("READ_FAILED"), 1)
+        with patch.object(watch, "regions", return_value=("US", "US")):
+            self.assertEqual(self.watcher.check(False), (float("inf"), False))
+        self.assertIn("VERIFIED global=US phy#0=US", (self.logs / "watcher.log").read_text())
+
+    def test_reservations_survive_restart_and_use_boot_clock(self):
+        with patch.object(watch, "uptime") as elapsed, patch.object(watch.time, "time") as wall:
+            for stamp in (100, 105, 110):
+                elapsed.return_value, wall.return_value = stamp, 10000 + stamp
+                self.assertEqual(watch.reserve_attempt(self.directory, BOOT), 0)
+            elapsed.return_value, wall.return_value = 111, 20000
+            self.assertEqual(watch.reserve_attempt(self.directory, BOOT), 3589)
+            elapsed.return_value, wall.return_value = 3700, 8000
+            self.assertEqual(watch.reserve_attempt(self.directory, BOOT), 0)
+
+    def test_legacy_reservations_migrate_and_corruption_blocks_radio_write(self):
+        state = self.directory / "regdom-watch.attempts"
+        state.write_text("10000\n10005\n10010\n")
+        with patch.object(watch, "uptime", return_value=200), \
+             patch.object(watch.time, "time", return_value=10020):
+            self.assertEqual(watch.reserve_attempt(self.directory, BOOT), 3580)
+        self.assertIn(f"10000 {BOOT} 180", state.read_text())
+        state.write_text("damaged\n")
+        with patch.object(watch, "regions", return_value=("00", "US")), \
+             patch.object(watch, "uptime", return_value=200), patch.object(watch, "iw") as iw:
+            self.assertEqual(self.watcher.check(False), (60, False))
+        iw.assert_not_called()
+        self.assertEqual(state.read_text(), "damaged\n")
+        self.assertIn("STATE_ERROR", (self.logs / "watcher.log").read_text())
+
+    def test_export_lock_falls_back_to_stderr_and_logs_remain_bounded(self):
+        active = self.logs / "watcher.log"
+        active.write_bytes(b"x" * watch.LOG_LIMIT)
+        self.watcher.log("INFO", "START", "boot")
+        self.assertLess(active.stat().st_size, watch.LOG_LIMIT)
+        self.assertEqual((self.logs / "watcher.log.1").stat().st_size, watch.LOG_LIMIT)
+        fd = watch.os.open(self.logs, watch.os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                self.watcher.log("WARN", "READ_FAILED", "missing radio")
+        finally:
+            watch.os.close(fd)
+        self.assertIn(f"{INVOCATION} 2 READ_FAILED", stderr.getvalue())
+        self.assertIn("watcher log write failed", stderr.getvalue())
+        self.assertNotIn("READ_FAILED", active.read_text())
+
+    def test_event_burst_and_overflow_are_coalesced_before_sampling(self):
+        class EndSimulation(Exception):
+            pass
+
+        clock = 0
+        checks = []
+
+        def sample(periodic):
+            checks.append((clock, periodic))
+            if periodic:
+                raise EndSimulation
+            return float("inf"), False
+
+        sock = Mock()
+        sock.recvfrom.side_effect = [
+            OSError(errno.ENOBUFS, "overrun"), *[(b"event", (0, 0))] * 32, BlockingIOError,
+        ]
+
+        def select_socket(readable, _writable, _errors, timeout):
+            nonlocal clock
+            if clock == 0:
+                self.assertEqual(readable, [sock])
+                clock = 1
+                return [sock], [], []
+            if clock == 1:
+                self.assertEqual(readable, [])
+                self.assertEqual(timeout, 4)
+            clock += timeout
+            return [], [], []
+
+        with patch.object(watch, "uptime", side_effect=lambda: clock), \
+             patch.object(watch.select, "select", side_effect=select_socket), \
+             patch.object(self.watcher, "check", side_effect=sample), self.assertRaises(EndSimulation):
+            self.watcher.run(sock)
+        self.assertEqual(checks, [(0, False), (5, False), (1800, True)])
+        self.assertEqual(sock.recvfrom.call_count, 33)
+        self.assertIn("EVENT_LOSS", (self.logs / "watcher.log").read_text())
+
+    def test_subscription_uses_only_regulatory_and_device_events(self):
+        def attr(kind, data):
+            return watch.ATTR.pack(watch.ATTR.size + len(data), kind) + data + bytes((-len(data)) % 4)
+
+        names = (b"regulatory", b"config", b"scan", b"mlme", b"vendor")
+        groups = b"".join(attr(i, attr(1, name + b"\0") + attr(2, watch.struct.pack("=I", 10 + i)))
+                          for i, name in enumerate(names))
+        body = bytes(4) + attr(7, groups)
+        netlink = watch.HEADER.pack(watch.HEADER.size + len(body), watch.GENL_ID_CTRL, 0, 1, 0)
+        sock = Mock()
+        sock.recvfrom.return_value = (netlink + body, (0, 0))
+        watch.subscribe(sock)
+        self.assertEqual(sock.setsockopt.call_args_list, [
+            call(watch.SOL_NETLINK, watch.NETLINK_ADD_MEMBERSHIP, 10),
+            call(watch.SOL_NETLINK, watch.NETLINK_ADD_MEMBERSHIP, 11),
+        ])
+        sock.setblocking.assert_called_once_with(False)
+
+
+if __name__ == "__main__":
+    unittest.main()

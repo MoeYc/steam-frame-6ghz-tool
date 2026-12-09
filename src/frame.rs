@@ -573,61 +573,129 @@ pub fn diagnose_watcher(
     ip: Ipv4Addr, expected: &str, previous: Option<&str>, credentials: Credentials,
 ) -> Result<WatcherDiagnosis, String> {
     let session = confirmed_session(ip, expected, previous, &credentials)?;
-    let read_status = format!(r#"export LC_ALL=C
-systemctl show --no-pager -p LoadState -p ActiveState -p SubState -p UnitFileState -p Result -- {WATCH_SERVICE} || :
-printf '\n--- iw reg get ---\n'
-iw reg get"#);
-    let (exit, output) = command(&session, &read_status, None, COMMAND_OUTPUT_LIMIT, &mut |_| {})?;
-    let (unit, regdom) = output.split_once("--- iw reg get ---\n").unwrap_or((&output, ""));
-    let property = |name| unit.lines().find_map(|line| {
-        let (key, value) = line.split_once('=')?;
-        (key == name).then_some(value)
-    }).filter(|value| !value.is_empty()).unwrap_or("未知");
-    let active = property("ActiveState");
-    let load = property("LoadState");
-    let (global, phy0) = regdom_regions(regdom);
-    let status = credentials.redact(format!(
-        "自启状态 {load} / {active} / {} · 开机配置 {} · 最近退出结果 {}\n区域 global={}，phy#0={}",
-        property("SubState"), property("UnitFileState"), property("Result"),
-        global.unwrap_or("未知"), phy0.unwrap_or("未知")));
     let mut notes = Vec::new();
-    if exit != 0 || global.is_none() || phy0.is_none() {
-        notes.push("未能完整读取当前区域。".into());
-    }
-    if active == "failed" {
-        notes.push("自启服务当前处于失败状态。".into());
-    } else if load == "not-found" {
-        notes.push("头显未安装本工具的自启服务。".into());
-    }
-    if let (Some(global), Some(phy0)) = (global, phy0)
-        && (global != "US" || phy0 != "US")
-    {
-        notes.push("当前全局区域与 phy#0 尚未同时设为 US。".into());
-    }
     let mut history = match watcher_command(&session, &credentials, &watcher_export(), WATCH_LOG_EXPORT_LIMIT) {
-        Ok(history) => credentials.redact(history),
+        Ok(history) => history,
         Err(error) => {
-            notes.push(format!("读取自启日志失败：{}", credentials.redact(error.into())));
+            notes.push(format!("读取独立自启日志失败：{}", credentials.redact(error.into())));
             String::new()
         }
     };
-    if history.trim().is_empty() {
-        let journal = format!(
-            "journalctl --no-pager --quiet -u {WATCH_SERVICE} -n 60 -o short-iso | tail -c 49152"
-        );
-        let command = format!("bash -o pipefail -c {}", shell_quote(&journal));
-        match watcher_command(&session, &credentials, &command, 48 * 1024) {
-            Ok(output) if output.trim().is_empty() => {
-                notes.push("未找到独立自启日志或该服务的 journal 记录。".into());
-            }
-            Ok(output) => {
-                notes.push("显示该服务最近的 SteamOS journal 记录。".into());
-                history = format!("--- SteamOS journal ---\n{}", credentials.redact(output));
-            }
-            Err(error) => notes.push(format!("读取 SteamOS journal 失败：{}", credentials.redact(error.into()))),
+
+    // The journal also contains startup failures and records written while the
+    // independent log was unavailable, even if older log files still exist.
+    let journal = format!(
+        "timeout -k 1s 5s journalctl --no-pager --quiet -b -u {WATCH_SERVICE} -n 60 -o cat | tail -c 49152"
+    );
+    let journal_command = format!("bash -o pipefail -c {}", shell_quote(&journal));
+    let journal = match watcher_command(&session, &credentials, &journal_command, 48 * 1024) {
+        Ok(output) => output,
+        Err(error) => {
+            notes.push(format!("读取本次开机的 SteamOS journal 失败：{}", credentials.redact(error.into())));
+            String::new()
         }
+    };
+    if history.trim().is_empty() && journal.trim().is_empty() {
+        notes.push("未找到独立自启日志或本次开机的服务 journal 记录。".into());
     }
-    Ok(WatcherDiagnosis { status, history, notes })
+    if !journal.trim().is_empty() {
+        history.push_str("\n--- 本次开机的 SteamOS journal ---\n");
+        history.push_str(&journal);
+    }
+
+    // Sample the unit after exporting logs. If it restarted during export,
+    // evidence from the previous invocation cannot verify the current one.
+    let read_status = format!(r#"export PATH=/usr/bin:/bin LC_ALL=C
+timeout -k 1s 3s systemctl show --no-pager -p LoadState -p ActiveState -p SubState -p UnitFileState -p Result -p InvocationID -- {WATCH_SERVICE}
+printf '\nwatcher-unit-exit=%s\n' "$?"
+printf '\n--- iw reg get ---\n'
+timeout -k 1s 3s iw reg get
+reg_exit=$?
+printf '\n--- invocation after iw ---\n'
+timeout -k 1s 3s systemctl show -p InvocationID --value -- {WATCH_SERVICE}
+test "$?" -eq 0 || printf unknown
+exit "$reg_exit""#);
+    let (exit, output) = match command(&session, &read_status, None, COMMAND_OUTPUT_LIMIT, &mut |_| {}) {
+        Ok(result) => result,
+        Err(error) => {
+            notes.push(format!("读取实时状态失败：{}", credentials.redact(error.into())));
+            (1, String::new())
+        }
+    };
+    let (unit, regdom) = output.split_once("--- iw reg get ---\n").unwrap_or((&output, ""));
+    let (regdom, invocation_after) = regdom.split_once("--- invocation after iw ---\n").unwrap_or((regdom, ""));
+    let property = |name| unit.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        (key == name && !value.is_empty()).then_some(value)
+    }).unwrap_or("未知");
+    let unit_ok = property("watcher-unit-exit") == "0";
+    let load = property("LoadState");
+    let active = property("ActiveState");
+    let sub = property("SubState");
+    let enabled = property("UnitFileState");
+    let invocation = property("InvocationID");
+    let (global, phy0) = if exit == 0 { regdom_regions(regdom) } else { (None, None) };
+    let verdict = if !unit_ok {
+        "未能确认自启服务状态。".into()
+    } else if load == "not-found" {
+        "头显未安装本工具的自启服务。".into()
+    } else if active == "failed" {
+        "自启服务当前处于失败状态。".into()
+    } else if active != "active" || sub != "running" {
+        "自启服务当前未处于运行状态。".into()
+    } else if invocation_after.trim() != invocation {
+        "读取期间无法确认服务实例一致，请刷新头显诊断。".into()
+    } else {
+        watcher_verdict(global, phy0, watcher_evidence(&history, invocation))
+    };
+    if unit_ok && load == "loaded" && enabled != "enabled" {
+        notes.push("服务开机启用状态未确认，详见开机配置。".into());
+    }
+    if global.is_none() || phy0.is_none() {
+        notes.push("未能完整读取当前区域。".into());
+    }
+    let status = credentials.redact(format!(
+        "{verdict}\n自启状态 {load} / {active} / {sub} · 开机配置 {enabled} · 最近退出结果 {}\n区域 global={}，phy#0={}",
+        property("Result"), global.unwrap_or("未知"), phy0.unwrap_or("未知")));
+    Ok(WatcherDiagnosis { status, history: credentials.redact(history), notes })
+}
+
+fn watcher_evidence<'a>(history: &'a str, invocation: &str) -> Option<(&'a str, &'a str)> {
+    if invocation.len() != 32 || !invocation.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    // A file and the journal may interleave, and the device wall clock can jump.
+    // The sequence number orders evidence within one running service instance.
+    history.lines().filter_map(|line| {
+        let (prefix, record) = line.split_once("] watcher-v2 ")?;
+        let (stamp, level) = prefix.split_once(" [")?;
+        if stamp.len() != 20 || !stamp.ends_with('Z') || !matches!(level, "INFO" | "WARN" | "ERROR") {
+            return None;
+        }
+        let (id, record) = record.split_once(' ')?;
+        if id != invocation { return None; }
+        let (sequence, record) = record.split_once(' ')?;
+        let (event, detail) = record.split_once(' ')?;
+        if matches!(event, "VERIFIED" | "REPAIRED") {
+            let mut fields = detail.split_whitespace();
+            if fields.next() != Some("global=US") || fields.next() != Some("phy#0=US") {
+                return None;
+            }
+        }
+        Some((sequence.parse::<u64>().ok()?, event, stamp))
+    }).max_by_key(|(sequence, _, _)| *sequence).map(|(_, event, stamp)| (event, stamp))
+}
+
+fn watcher_verdict(global: Option<&str>, phy0: Option<&str>, evidence: Option<(&str, &str)>) -> String {
+    match (global, phy0, evidence) {
+        (Some("US"), Some("US"), Some(("REPAIRED", stamp))) =>
+            format!("本次自启服务已修复并回读 US（{stamp}），当前区域仍为 US。"),
+        (Some("US"), Some("US"), Some(("VERIFIED", stamp))) =>
+            format!("本次自启服务已回读确认 US（{stamp}），当前区域仍为 US。"),
+        (Some("US"), Some("US"), _) => "当前区域为 US，本次自启服务的成功回读尚无可用证据。".into(),
+        (Some(_), Some(_), _) => "当前全局区域与 phy#0 尚未同时设为 US。".into(),
+        _ => "当前区域读取不完整，无法确认自启服务的运行结果。".into(),
+    }
 }
 
 pub struct Credentials {
@@ -786,7 +854,11 @@ fn command_until(
     if !pending.is_empty() { log(String::from_utf8_lossy(&pending).into_owned()); }
     deadline.wait(|| channel.wait_close().map_err(io::Error::from))?;
     let status = channel.exit_status().map_err(|e| CommandError::Failed(e.to_string()))?;
+    let signal = channel.exit_signal().map_err(|e| CommandError::Failed(e.to_string()))?;
     deadline.wait(|| channel.close().map_err(io::Error::from))?;
+    if let Some(signal) = signal.exit_signal {
+        return Err(CommandError::Failed(format!("头显命令被信号 {signal} 终止，执行结果需复查。")));
+    }
     if truncated { log("[输出已截断]".into()); }
     log(format!("[exit {status}]"));
     if truncated {
@@ -916,12 +988,15 @@ fn watcher_probe() -> String {
     let (script, unit) = watcher_paths();
     format!(r#"set -eu
 export PATH=/usr/bin:/bin
-for cmd in awk cat chmod cp cut date dirname findmnt flock grep install iw mktemp mv python3 rm sha256sum sleep stat systemctl systemd-notify tr wc; do
+for cmd in cat chmod cp cut findmnt flock grep install mktemp mv rm sha256sum stat systemctl timeout tr; do
   if ! command -v "$cmd" >/dev/null; then
     printf 'Required command not available: %s\n' "$cmd" >&2
     exit 1
   fi
 done
+test -x /usr/bin/bash
+test -x /usr/bin/python3
+test -x /usr/bin/iw
 test "$(findmnt -T /var -n -o TARGET)" = /var
 grep -Fxq '/etc/systemd/system/*.service' /usr/lib/rauc/atomic-update-keep.conf
 grep -Fxq '/etc/systemd/system/*.wants/**' /usr/lib/rauc/atomic-update-keep.conf
@@ -1077,7 +1152,7 @@ test "$(systemctl show "$service" -p LoadState --value)" = not-found
 if test -d "$dir"; then
   rm -f -- "$script" "$script".backup.?????? "$dir"/.regdom-watch.?????? \
     "$dir"/regdom-watch.applied "$dir"/.regdom-watch.applied.?????? \
-    "$dir"/regdom-watch.attempts "$dir"/regdom-watch.attempts.lock "$dir"/regdom-watch.attempts.tmp
+    "$dir"/regdom-watch.attempts "$dir"/regdom-watch.attempts.lock "$dir"/regdom-watch.attempts.tmp "$dir"/.regdom-watch.attempts.????????
   if test -d "$dir/logs"; then
     rm -f -- "$dir"/logs/watcher.log "$dir"/logs/watcher.log.[123]
     rmdir -- "$dir/logs"
@@ -1103,7 +1178,12 @@ for name in watcher.log.3 watcher.log.2 watcher.log.1 watcher.log; do
   if test -e "$file"; then
     test -f "$file"
     printf -- '--- %s ---\n' "$name"
-    cat -- "$file"
+    if test "$(stat -c '%s' "$file")" -gt 131072; then
+      printf '[WARN] Oversized watcher log; exporting its last 128 KiB.\n'
+      tail -c 131072 -- "$file"
+    else
+      cat -- "$file"
+    fi
     printf '\n'
   fi
 done"#, directory_guard = watcher_directory_guard())
@@ -1480,8 +1560,31 @@ mod tests {
         assert!(watcher_install().contains("--check-listener"));
         assert!(watcher_install().contains("systemctl is-active --quiet"));
         assert!(WATCH_UNIT.contains("Type=notify"));
-        assert!(WATCH_SCRIPT.contains("systemd-notify --ready"));
-        assert!(WATCH_SCRIPT.contains("attempts >= 3"));
+        assert!(WATCH_SCRIPT.contains("notify_ready()"));
+        assert!(WATCH_SCRIPT.contains("WRITE_LIMIT = 3"));
+    }
+
+    #[test]
+    fn watcher_diagnosis_uses_latest_evidence_from_current_invocation() {
+        let current = "1234567890abcdef1234567890abcdef";
+        let old = "99999999999999999999999999999999";
+        let history = format!(
+            "2026-12-10T00:00:10Z [INFO] watcher-v2 {current} 3 VERIFIED global=US phy#0=US\n\
+             2026-12-10T00:00:11Z [INFO] watcher-v2 {old} 20 REPAIRED global=US phy#0=US\n\
+             --- journal ---\n\
+             2026-12-09T23:59:00Z [WARN] watcher-v2 {current} 4 READ_FAILED timed out\n\
+             2026-12-10T00:00:02Z [INFO] watcher-v2 {current} 2 READY listening\n"
+        );
+        let evidence = watcher_evidence(&history, current);
+        assert_eq!(evidence, Some(("READ_FAILED", "2026-12-09T23:59:00Z")));
+        assert!(watcher_verdict(Some("US"), Some("US"), evidence).contains("尚无可用证据"));
+        assert_eq!(watcher_evidence(&history, "00000000000000000000000000000000"), None);
+
+        let recovered = format!("{history}2026-12-10T00:00:21Z [INFO] watcher-v2 {current} 6 REPAIRED global=US phy#0=US");
+        let evidence = watcher_evidence(&recovered, current);
+        assert!(watcher_verdict(Some("US"), Some("US"), evidence).contains("已修复"));
+        assert!(watcher_verdict(Some("US"), Some("CN"), evidence).contains("尚未同时"));
+        assert!(watcher_verdict(Some("US"), None, evidence).contains("无法确认"));
     }
 
     #[test]

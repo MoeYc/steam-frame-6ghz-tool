@@ -81,7 +81,10 @@ impl Dashboard {
                 } else {
                     "显示最近保存的本地快照。连接头显后可刷新状态和日志。".into()
                 }
-            }, |result| format!("头显 {} · {}\n{}", result.target, ui_log::local_time(&result.checked_at), result.status)),
+            }, |result| {
+                let prefix = if self.data.diagnostics.watcher_error.is_some() { "上次成功读取 · " } else { "" };
+                format!("{prefix}头显 {} · {}\n{}", result.target, ui_log::local_time(&result.checked_at), result.status)
+            }),
         }
     }
 

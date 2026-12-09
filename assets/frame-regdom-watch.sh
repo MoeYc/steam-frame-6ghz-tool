@@ -1,320 +1,379 @@
 #!/usr/bin/env bash
 # Managed by Steam Frame 6 GHz Tool. Do not edit in place.
-set -euo pipefail
-export PATH=/usr/bin:/bin
-export LC_ALL=C
+set -eu
+export PATH=/usr/bin:/bin LC_ALL=C
 umask 077
 
-state_dir=$(dirname -- "$0")
-state_file=$state_dir/regdom-watch.attempts
-log_dir=$state_dir/logs
-log_file=$log_dir/watcher.log
-log_limit=131072
-health_interval=1800
-
-append_log() (
-  local line=$1 size=0 file slot
-  [[ -d $log_dir && ! -L $log_dir ]] || return 1
-  exec 8<"$log_dir" || return 1
-  flock -w 5 -x 8 || return 1
-  for file in "$log_file" "$log_file.1" "$log_file.2" "$log_file.3"; do
-    [[ ! -L $file ]] || return 1
-    if [[ -e $file ]]; then
-      [[ -f $file ]] || return 1
-      size=$(wc -c < "$file") || return 1
-      # Drop an oversized file instead of promoting it into the rotation.
-      if (( size > log_limit )); then rm -f -- "$file" || return 1; fi
-    fi
-  done
-  size=0
-  if [[ -f $log_file ]]; then size=$(wc -c < "$log_file") || return 1; fi
-  if (( ${#line} + 1 > log_limit )); then return 1; fi
-  if (( size + ${#line} + 1 > log_limit )); then
-    rm -f -- "$log_file.3" || return 1
-    for slot in 2 1; do
-      if [[ -f $log_file.$slot ]]; then
-        mv -f -- "$log_file.$slot" "$log_file.$((slot + 1))" || return 1
-      fi
-    done
-    mv -f -- "$log_file" "$log_file.1" || return 1
-  fi
-  printf '%s\n' "$line" >> "$log_file"
-)
-
-log() {
-  local level=$1 message=$2 stamp=
-  if ! stamp=$(date -u +%Y-%m-%dT%H:%M:%SZ) || ! append_log "$stamp [$level] $message"; then
-    printf '%s [%s] %s (watcher log write failed)\n' "$stamp" "$level" "$message" >&2
-  fi
-}
-
-reg_state() {
-  local state
-  state=$(iw reg get) || return 1
-  awk '
-    /^global$/ { section = "global" }
-    /^phy#/ { section = ($0 ~ /^phy#0([[:space:]]|$)/ ? "phy0" : "other") }
-    /^[[:space:]]*country [A-Z0-9][A-Z0-9]:/ {
-      if (section == "global") global = substr($2, 1, 2)
-      if (section == "phy0") phy0 = substr($2, 1, 2)
-    }
-    END {
-      if (global == "" || phy0 == "") exit 1
-      print global, phy0
-    }
-  ' <<< "$state"
-}
-
-reserve_attempt() (
-  local now stamp oldest_attempt=0 last_attempt=0 attempts=0 recent='' tmp="$state_file.tmp"
-  exec 9>"$state_file.lock" || return 3
-  flock -w 5 -x 9 || return 3
-  now=$(date +%s) || return 3
-  if [[ -e "$state_file" ]]; then
-    [[ -f "$state_file" && -s "$state_file" ]] || return 3
-    while IFS= read -r stamp || [[ -n $stamp ]]; do
-      [[ $stamp =~ ^[1-9][0-9]{0,11}$ ]] || return 3
-      if (( now - stamp < 3600 )); then
-        recent+="$stamp"$'\n'
-        attempts=$((attempts + 1))
-        if (( oldest_attempt == 0 || stamp < oldest_attempt )); then oldest_attempt=$stamp; fi
-        if (( stamp > last_attempt )); then last_attempt=$stamp; fi
-      fi
-    done < "$state_file" || return 3
-  fi
-  if (( attempts >= 3 )); then
-    printf '%s\n' "$((oldest_attempt + 3600 - now))"
-    return 2
-  fi
-  if (( now - last_attempt < 5 )); then
-    printf '%s\n' "$((last_attempt + 5 - now))"
-    return 1
-  fi
-  # Record the attempt before writing. A restart must also count failed or interrupted writes.
-  printf '%s%s\n' "$recent" "$now" > "$tmp" && mv -f -- "$tmp" "$state_file" || return 3
-)
-
-warned=0
-read_warned=0
-healthy=0
-retry_at=0
-reservation_failures=0
-repair() {
-  local periodic=${1:-0} state delay status
-  if ! state=$(reg_state); then
-    healthy=0
-    retry_at=$((SECONDS + 5))
-    if (( periodic )); then
-      log WARN 'Periodic check could not read both regulatory regions.'
-      read_warned=1
-    elif (( read_warned == 0 )); then
-      log WARN 'Could not read both regulatory regions; no write requested.'
-      read_warned=1
-    fi
-    return 0
-  fi
-  read_warned=0
-  if [[ $state == 'US US' ]]; then
-    if (( periodic )); then
-      log INFO 'Periodic check verified: global=US phy#0=US.'
-    elif (( healthy == 0 )); then
-      log INFO 'Regulatory state verified: global=US phy#0=US.'
-    fi
-    healthy=1
-    retry_at=0
-    warned=0
-    reservation_failures=0
-    return 0
-  fi
-  healthy=0
-  if (( periodic )); then
-    log WARN "Periodic check found a mismatch: global=${state% *} phy#0=${state#* }."
-    reservation_failures=0
-  fi
-  if delay=$(reserve_attempt); then
-    warned=0
-    reservation_failures=0
-    retry_at=$((SECONDS + 5))
-  else
-    status=$?
-    if (( status == 1 || status == 2 )); then
-      reservation_failures=0
-      retry_at=$((SECONDS + delay))
-      if (( status == 2 && warned == 0 )); then
-        log WARN "Repair rate limited: global=${state% *} phy#0=${state#* }; retry in ${delay}s."
-        warned=1
-      fi
-    else
-      if (( reservation_failures == 0 )); then
-        log ERROR 'Could not reserve a regulatory write attempt; no write requested.'
-      fi
-      if (( reservation_failures < 3 )); then
-        reservation_failures=$((reservation_failures + 1))
-        retry_at=$((SECONDS + 5 * reservation_failures))
-      else
-        retry_at=0
-      fi
-    fi
-    return 0
-  fi
-  log INFO "Requesting US: global=${state% *} phy#0=${state#* }."
-  if ! iw reg set US; then
-    log ERROR 'Could not request US regulatory state.'
-    return 0
-  fi
-  sleep 1
-  if ! state=$(reg_state); then
-    log ERROR 'US was requested but the regulatory regions could not be read back.'
-  elif [[ $state == 'US US' ]]; then
-    retry_at=0
-    healthy=1
-    log INFO 'US repair verified: global=US phy#0=US.'
-  else
-    log WARN "US readback differs: global=${state% *} phy#0=${state#* }."
-  fi
-}
-
-listen_events() {
-  # iw event has no readiness message. Subscribe directly and signal only after
-  # the kernel accepts membership in the nl80211 regulatory multicast group.
-  exec python3 -I -u -c '
+# Keep one idle process. The shell is only the entry point for existing installs.
+exec /usr/bin/python3 -I -u -c '
+import datetime
+import errno
+import fcntl
 import os
+from pathlib import Path
+import re
+import select
 import socket
+import stat
 import struct
+import subprocess
 import sys
+import tempfile
+import time
 
+
+HEALTH_INTERVAL = 1800
+CHECK_INTERVAL = 5
+MAX_READ_RETRY = 60
+WRITE_WINDOW = 3600
+WRITE_LIMIT = 3
+LOG_LIMIT = 131072
 NETLINK_GENERIC = 16
 SOL_NETLINK = 270
 NETLINK_ADD_MEMBERSHIP = 1
 GENL_ID_CTRL = 0x10
-NLM_F_REQUEST = 1
-NLMSG_ERROR = 2
-CTRL_CMD_GETFAMILY = 3
-CTRL_ATTR_FAMILY_NAME = 2
-CTRL_ATTR_MCAST_GROUPS = 7
-CTRL_ATTR_MCAST_GRP_NAME = 1
-CTRL_ATTR_MCAST_GRP_ID = 2
 HEADER = struct.Struct("=IHHII")
 ATTR = struct.Struct("=HH")
+COUNTRY = re.compile(r"country ([A-Z0-9]{2}):")
+BOOT_ID = re.compile(r"[0-9a-f-]{36}")
+INVOCATION_ID = re.compile(r"[0-9a-f]{32}")
+
+
+def uptime():
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
 
 
 def attributes(data):
     while data:
         length, kind = ATTR.unpack_from(data)
         if not ATTR.size <= length <= len(data):
-            raise RuntimeError("Invalid netlink attribute length")
+            raise ValueError("invalid netlink attribute length")
         yield kind & 0x3fff, data[ATTR.size:length]
         data = data[(length + 3) & ~3:]
 
 
-def event_groups(sock):
+def subscribe(sock):
     family = b"nl80211\0"
-    request = struct.pack("=BBH", CTRL_CMD_GETFAMILY, 1, 0)
-    request += ATTR.pack(ATTR.size + len(family), CTRL_ATTR_FAMILY_NAME) + family
-    sock.sendto(HEADER.pack(HEADER.size + len(request), GENL_ID_CTRL, NLM_F_REQUEST, 1, 0)
+    request = struct.pack("=BBH", 3, 1, 0)  # CTRL_CMD_GETFAMILY
+    request += ATTR.pack(ATTR.size + len(family), 2) + family  # CTRL_ATTR_FAMILY_NAME
+    request += bytes((-len(request)) % 4)
+    sock.bind((0, 0))
+    sock.settimeout(5)
+    sock.sendto(HEADER.pack(HEADER.size + len(request), GENL_ID_CTRL, 1, 1, 0)
                 + request, (0, 0))
     reply, sender = sock.recvfrom(65536)
     length, kind, _, sequence, _ = HEADER.unpack_from(reply)
     if sender[0] != 0 or sequence != 1 or not HEADER.size + 4 <= length <= len(reply):
-        raise RuntimeError("Invalid generic netlink family reply")
-    if kind == NLMSG_ERROR:
+        raise ValueError("invalid generic netlink family reply")
+    if kind == 2:  # NLMSG_ERROR
         error = -struct.unpack_from("=i", reply, HEADER.size)[0]
         raise OSError(error, os.strerror(error))
     if kind != GENL_ID_CTRL:
-        raise RuntimeError("Unexpected generic netlink family reply")
+        raise ValueError("unexpected generic netlink family reply")
     fields = dict(attributes(reply[HEADER.size + 4:length]))
     groups = {}
-    for _, group in attributes(fields.get(CTRL_ATTR_MCAST_GROUPS, b"")):
-        group_fields = dict(attributes(group))
-        name = group_fields[CTRL_ATTR_MCAST_GRP_NAME].rstrip(b"\0")
-        groups[name] = struct.unpack("=I", group_fields[CTRL_ATTR_MCAST_GRP_ID])[0]
-    return groups
-
-
-with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_GENERIC) as sock:
-    sock.bind((0, 0))
-    sock.settimeout(5)
-    groups = event_groups(sock)
+    for _, group in attributes(fields.get(7, b"")):  # CTRL_ATTR_MCAST_GROUPS
+        entry = dict(attributes(group))
+        groups[entry[1].rstrip(b"\0")] = struct.unpack("=I", entry[2])[0]
     if b"regulatory" not in groups:
-        raise RuntimeError("nl80211 regulatory multicast group not found")
-    # Preserve the WLAN events that also triggered checks under iw event.
-    for name in (b"regulatory", b"config", b"scan", b"mlme", b"vendor"):
-        if name in groups:
-            sock.setsockopt(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, groups[name])
-    if sys.argv[1:] == ["--check-listener"]:
-        sys.exit(0)
-    sock.setblocking(True)
-    print("READY")
-    while True:
-        _, sender = sock.recvfrom(65536)
-        if sender[0] == 0:
-            print("change")
-' "$@"
-}
+        raise ValueError("nl80211 regulatory multicast group not found")
+    sock.setsockopt(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, groups[b"regulatory"])
+    # Device/interface changes can accompany a driver reset or resume.
+    if b"config" in groups:
+        sock.setsockopt(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, groups[b"config"])
+    sock.setblocking(False)
 
-if [[ ${1:-} == --check-listener ]]; then
-  listen_events --check-listener
-fi
 
-boot_id=unknown
-if [[ -r /proc/sys/kernel/random/boot_id ]]; then
-  IFS= read -r boot_id < /proc/sys/kernel/random/boot_id || boot_id=unknown
-fi
-log INFO "Watcher starting (boot ID $boot_id)."
-# A cold-plugged phy can appear after systemd starts this service.
-for ((i = 0; i < 30; i++)); do
-  if iw phy phy0 info >/dev/null 2>&1; then break; fi
-  sleep 1
-done
-if (( i == 30 )); then
-  log ERROR 'phy#0 was not detected during startup.'
-  exit 1
-fi
-# Open the event stream before the initial check to avoid missing startup changes.
-exec 7< <(listen_events)
-listener_pid=$!
-trap 'kill "$listener_pid" 2>/dev/null || true; wait "$listener_pid" 2>/dev/null || true' EXIT
-if ! IFS= read -r -t 7 ready <&7 || [[ $ready != READY ]]; then
-  log ERROR 'Could not subscribe to regulatory events.'
-  exit 1
-fi
-if ! systemd-notify --ready; then
-  log ERROR 'Could not report event listener readiness to systemd.'
-  exit 1
-fi
-log INFO 'Monitoring regulatory changes.'
-repair
-# Coalesce event bursts while keeping outstanding repairs scheduled independently.
-next_check=$((SECONDS + 5))
-next_health=$((SECONDS + health_interval))
-event_pending=0
-while true; do
-  check_at=$retry_at
-  if (( event_pending && (check_at == 0 || next_check < check_at) )); then
-    check_at=$next_check
-  fi
-  periodic=0
-  if (( next_health <= SECONDS )); then
-    periodic=1
-    next_health=$((SECONDS + health_interval))
-  fi
-  if (( periodic || (check_at != 0 && check_at <= SECONDS) )); then
-    repair "$periodic"
-    next_check=$((SECONDS + 5))
-    event_pending=0
-  fi
-  wake_at=$next_health
-  if (( retry_at != 0 && retry_at < wake_at )); then wake_at=$retry_at; fi
-  if (( event_pending && next_check < wake_at )); then wake_at=$next_check; fi
-  remaining=$((wake_at - SECONDS))
-  if (( remaining <= 0 )); then continue; fi
-  if IFS= read -r -t "$remaining" _ <&7; then
-    event_pending=1
-  elif (( $? > 128 || SECONDS >= wake_at )); then
-    continue # A scheduled check is due.
-  else
-    break
-  fi
-done
-log ERROR 'Regulatory event stream closed unexpectedly.'
-exit 1
+def notify_ready():
+    address = os.environ["NOTIFY_SOCKET"]
+    if address.startswith("@"):
+        address = "\0" + address[1:]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(2)
+        sock.sendto(b"READY=1", address)
+
+
+def iw(*args):
+    try:
+        return subprocess.run(
+            ["/usr/bin/iw", "reg", *args], check=True, timeout=2,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
+        ).stdout
+    except subprocess.CalledProcessError as error:
+        detail = " ".join(error.stderr.split())[:240]
+        raise OSError(f"iw reg {args[0]} exited {error.returncode}: {detail}") from error
+
+
+def regions():
+    found = {}
+    section = ""
+    for line in iw("get").splitlines():
+        if line == "global" or line.startswith("phy#"):
+            section = line.split()[0]
+        match = COUNTRY.match(line.lstrip())
+        if match and section in ("global", "phy#0"):
+            found[section] = match[1]
+    if len(found) != 2:
+        raise ValueError("missing global or phy#0 country")
+    return found["global"], found["phy#0"]
+
+
+def regular_file(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
+        raise ValueError(f"unexpected private file: {path.name}")
+    return info
+
+
+def append_log(directory, line):
+    logs = directory / "logs"
+    fd = os.open(logs, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        # A diagnostic export may hold a shared lock. Fall back to the journal.
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        files = [logs / f"watcher.log{suffix}" for suffix in ("", ".1", ".2", ".3")]
+        sizes = []
+        for path in files:
+            info = regular_file(path)
+            if info and info.st_size > LOG_LIMIT:
+                path.unlink()
+                info = None
+            sizes.append(info.st_size if info else 0)
+        if sizes[0] + len(line) > LOG_LIMIT:
+            files[-1].unlink(missing_ok=True)
+            for source, dest in reversed(list(zip(files, files[1:]))):
+                if source.exists():
+                    source.replace(dest)
+        with files[0].open("ab") as handle:
+            handle.write(line)
+    finally:
+        os.close(fd)
+
+
+def reserve_attempt(directory, boot_id):
+    lock = directory / "regdom-watch.attempts.lock"
+    regular_file(lock)
+    fd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        path = directory / "regdom-watch.attempts"
+        info = regular_file(path)
+        elapsed, wall = int(uptime()), int(time.time())
+        records = []
+        lines = []
+        if info:
+            if not 0 < info.st_size <= 512:
+                raise ValueError("unexpected write reservation size")
+            lines = path.read_text(encoding="ascii").splitlines()
+            if not 0 < len(lines) <= WRITE_LIMIT:
+                raise ValueError("unexpected number of write reservations")
+            for line in lines:
+                fields = line.split()
+                if len(fields) not in (1, 3) or not re.fullmatch(r"[1-9][0-9]{0,11}", fields[0]):
+                    raise ValueError("invalid regulatory write reservation")
+                when = int(fields[0])
+                # Old files use wall time. Migrate recent entries to this boot clock.
+                if len(fields) == 3:
+                    if not BOOT_ID.fullmatch(fields[1]) or not re.fullmatch(r"-?[0-9]{1,12}", fields[2]):
+                        raise ValueError("invalid regulatory write reservation")
+                    age = elapsed - int(fields[2]) if fields[1] == boot_id else wall - when
+                else:
+                    age = wall - when
+                age = max(age, 0)
+                if age < WRITE_WINDOW:
+                    wall_stamp = when if len(fields) == 3 and fields[1] == boot_id else max(1, wall - age)
+                    records.append((wall_stamp, elapsed - age))
+        delay = 0
+        if records:
+            stamps = [stamp for _, stamp in records]
+            delay = WRITE_WINDOW + min(stamps) - elapsed if len(records) == WRITE_LIMIT else 0
+            delay = max(delay, CHECK_INTERVAL + max(stamps) - elapsed)
+        if delay == 0:
+            if wall <= 0:
+                raise ValueError("invalid wall clock for regulatory write reservation")
+            records.append((wall, elapsed))
+        data = "".join(f"{when} {boot_id} {stamp}\n" for when, stamp in records)
+        if not info or data != "\n".join(lines) + "\n":
+            # Publish the reservation before writing to the radio, even across restarts.
+            with tempfile.NamedTemporaryFile(mode="w", dir=directory,
+                                             prefix=".regdom-watch.attempts.", delete=False) as handle:
+                tmp = Path(handle.name)
+                try:
+                    handle.write(data)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                    tmp.replace(path)
+                    parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        os.fsync(parent)
+                    finally:
+                        os.close(parent)
+                finally:
+                    tmp.unlink(missing_ok=True)
+        return delay
+    finally:
+        os.close(fd)
+
+
+class Watcher:
+    def __init__(self, directory, boot_id, invocation):
+        self.directory = directory
+        self.boot_id = boot_id
+        self.invocation = invocation
+        self.sequence = 0
+        self.last = ""
+        self.read_delay = CHECK_INTERVAL
+        self.write_at = 0
+        self.readback = False
+
+    def log(self, level, event, detail):
+        self.sequence += 1
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        entry = f"{stamp} [{level}] watcher-v2 {self.invocation} {self.sequence} {event} {detail}"
+        try:
+            append_log(self.directory, (entry + "\n").encode())
+        except (OSError, ValueError) as error:
+            print(f"{entry} (watcher log write failed: {error})", file=sys.stderr)
+
+    def report(self, level, event, detail, periodic=False):
+        key = (event, detail)
+        if self.last != key or periodic:
+            self.log(level, event, detail)
+        self.last = key
+
+    def check(self, periodic):
+        try:
+            global_region, phy_region = regions()
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            self.report("WARN", "READ_FAILED", str(error), periodic or self.readback)
+            self.readback = False
+            delay = self.read_delay
+            self.read_delay = min(delay * 2, MAX_READ_RETRY)
+            return delay, True
+        self.read_delay = CHECK_INTERVAL
+        detail = f"global={global_region} phy#0={phy_region}"
+        if (global_region, phy_region) == ("US", "US"):
+            self.report("INFO", "REPAIRED" if self.readback else "VERIFIED", detail, periodic)
+            self.readback = False
+            return float("inf"), False
+        if self.readback:
+            self.report("WARN", "READBACK_MISMATCH", detail)
+            self.readback = False
+        remaining = self.write_at - uptime()
+        if remaining > 0:
+            if periodic or (self.last and self.last[0] in ("VERIFIED", "REPAIRED")):
+                self.report("WARN", "DRIFT", detail, periodic)
+            return remaining, False
+        try:
+            delay = reserve_attempt(self.directory, self.boot_id)
+        except (OSError, ValueError) as error:
+            self.report("ERROR", "STATE_ERROR", f"{detail}; {error}", periodic)
+            self.write_at = uptime() + MAX_READ_RETRY
+            return MAX_READ_RETRY, False
+        if delay:
+            self.report("WARN", "LIMITED", f"{detail}; retry in {delay}s", periodic)
+            self.write_at = uptime() + delay
+            return delay, False
+        self.log("INFO", "REQUEST_US", detail)
+        try:
+            iw("set", "US")
+            self.readback = True
+        except (OSError, subprocess.SubprocessError) as error:
+            self.report("ERROR", "WRITE_FAILED", str(error), True)
+        return CHECK_INTERVAL, False
+
+    def event(self, sock):
+        try:
+            _, sender = sock.recvfrom(65536)
+            return sender[0] == 0, False
+        except OSError as error:
+            if error.errno == errno.ENOBUFS:
+                return True, True
+            raise
+
+    def run(self, sock):
+        health_at = uptime() + HEALTH_INTERVAL
+        retry_at = 0
+        event_at = float("inf")
+        event_allowed = 0
+        loss_notice_at = 0
+        event_loss = False
+        while True:
+            now = uptime()
+            due = max(event_allowed, min(health_at, retry_at, event_at))
+            if now >= due:
+                periodic = now >= health_at
+                if periodic:
+                    health_at = now + HEALTH_INTERVAL
+                if event_at != float("inf"):
+                    # The fresh sample covers queued changes. Bound the drain
+                    # under load and leave later changes available for the next check.
+                    for _ in range(32):
+                        try:
+                            _, lost = self.event(sock)
+                            event_loss |= lost
+                        except BlockingIOError:
+                            break
+                if event_loss and now >= loss_notice_at:
+                    self.log("WARN", "EVENT_LOSS", "netlink queue overflow; taking a fresh sample")
+                    self.last = ""
+                    loss_notice_at = now + MAX_READ_RETRY
+                event_loss = False
+                delay, backoff = self.check(periodic)
+                now = uptime()
+                retry_at = now + delay
+                event_allowed = now + (delay if backoff else CHECK_INTERVAL)
+                event_at = float("inf")
+                continue
+            # Once an event is queued, wait for its check without waking for
+            # each remaining datagram in the burst.
+            readable = [] if event_at != float("inf") else [sock]
+            if not select.select(readable, [], [], due - now)[0]:
+                continue
+            try:
+                relevant, event_loss = self.event(sock)
+            except BlockingIOError:
+                continue
+            if relevant:
+                event_at = max(uptime(), event_allowed)
+
+
+def main():
+    check_only = sys.argv[2:] == ["--check-listener"]
+    watcher = None
+    try:
+        if sys.version_info < (3, 8):
+            raise ValueError("Python 3.8 or newer is required")
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+        if not BOOT_ID.fullmatch(boot_id):
+            raise ValueError("invalid boot ID")
+        uptime()
+        if not check_only:
+            invocation = os.environ.get("INVOCATION_ID", "")
+            if not INVOCATION_ID.fullmatch(invocation):
+                raise ValueError("systemd invocation ID is unavailable")
+            watcher = Watcher(Path(sys.argv[1]).absolute().parent, boot_id, invocation)
+            watcher.log("INFO", "START", f"boot={boot_id}")
+        if not os.access("/usr/bin/iw", os.X_OK):
+            raise FileNotFoundError("/usr/bin/iw is unavailable or not executable")
+        with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_GENERIC) as sock:
+            subscribe(sock)
+            if watcher:
+                notify_ready()
+                watcher.log("INFO", "READY", "regulatory event listener subscribed")
+                watcher.run(sock)
+    except (OSError, ValueError, KeyError, struct.error) as error:
+        if watcher:
+            watcher.log("ERROR", "STOP", str(error))
+        else:
+            print(f"[ERROR] Regulatory watcher: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+' "$0" "$@"
