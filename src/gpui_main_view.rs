@@ -2,6 +2,7 @@ use gpui_kit::{prelude::*, *};
 use gpui_kit::component::{Disableable, Icon, Root, Sizable, TitleBar, button::{Button, ButtonVariants}, checkbox::Checkbox, scroll::{ScrollableElement, ScrollbarMode}};
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use std::sync::Arc;
+use windows_sys::Win32::Foundation::ERROR_SERVICE_NEVER_STARTED;
 
 const INK: u32 = 0x1f3445;
 const MUTED: u32 = 0x526c7c;
@@ -141,17 +142,24 @@ impl Dashboard {
                 "服务程序副本缺失，自动应用不可用。",
             );
         }
-        if auto.startup_failed {
-            return (
-                "启动失败",
-                "请在事件查看器的“Windows 日志 → 应用程序”中查看 SteamFrame6GHzAutoApply 事件的详细信息。",
-            );
+        if let Some(failure) = auto.startup_failure {
+            let detail = match failure {
+                service::StartupFailure::Initialization =>
+                    "请在事件查看器的“Windows 日志 → 应用程序”中查看 SteamFrame6GHzAutoApply 事件。",
+                service::StartupFailure::Scm(_) =>
+                    "请在事件查看器的“Windows 日志 → 系统”中查看 Service Control Manager 事件。",
+                service::StartupFailure::WlanDisabled =>
+                    "请在 Windows 的“服务”中启用 WLAN AutoConfig（WlanSvc）。",
+            };
+            return ("启动失败", detail);
         }
         if auto.starting {
             return ("正在启动", "正在初始化自动应用服务。");
         }
         let label = if auto.needs_start {
             "待启动"
+        } else if auto.installed && auto.exit_code == ERROR_SERVICE_NEVER_STARTED {
+            "等待设备触发"
         } else if auto.installed {
             "已开启"
         } else {
@@ -286,6 +294,11 @@ impl Render for Dashboard {
         } else { 0.0 };
         let auto = self.data.auto_state.unwrap_or_default();
         let (auto_label, service_detail) = Self::automation_status(auto);
+        let service_error_code = match auto.startup_failure {
+            Some(service::StartupFailure::Scm(code)) => Some(code),
+            None if !matches!(auto.exit_code, 0 | ERROR_SERVICE_NEVER_STARTED) => Some(auto.exit_code),
+            _ => None,
+        };
         let worker_busy = self.data.receiver.is_some();
         let (auto_button, auto_modal) = if auto.needs_cleanup {
             ("清理残留", MainModal::CleanupAuto)
@@ -358,14 +371,14 @@ impl Render for Dashboard {
         let automation = Self::card()
             .child(div().flex().items_center().gap_3()
                 .child(Self::label("自动应用").text_lg())
-                .child(Self::label(auto_label).text_color(rgb(if auto.paused || auto.needs_repair || auto.needs_start || auto.needs_cleanup || auto.startup_failed { ERROR } else { INK })))
+                .child(Self::label(auto_label).text_color(rgb(if auto.paused || auto.needs_repair || auto.needs_start || auto.needs_cleanup || auto.startup_failure.is_some() { ERROR } else { INK })))
                 .child(div().flex_1())
                 .child(Button::new("toggle-auto").label(auto_button).disabled(worker_busy)
                     .on_click(cx.listener(move |this, _, _, cx| { this.modal = Some(auto_modal); cx.notify(); })))
                 .when(auto.needs_update || auto.needs_repair || auto.needs_start, |row| row.child(Button::new("update-service").label(service_update_label).primary().disabled(worker_busy)
                     .on_click(cx.listener(|this, _, _, cx| { this.modal = Some(MainModal::UpdateService); cx.notify(); })))))
             .child(Self::muted(service_detail))
-            .when(auto.exit_code != 0 && !auto.startup_failed, |card| card.child(Self::muted(format!("服务退出码: {}", auto.exit_code))))
+            .when_some(service_error_code, |card, code| card.child(Self::muted(format!("Windows 错误码 {code}"))))
             .when(auto.paused, |card| card.child(div().text_color(rgb(ERROR)).child("已暂停，请查看日志。")));
         let content = div().size_full().p_4().flex().flex_col().gap_3()
             .overflow_y_scrollbar().id("local-content")
@@ -522,12 +535,33 @@ mod interaction_tests {
         let (label, detail) = Dashboard::automation_status(crate::service::State {
             installed: true,
             enabled: true,
-            startup_failed: true,
+            startup_failure: Some(crate::service::StartupFailure::Initialization),
             needs_start: true,
             ..Default::default()
         });
         assert_eq!(label, "启动失败");
         assert!(detail.contains("SteamFrame6GHzAutoApply"));
+    }
+
+    #[test]
+    fn scm_startup_failure_is_visible_without_an_update_marker() {
+        use windows_sys::Win32::Foundation::{ERROR_SERVICE_DEPENDENCY_FAIL, ERROR_SERVICE_NEVER_STARTED};
+
+        let mut auto = crate::service::State {
+            installed: true,
+            enabled: true,
+            exit_code: ERROR_SERVICE_NEVER_STARTED,
+            ..Default::default()
+        };
+        assert_eq!(Dashboard::automation_status(auto).0, "等待设备触发");
+        auto.startup_failure = Some(crate::service::StartupFailure::WlanDisabled);
+        let (label, detail) = Dashboard::automation_status(auto);
+        assert_eq!(label, "启动失败");
+        assert!(detail.contains("WlanSvc"));
+        auto.startup_failure = Some(crate::service::StartupFailure::Scm(ERROR_SERVICE_DEPENDENCY_FAIL));
+        let (label, detail) = Dashboard::automation_status(auto);
+        assert_eq!(label, "启动失败");
+        assert!(detail.contains("Windows 日志 → 系统"));
     }
 
     #[test]

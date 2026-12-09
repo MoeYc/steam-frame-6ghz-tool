@@ -488,7 +488,7 @@ impl App {
             return;
         }
         let finished = self.auto_state.is_some_and(|s| s.running)
-            && snapshot.state.as_ref().is_ok_and(|s| !s.running && !s.startup_failed);
+            && snapshot.state.as_ref().is_ok_and(|s| !s.running && s.startup_failure.is_none());
         self.update_auto_state(snapshot.state);
         match snapshot.logs {
             Ok((revision, text, dir)) => {

@@ -46,6 +46,8 @@ use windows_sys::{
 };
 
 const NAME: windows_sys::core::PCWSTR = w!("SteamFrame6GHzAutoApply");
+// The extra NUL terminates the dependency list passed to CreateServiceW.
+const WLAN_SERVICE: windows_sys::core::PCWSTR = w!("WlanSvc\0");
 const STARTUP_FAILURE: u32 = 1;
 const EXE: &str = "steam-frame-6ghz-tool.exe";
 const UPDATE_STAGING: &str = "service-update.tmp";
@@ -97,7 +99,10 @@ impl Sc {
         }
     }
     fn open(&self, access: u32) -> Result<Option<Self>> {
-        let h = unsafe { OpenServiceW(self.0, NAME, access) };
+        self.open_named(NAME, access)
+    }
+    fn open_named(&self, name: windows_sys::core::PCWSTR, access: u32) -> Result<Option<Self>> {
+        let h = unsafe { OpenServiceW(self.0, name, access) };
         if !h.is_null() {
             return Ok(Some(Self(h)));
         }
@@ -203,22 +208,26 @@ struct Run {
     logs: logs::Session,
 }
 
-// Refuse to operate on another service that happens to use our name.
-fn verify_service(service: &Sc, dir: &Path) -> Result<bool> {
-    let mut storage = [0usize; 1024]; // Aligned, 8 KiB QueryServiceConfig buffer.
+fn query_service_config<'a>(service: &Sc, storage: &'a mut [usize]) -> Result<&'a QUERY_SERVICE_CONFIGW> {
     let mut needed = 0;
     check(
         unsafe {
             QueryServiceConfigW(
                 service.0,
                 storage.as_mut_ptr().cast(),
-                size_of_val(&storage) as u32,
+                size_of_val(storage) as u32,
                 &mut needed,
             )
         },
-        "核验服务配置",
+        "读取服务配置",
     )?;
-    let config = unsafe { &*storage.as_ptr().cast::<QUERY_SERVICE_CONFIGW>() };
+    Ok(unsafe { &*storage.as_ptr().cast::<QUERY_SERVICE_CONFIGW>() })
+}
+
+// Refuse to operate on another service that happens to use our name.
+fn verify_service(service: &Sc, dir: &Path) -> Result<bool> {
+    let mut storage = [0usize; 1024]; // Aligned, 8 KiB QueryServiceConfig buffer.
+    let config = query_service_config(service, &mut storage)?;
     let actual = unsafe {
         let mut len = 0;
         while *config.lpBinaryPathName.add(len) != 0 {
@@ -238,13 +247,20 @@ pub struct State {
     pub paused: bool,
     pub running: bool,
     pub starting: bool,
-    pub startup_failed: bool,
+    pub startup_failure: Option<StartupFailure>,
     pub enabled: bool,
     pub exit_code: u32,
     pub needs_update: bool,
     pub needs_repair: bool,
     pub needs_start: bool,
     pub needs_cleanup: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupFailure {
+    Initialization,
+    Scm(u32),
+    WlanDisabled,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct BinaryStamp {
@@ -368,12 +384,17 @@ fn state_with_cache(cache: &mut CopyCache) -> Result<State> {
     let needs_start = enabled && !running && !paused && !needs_update && !needs_repair
         && (check_install_file(&data.join(UPDATE_START_PENDING))?
             || check_install_file(&dir.join(UPDATE_START_PENDING))?);
+    let mut startup_failure = startup_failure(&status);
+    if enabled && !running && !paused && !needs_repair && startup_failure.is_none() {
+        // SCM can reject a trigger at its dependency check before the service reports status.
+        startup_failure = wlan_startup_failure(&manager).ok().flatten();
+    }
     Ok(State {
         installed: true,
         paused,
         running,
         starting: status.dwCurrentState == SERVICE_START_PENDING,
-        startup_failed: startup_failed(&status),
+        startup_failure,
         enabled,
         exit_code: status.dwWin32ExitCode,
         needs_update,
@@ -383,10 +404,26 @@ fn state_with_cache(cache: &mut CopyCache) -> Result<State> {
     })
 }
 
-fn startup_failed(status: &SERVICE_STATUS) -> bool {
-    status.dwCurrentState == SERVICE_STOPPED
-        && status.dwWin32ExitCode == ERROR_SERVICE_SPECIFIC_ERROR
-        && status.dwServiceSpecificExitCode == STARTUP_FAILURE
+fn startup_failure(status: &SERVICE_STATUS) -> Option<StartupFailure> {
+    if status.dwCurrentState != SERVICE_STOPPED {
+        return None;
+    }
+    match status.dwWin32ExitCode {
+        NO_ERROR | ERROR_SERVICE_NEVER_STARTED | ERROR_GEN_FAILURE => None,
+        ERROR_SERVICE_SPECIFIC_ERROR if status.dwServiceSpecificExitCode == STARTUP_FAILURE => {
+            Some(StartupFailure::Initialization)
+        }
+        code => Some(StartupFailure::Scm(code)),
+    }
+}
+
+fn wlan_startup_failure(manager: &Sc) -> Result<Option<StartupFailure>> {
+    let Some(wlan) = manager.open_named(WLAN_SERVICE, SERVICE_QUERY_CONFIG)? else {
+        return Ok(Some(StartupFailure::Scm(ERROR_SERVICE_DEPENDENCY_DELETED)));
+    };
+    let mut storage = [0usize; 1024];
+    let config = query_service_config(&wlan, &mut storage)?;
+    Ok((config.dwStartType == SERVICE_DISABLED).then_some(StartupFailure::WlanDisabled))
 }
 
 fn query_service_status(service: &Sc) -> Result<SERVICE_STATUS> {
@@ -752,7 +789,7 @@ fn install_locked() -> Result<String> {
                 wide(command(&dir)).as_ptr(),
                 null(),
                 null_mut(),
-                w!("WlanSvc\0"),
+                WLAN_SERVICE,
                 null(),
                 null(),
             )
@@ -1409,19 +1446,25 @@ mod tests {
     }
 
     #[test]
-    fn scm_status_distinguishes_startup_failure_from_an_apply_failure() {
+    fn scm_status_distinguishes_startup_failure_from_idle_and_apply_failure() {
         let mut status = SERVICE_STATUS {
             dwCurrentState: SERVICE_STOPPED,
             dwWin32ExitCode: ERROR_SERVICE_SPECIFIC_ERROR,
             dwServiceSpecificExitCode: STARTUP_FAILURE,
             ..Default::default()
         };
-        assert!(startup_failed(&status));
+        assert_eq!(startup_failure(&status), Some(StartupFailure::Initialization));
         status.dwCurrentState = SERVICE_START_PENDING;
-        assert!(!startup_failed(&status));
+        assert_eq!(startup_failure(&status), None);
         status.dwCurrentState = SERVICE_STOPPED;
-        status.dwWin32ExitCode = ERROR_GEN_FAILURE;
-        assert!(!startup_failed(&status));
+        for code in [NO_ERROR, ERROR_SERVICE_NEVER_STARTED, ERROR_GEN_FAILURE] {
+            status.dwWin32ExitCode = code;
+            assert_eq!(startup_failure(&status), None);
+        }
+        for code in [ERROR_SERVICE_DEPENDENCY_FAIL, ERROR_SERVICE_REQUEST_TIMEOUT, ERROR_BAD_EXE_FORMAT] {
+            status.dwWin32ExitCode = code;
+            assert_eq!(startup_failure(&status), Some(StartupFailure::Scm(code)));
+        }
     }
 
     #[test]

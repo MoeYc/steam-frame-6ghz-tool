@@ -12,7 +12,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -165,10 +165,13 @@ impl Drop for Scan {
 
 pub const MAX_SCAN_HOSTS: usize = 4096;
 const SCAN_WORKERS: usize = 24;
+const REVERSE_DNS_WORKERS: usize = 24;
 const SCAN_TIMEOUT: Duration = Duration::from_secs(75);
 // Windows DNS can retry through 8 seconds and wait up to 10 seconds. Leave
-// extra time for resolver startup and the cleanup reserved by Process::wait.
-const DNS_TIMEOUT: Duration = Duration::from_secs(12);
+// that budget for the two named lookups. PTR lookups share the scan deadline
+// across potentially thousands of addresses, so each gets a shorter budget.
+const DIRECT_DNS_TIMEOUT: Duration = Duration::from_secs(12);
+const REVERSE_DNS_TIMEOUT: Duration = Duration::from_secs(2);
 const DIRECT_LIMIT: usize = 16;
 static SCAN_RUNNING: AtomicBool = AtomicBool::new(false);
 
@@ -255,7 +258,6 @@ pub(crate) fn resolver_worker(args: &[String]) -> Result<(), String> {
 }
 
 fn resolve(exe: &Path, target: &str, cancelled: impl Fn() -> bool, deadline: Instant) -> Result<Option<String>, String> {
-    let deadline = deadline.min(Instant::now() + DNS_TIMEOUT);
     if cancelled() || Instant::now() >= deadline {
         return Ok(None);
     }
@@ -273,13 +275,25 @@ fn resolve(exe: &Path, target: &str, cancelled: impl Fn() -> bool, deadline: Ins
     String::from_utf8(output.stdout).map(Some).map_err(|error| error.to_string())
 }
 
-fn ping(ip: Ipv4Addr, handle: windows_sys::Win32::Foundation::HANDLE, timeout: Duration) -> bool {
-    if timeout.is_zero() || handle.is_null() || handle == INVALID_HANDLE_VALUE { return false; }
-    let data = [0u8; 1];
-    let mut reply = [0u64; 16];
-    let count = unsafe { IcmpSendEcho(handle, u32::from(ip).to_be(), data.as_ptr().cast(), 1,
-        std::ptr::null(), reply.as_mut_ptr().cast(), (reply.len() * 8) as u32, (timeout.as_millis() as u32).max(1)) };
-    count > 0 && unsafe { (*(reply.as_ptr().cast::<ICMP_ECHO_REPLY>())).Status == 0 }
+struct Icmp(windows_sys::Win32::Foundation::HANDLE);
+
+impl Icmp {
+    fn ping(&self, ip: Ipv4Addr, timeout: Duration) -> bool {
+        if timeout.is_zero() || self.0.is_null() || self.0 == INVALID_HANDLE_VALUE { return false; }
+        let data = [0u8; 1];
+        let mut reply = [0u64; 16];
+        let count = unsafe { IcmpSendEcho(self.0, u32::from(ip).to_be(), data.as_ptr().cast(), 1,
+            std::ptr::null(), reply.as_mut_ptr().cast(), (reply.len() * 8) as u32, (timeout.as_millis() as u32).max(1)) };
+        count > 0 && unsafe { (*(reply.as_ptr().cast::<ICMP_ECHO_REPLY>())).Status == 0 }
+    }
+}
+
+impl Drop for Icmp {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            unsafe { IcmpCloseHandle(self.0); }
+        }
+    }
 }
 fn scan_addresses(nets: &[Network]) -> (Vec<Ipv4Addr>, bool) {
     // Visit each adapter's local /24 first when the full scan could exceed the cap.
@@ -307,6 +321,55 @@ fn scan_addresses(nets: &[Network]) -> (Vec<Ipv4Addr>, bool) {
     (addresses, false)
 }
 
+fn scan_candidates<P>(
+    addresses: &[Ipv4Addr],
+    progress: &AtomicU64,
+    active: impl Fn() -> bool + Sync,
+    probe_for_worker: impl Fn() -> P + Sync,
+    identify: impl Fn(Candidate) + Sync,
+) where
+    P: FnMut(Ipv4Addr) -> Option<Candidate>,
+{
+    let next = AtomicU64::new(0);
+    // Each address can enqueue at most once. The address cap bounds this queue even
+    // if every DNS worker is busy, and enqueueing never blocks address probes.
+    let (queued, pending) = mpsc::channel();
+    let pending = Mutex::new(pending);
+    let (active, probe_for_worker, next) = (&active, &probe_for_worker, &next);
+    thread::scope(|scope| {
+        for _ in 0..REVERSE_DNS_WORKERS.min(addresses.len()) {
+            scope.spawn(|| {
+                while active() {
+                    let candidate = pending.lock().unwrap_or_else(|error| error.into_inner()).recv();
+                    let Ok(candidate) = candidate else { break; };
+                    if active() {
+                        identify(candidate);
+                        progress.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+        for _ in 0..SCAN_WORKERS.min(addresses.len()) {
+            let queued = queued.clone();
+            scope.spawn(move || {
+                let mut probe = probe_for_worker();
+                while active() {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&ip) = addresses.get(index as usize) else { break; };
+                    if let Some(candidate) = probe(ip) {
+                        if queued.send(candidate).is_err() {
+                            break;
+                        }
+                    } else {
+                        progress.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+        drop(queued);
+    });
+}
+
 pub fn start_scan(nets: Vec<Network>) -> Result<Scan, String> {
     SCAN_RUNNING.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
         .map_err(|_| "上一轮扫描正在结束，请稍后重试。".to_string())?;
@@ -325,11 +388,13 @@ pub fn start_scan(nets: Vec<Network>) -> Result<Scan, String> {
     thread::Builder::new().spawn(move || {
         let deadline = Instant::now() + SCAN_TIMEOUT;
         let cancelled = || stop.load(Ordering::Relaxed) || scan_error.get().is_some();
-        let resolve_target = |target: &str| match resolve(&exe, target, cancelled, deadline) {
-            Ok(result) => result,
-            Err(error) => {
-                let _ = scan_error.set(error);
-                None
+        let resolve_target = |target: &str, budget| {
+            match resolve(&exe, target, cancelled, deadline.min(Instant::now() + budget)) {
+                Ok(result) => result,
+                Err(error) => {
+                    let _ = scan_error.set(error);
+                    None
+                }
             }
         };
         let remaining = |max: Duration| {
@@ -339,12 +404,11 @@ pub fn start_scan(nets: Vec<Network>) -> Result<Scan, String> {
                 max.min(deadline.saturating_duration_since(Instant::now()))
             }
         };
-        let next = AtomicU64::new(0);
         thread::scope(|scope| {
             scope.spawn(|| {
                 let mut known = HashSet::new();
                 for name in ["frame", "frame.local"] {
-                    if let Some(resolved) = resolve_target(name) {
+                    if let Some(resolved) = resolve_target(name, DIRECT_DNS_TIMEOUT) {
                         for ip in resolved.lines().filter_map(|line| line.parse::<Ipv4Addr>().ok()) {
                             let wait = remaining(Duration::from_millis(550));
                             if wait.is_zero() || known.len() == DIRECT_LIMIT { return; }
@@ -356,27 +420,26 @@ pub fn start_scan(nets: Vec<Network>) -> Result<Scan, String> {
                     }
                 }
             });
-            for _ in 0..SCAN_WORKERS.min(addresses.len()) {
-                scope.spawn(|| {
-                    let icmp = unsafe { IcmpCreateFile() };
-                    while !remaining(Duration::from_millis(180)).is_zero() {
-                        let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&ip) = addresses.get(index as usize) else { break; };
-                        let reachable = ping(ip, icmp, remaining(Duration::from_millis(180)));
-                        let ssh = !reachable && ssh_open_with_timeout(ip, remaining(Duration::from_millis(180)));
-                        if (reachable || ssh)
-                            && resolve_target(&ip.to_string()).is_some_and(|name| name.trim() == "frame")
-                        {
-                            let ssh_open = ssh || ssh_open_with_timeout(ip, remaining(Duration::from_millis(550)));
-                            let _ = tx.send(Candidate { ip, ssh_open });
-                        }
-                        count.fetch_add(1, Ordering::Relaxed);
+            scan_candidates(
+                &addresses,
+                &count,
+                || !cancelled() && Instant::now() < deadline,
+                || {
+                    let icmp = Icmp(unsafe { IcmpCreateFile() });
+                    move |ip| {
+                        let reachable = icmp.ping(ip, remaining(Duration::from_millis(180)));
+                        let ssh_open = !reachable && ssh_open_with_timeout(ip, remaining(Duration::from_millis(180)));
+                        (reachable || ssh_open).then_some(Candidate { ip, ssh_open })
                     }
-                    if !icmp.is_null() && icmp != INVALID_HANDLE_VALUE {
-                        unsafe { IcmpCloseHandle(icmp); }
+                },
+                |candidate| {
+                    let ip = candidate.ip;
+                    if resolve_target(&ip.to_string(), REVERSE_DNS_TIMEOUT).is_some_and(|name| name.trim() == "frame") {
+                        let ssh_open = candidate.ssh_open || ssh_open_with_timeout(ip, remaining(Duration::from_millis(550)));
+                        let _ = tx.send(Candidate { ip, ssh_open });
                     }
-                });
-            }
+                },
+            );
         });
         timeout.store(Instant::now() >= deadline, Ordering::Relaxed);
         drop(slot);
@@ -986,6 +1049,41 @@ mod tests {
     }
 
     #[test]
+    fn address_probes_continue_while_all_reverse_dns_workers_are_blocked() {
+        let addresses = (1..=(REVERSE_DNS_WORKERS + SCAN_WORKERS + 1) as u32)
+            .map(|index| Ipv4Addr::from(0xc0000200 + index))
+            .collect::<Vec<_>>();
+        let progress = AtomicU64::new(0);
+        let (probed, probe_events) = mpsc::channel();
+        let (resolving, resolve_events) = mpsc::channel();
+        let released = Mutex::new(false);
+        let release = std::sync::Condvar::new();
+        let wait = Duration::from_secs(5);
+        thread::scope(|scope| {
+            scope.spawn(|| scan_candidates(
+                &addresses,
+                &progress,
+                || true,
+                || |ip| {
+                    probed.send(ip).unwrap();
+                    Some(Candidate { ip, ssh_open: false })
+                },
+                |_| {
+                    resolving.send(()).unwrap();
+                    let _released = release.wait_while(released.lock().unwrap(), |released| !*released).unwrap();
+                },
+            ));
+            let all_resolvers_blocked = (0..REVERSE_DNS_WORKERS).all(|_| resolve_events.recv_timeout(wait).is_ok());
+            let all_addresses_probed = (0..addresses.len()).all(|_| probe_events.recv_timeout(wait).is_ok());
+            *released.lock().unwrap() = true;
+            release.notify_all();
+            assert!(all_resolvers_blocked);
+            assert!(all_addresses_probed);
+        });
+        assert_eq!(progress.load(Ordering::Relaxed), addresses.len() as u64);
+    }
+
+    #[test]
     fn scan_caps_a_large_subnet_and_prioritizes_local_addresses() {
         let local = Ipv4Addr::new(10, 42, 17, 99);
         let broad = Network { base: u32::from(Ipv4Addr::new(10, 0, 0, 0)), prefix: 8, local };
@@ -1266,7 +1364,7 @@ mod tests {
             .parse()
             .unwrap();
         let scan = start_scan(networks().unwrap()).unwrap();
-        let deadline = Instant::now() + SCAN_TIMEOUT + DNS_TIMEOUT;
+        let deadline = Instant::now() + SCAN_TIMEOUT + DIRECT_DNS_TIMEOUT;
         let found = std::iter::from_fn(|| {
             scan.results
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
