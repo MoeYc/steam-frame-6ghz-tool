@@ -163,7 +163,9 @@ impl Drop for Scan {
 pub const MAX_SCAN_HOSTS: usize = 4096;
 const SCAN_WORKERS: usize = 24;
 const SCAN_TIMEOUT: Duration = Duration::from_secs(75);
-const DNS_TIMEOUT: Duration = Duration::from_secs(2);
+// Windows DNS can retry through 8 seconds and wait up to 10 seconds. Leave
+// extra time for resolver startup and the cleanup reserved by Process::wait.
+const DNS_TIMEOUT: Duration = Duration::from_secs(12);
 const DIRECT_LIMIT: usize = 16;
 static SCAN_RUNNING: AtomicBool = AtomicBool::new(false);
 
