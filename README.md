@@ -175,15 +175,22 @@ sudo reboot
 
 在仓库根目录运行 `just build`。Windows 使用本机 MSVC 工具链，macOS 交叉编译 Windows x64。两者都生成 `dist/steam-frame-6ghz-tool-v{version}.exe`。
 
-- **Windows** 安装 just、Rust MSVC 工具链、Visual Studio C++ Build Tools、Windows SDK 和 Perl。
-- **macOS** 安装 Xcode 命令行工具、Rustup、Python 3、just 和 MinGW-w64，再安装 `cargo-xwin`。构建脚本用锁定的 GPUI 着色器和 Conan Center 的 Windows x64 OpenSSL 静态库。
+先运行 `just check-build` 检查缺少的工具。直接运行 `just build` 也会执行同样的检查。
+
+- **Windows** 安装 just、Rust 1.98 或更新的 x64 MSVC 工具链、Visual Studio C++ Build Tools、带 `rc.exe` 和 `fxc.exe` 的 Windows 10/11 SDK，以及原生 Windows Perl（例如 Strawberry Perl）。
+- **macOS** 安装 Xcode 命令行工具和 Rustup，再执行以下命令。首次构建需要联网获取 Rust 依赖、Windows SDK、固定版本的 OpenSSL 静态库和着色器编译源码。
 
 ```bash
-brew install just mingw-w64
+brew install just python mingw-w64 bison make pkgconf
 rustup toolchain install 1.98.0 --profile minimal
 cargo +1.98.0 install --locked cargo-xwin --version 0.19.2
+just check-build
 just build
 ```
+
+macOS 会从校验过的上游源码生成 GPUI 着色器。产物缓存在 `target/packaging/macos/`，每次复用前核对 SHA-256。
+
+在 Windows 上可用 `./scripts/test-ssh-handshake.ps1` 检查现代 OpenSSH 握手。它在本机回环地址启动临时 OpenSSH，验证 Curve25519、Ed25519 和主机指纹。普通打包无需运行，发布流程保留这项兼容性检查。
 
 如需在 Windows 手动运行两项只读真机测试，先构建应用并连接兼容适配器和 Steam Frame。将示例地址换成 Steam Frame 的实际 IPv4 地址。
 

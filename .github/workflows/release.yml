@@ -66,6 +66,9 @@ jobs:
             throw "Release version must match Cargo.toml ($($package.version))."
           }
 
+      - name: Check build environment
+        run: just check-build
+
       - name: Test
         run: cargo test --locked
 

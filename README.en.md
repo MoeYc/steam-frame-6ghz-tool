@@ -168,15 +168,22 @@ sudo reboot
 
 Run `just build` from the repository root. Windows builds with native MSVC, and macOS cross-compiles to Windows x64. Both produce `dist/steam-frame-6ghz-tool-v{version}.exe`.
 
-- **Windows** requires just, the Rust MSVC toolchain, Visual Studio C++ Build Tools, the Windows SDK, and Perl.
-- **macOS** requires the Xcode command line tools, Rustup, Python 3, just, MinGW-w64, and `cargo-xwin`. The build uses pinned GPUI shaders and static Windows x64 OpenSSL libraries from Conan Center.
+Run `just check-build` to check for missing tools. `just build` runs the same checks automatically.
+
+- **Windows** requires just, Rust 1.98 or newer on the x64 MSVC toolchain, Visual Studio C++ Build Tools, a Windows 10/11 SDK with `rc.exe` and `fxc.exe`, and native Windows Perl such as Strawberry Perl.
+- **macOS** requires the Xcode command line tools and Rustup. Run the commands below to prepare the other tools. The first build downloads Rust dependencies, the Windows SDK, pinned static OpenSSL libraries, and shader compiler sources.
 
 ```bash
-brew install just mingw-w64
+brew install just python mingw-w64 bison make pkgconf
 rustup toolchain install 1.98.0 --profile minimal
 cargo +1.98.0 install --locked cargo-xwin --version 0.19.2
+just check-build
 just build
 ```
+
+On macOS, the build generates GPUI shaders from verified upstream sources. The output is cached under `target/packaging/macos/` and its SHA-256 is checked before reuse.
+
+On Windows, `./scripts/test-ssh-handshake.ps1` starts a temporary loopback OpenSSH server to verify Curve25519, Ed25519, and the host fingerprint. The release workflow runs this compatibility check. Local packaging can run on its own.
 
 To run the read-only hardware smoke tests on Windows, build the app and connect a compatible adapter and Steam Frame. Replace the example IPv4 address with the Steam Frame's address.
 
