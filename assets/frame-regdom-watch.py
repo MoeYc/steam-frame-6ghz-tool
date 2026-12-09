@@ -1,11 +1,6 @@
-#!/usr/bin/env bash
+#!/usr/bin/python3
 # Managed by Steam Frame 6 GHz Tool. Do not edit in place.
-set -eu
-export PATH=/usr/bin:/bin LC_ALL=C
-umask 077
 
-# Keep one idle process. The shell is only the entry point for existing installs.
-exec /usr/bin/python3 -I -u -c '
 import datetime
 import errno
 import fcntl
@@ -342,7 +337,10 @@ class Watcher:
 
 
 def main():
-    check_only = sys.argv[2:] == ["--check-listener"]
+    check_only = sys.argv[1:] == ["--check-listener"]
+    if sys.argv[1:] and not check_only:
+        print("Usage: regdom-watch.py [--check-listener]", file=sys.stderr)
+        return 2
     watcher = None
     try:
         if sys.version_info < (3, 8):
@@ -355,7 +353,7 @@ def main():
             invocation = os.environ.get("INVOCATION_ID", "")
             if not INVOCATION_ID.fullmatch(invocation):
                 raise ValueError("systemd invocation ID is unavailable")
-            watcher = Watcher(Path(sys.argv[1]).absolute().parent, boot_id, invocation)
+            watcher = Watcher(Path(__file__).resolve().parent, boot_id, invocation)
             watcher.log("INFO", "START", f"boot={boot_id}")
         if not os.access("/usr/bin/iw", os.X_OK):
             raise FileNotFoundError("/usr/bin/iw is unavailable or not executable")
@@ -376,4 +374,3 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
-' "$0" "$@"

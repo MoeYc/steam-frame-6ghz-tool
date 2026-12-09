@@ -4,19 +4,20 @@
 import contextlib
 import errno
 import fcntl
+import importlib.util
 import io
 from pathlib import Path
-import shlex
+import sys
 import tempfile
-import types
 import unittest
 from unittest.mock import Mock, call, patch
 
 
-SCRIPT = Path(__file__).resolve().parents[1] / "assets/frame-regdom-watch.sh"
-COMMAND = shlex.split(SCRIPT.read_text().split("exec /usr/bin/python3 ", 1)[1])
-watch = types.ModuleType("frame_regdom_watch")
-exec(compile(COMMAND[COMMAND.index("-c") + 1], str(SCRIPT), "exec"), vars(watch))
+SCRIPT = Path(__file__).resolve().parents[1] / "assets/frame-regdom-watch.py"
+spec = importlib.util.spec_from_file_location("frame_regdom_watch", SCRIPT)
+watch = importlib.util.module_from_spec(spec)
+with patch.object(sys, "dont_write_bytecode", True):
+    spec.loader.exec_module(watch)
 
 BOOT = "01234567-0123-4567-89ab-0123456789ab"
 INVOCATION = "0123456789abcdef0123456789abcdef"
@@ -95,6 +96,43 @@ class FrameRegdomWatchTest(unittest.TestCase):
         self.assertIn(f"{INVOCATION} 2 READ_FAILED", stderr.getvalue())
         self.assertIn("watcher log write failed", stderr.getvalue())
         self.assertNotIn("READ_FAILED", active.read_text())
+
+    def test_log_rotation_keeps_only_four_bounded_files(self):
+        log_limit = 16
+        with patch.object(watch, "LOG_LIMIT", log_limit):
+            for index in range(6):
+                watch.append_log(self.directory, bytes([ord("0") + index]) * log_limit)
+            actual = {path.name: path.read_bytes() for path in self.logs.iterdir()}
+        self.assertEqual(actual, {
+            "watcher.log": b"5" * log_limit,
+            "watcher.log.1": b"4" * log_limit,
+            "watcher.log.2": b"3" * log_limit,
+            "watcher.log.3": b"2" * log_limit,
+        })
+
+    def test_log_and_reservation_reject_symlinks(self):
+        protected = self.directory / "outside-state"
+        protected.write_text("keep this")
+        (self.logs / "watcher.log").symlink_to(protected)
+        with self.assertRaises(ValueError):
+            watch.append_log(self.directory, b"new log line")
+
+        (self.directory / "regdom-watch.attempts").symlink_to(protected)
+        with patch.object(watch, "uptime", return_value=200), self.assertRaises(ValueError):
+            watch.reserve_attempt(self.directory, BOOT)
+        self.assertEqual(protected.read_text(), "keep this")
+
+    def test_file_preflight_subscribes_without_starting_watcher(self):
+        with patch.object(sys, "argv", [str(SCRIPT), "--check-listener"]), \
+             patch.object(watch.Path, "read_text", return_value=BOOT), \
+             patch.object(watch, "uptime"), patch.object(watch.os, "access", return_value=True), \
+             patch.object(watch.socket, "AF_NETLINK", create=True), \
+             patch.object(watch.socket, "socket") as socket, patch.object(watch, "subscribe") as subscribe, \
+             patch.object(watch, "Watcher") as watcher, patch.object(watch, "notify_ready") as notify:
+            self.assertEqual(watch.main(), 0)
+        subscribe.assert_called_once_with(socket.return_value.__enter__.return_value)
+        watcher.assert_not_called()
+        notify.assert_not_called()
 
     def test_event_burst_and_overflow_are_coalesced_before_sampling(self):
         class EndSimulation(Exception):

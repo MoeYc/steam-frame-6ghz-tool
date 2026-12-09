@@ -10,7 +10,9 @@ Type=notify
 NotifyAccess=main
 TimeoutStartSec=10s
 TimeoutStopSec=5s
-ExecStart=/usr/bin/bash /var/lib/steam-frame-6ghz-tool/regdom-watch.sh
+Environment="PATH=/usr/bin:/bin" "LC_ALL=C"
+UMask=0077
+ExecStart=/usr/bin/python3 -I -B -u /var/lib/steam-frame-6ghz-tool/regdom-watch.py
 Restart=on-failure
 RestartSec=30s
 Nice=10

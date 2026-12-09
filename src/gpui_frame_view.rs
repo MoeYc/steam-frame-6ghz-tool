@@ -291,7 +291,7 @@ impl Render for FrameView {
                     .on_change(cx.listener(|this, value, _, cx| { this.workflow.trust_new = *value; cx.notify(); }))))
                 .when(changed, |card| card.child(Self::muted("SSH 主机指纹已更改。请核对指纹和目标设备。")))
                 .child(Self::muted(if uninstall {
-                    "将停止并移除自启服务、服务备份和头显日志。US 区域设置会保留。"
+                    "将停止自启服务，清理新旧脚本、备份、限频状态和独立日志。US 区域设置会保留，系统 journal 由 SteamOS 管理。"
                 } else if action == FrameAction::Diagnose {
                     "请通过可信渠道核对指纹。继续后将读取当前状态和自启脚本日志。"
                 } else {

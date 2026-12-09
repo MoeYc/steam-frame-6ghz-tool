@@ -1,6 +1,6 @@
 //! Frame SSH operations. Config data is parsed locally and never evaluated as shell code.
 use crate::windows_process::Process;
-use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+use base64::{Engine, engine::general_purpose::{STANDARD, STANDARD_NO_PAD}};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use ssh2::{HashType, KeyboardInteractivePrompt, Prompt, Session};
@@ -37,10 +37,13 @@ const GET_CONFIG: &str = "sudo -S -p '' cat /etc/conf.d/wireless-regdom";
 const GET_REGDOM: &str = "sudo -S -p '' sh -c 'iw reg get'";
 const REGDOM_VERIFY_WINDOW: Duration = Duration::from_secs(5);
 const REGDOM_VERIFY_INTERVAL: Duration = Duration::from_millis(250);
-const WATCH_SCRIPT: &str = include_str!("../assets/frame-regdom-watch.sh");
+const WATCH_SCRIPT: &str = include_str!("../assets/frame-regdom-watch.py");
 const WATCH_UNIT: &str = include_str!("../assets/frame-regdom-watch.service");
 const WATCH_SERVICE: &str = "steam-frame-regdom-watch.service";
 const WATCH_DIR: &str = "/var/lib/steam-frame-6ghz-tool";
+const WATCH_SCRIPT_PATH: &str = "/var/lib/steam-frame-6ghz-tool/regdom-watch.py";
+const WATCH_LEGACY_SCRIPT_PATH: &str = "/var/lib/steam-frame-6ghz-tool/regdom-watch.sh";
+const WATCH_UNIT_PATH: &str = "/etc/systemd/system/steam-frame-regdom-watch.service";
 const WATCH_APPLIED: &str = "/var/lib/steam-frame-6ghz-tool/regdom-watch.applied";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 const COMMAND_OUTPUT_LIMIT: usize = 64 * 1024;
@@ -976,42 +979,32 @@ fn confirm_regdom(
     }
     Ok(())
 }
-fn watcher_paths() -> (&'static str, &'static str) {
-    ("/var/lib/steam-frame-6ghz-tool/regdom-watch.sh", "/etc/systemd/system/steam-frame-regdom-watch.service")
-}
 fn watcher_content(content: &str) -> String { content.replace("\r\n", "\n") }
 fn watcher_hash(content: &str) -> String { format!("{:x}", Sha256::digest(watcher_content(content).as_bytes())) }
 fn watcher_version() -> String {
     format!("{}:{}", watcher_hash(WATCH_SCRIPT), watcher_hash(WATCH_UNIT))
 }
 fn watcher_probe() -> String {
-    let (script, unit) = watcher_paths();
     format!(r#"set -eu
 export PATH=/usr/bin:/bin
-for cmd in cat chmod cp cut findmnt flock grep install mktemp mv rm sha256sum stat systemctl timeout tr; do
+for cmd in base64 cat chmod cp cut findmnt flock grep install mktemp mv rm rmdir sha256sum stat systemctl timeout tr; do
   if ! command -v "$cmd" >/dev/null; then
     printf 'Required command not available: %s\n' "$cmd" >&2
     exit 1
   fi
 done
-test -x /usr/bin/bash
 test -x /usr/bin/python3
 test -x /usr/bin/iw
 test "$(findmnt -T /var -n -o TARGET)" = /var
 grep -Fxq '/etc/systemd/system/*.service' /usr/lib/rauc/atomic-update-keep.conf
 grep -Fxq '/etc/systemd/system/*.wants/**' /usr/lib/rauc/atomic-update-keep.conf
 {directory_guard}
-test ! -L {script}
-test ! -L {unit}
-if test -e {script}; then
-  test -f {script}
-  tr -d '\r' < {script} | grep -Fxq '# Managed by Steam Frame 6 GHz Tool. Do not edit in place.' || {{ echo 'Existing watcher script is not managed by this program.' >&2; exit 1; }}
-fi
-if test -e {unit}; then
-  test -f {unit}
-  tr -d '\r' < {unit} | grep -Fxq '# Managed by Steam Frame 6 GHz Tool. Do not edit in place.' || {{ echo 'Existing watcher service is not managed by this program.' >&2; exit 1; }}
-fi
-if test -d {dir}/logs && test ! -L {applied} && test -f {applied} && test "$(cat {applied})" = {version} &&
+{file_guard}
+for file in {script} {legacy} {unit}; do
+  require_managed_file "$file"
+done
+if test -d {dir}/logs && test ! -e {legacy} &&
+  test ! -L {applied} && test -f {applied} && test "$(cat {applied})" = {version} &&
   test -e {script} && test -e {unit} && test "$(sha256sum {script} | cut -d ' ' -f1)" = {script_hash} &&
   test "$(sha256sum {unit} | cut -d ' ' -f1)" = {unit_hash} &&
   systemctl is-enabled --quiet {service} && systemctl is-active --quiet {service}; then
@@ -1019,45 +1012,64 @@ if test -d {dir}/logs && test ! -L {applied} && test -f {applied} && test "$(cat
 else
   printf install
 fi"#,
-        script = shell_quote(script), unit = shell_quote(unit),
+        script = shell_quote(WATCH_SCRIPT_PATH), unit = shell_quote(WATCH_UNIT_PATH),
+        legacy = shell_quote(WATCH_LEGACY_SCRIPT_PATH), file_guard = watcher_file_guard(),
         directory_guard = watcher_directory_guard(), dir = shell_quote(WATCH_DIR),
         applied = shell_quote(WATCH_APPLIED), version = shell_quote(&watcher_version()),
         script_hash = shell_quote(&watcher_hash(WATCH_SCRIPT)),
         unit_hash = shell_quote(&watcher_hash(WATCH_UNIT)), service = WATCH_SERVICE)
 }
 fn watcher_install() -> String {
-    let (script, unit) = watcher_paths();
     format!(r#"set -eu
+export PATH=/usr/bin:/bin LC_ALL=C
 # Use an existing directory so the same lock survives removal of the state directory.
 exec 9</var/lib
 flock -w 5 -x 9
 state=$(sh -c {probe})
 if test "$state" = ready; then exit 0; fi
-watch_script={script_content}
-if ! /usr/bin/bash -c "$watch_script" regdom-watch --check-listener; then
-  printf 'Cannot subscribe to regulatory events using Python 3 on this headset.\n' >&2
+tmp=
+new_dir=0
+new_logs=0
+cleanup_stage() {{
+  if test -n "$tmp"; then rm -f -- "$tmp"; fi
+  if test "$new_logs" = 1; then rmdir -- {dir}/logs || :; fi
+  if test "$new_dir" = 1; then rmdir -- {dir} || :; fi
+}}
+trap cleanup_stage EXIT
+if ! test -d {dir}; then
+  install -d -m 755 {dir}
+  new_dir=1
+fi
+if ! test -d {dir}/logs; then
+  install -d -m 700 {dir}/logs
+  new_logs=1
+fi
+tmp=$(mktemp {dir}/.regdom-watch.py.XXXXXX)
+printf '%s' {script_payload} | base64 -d > "$tmp"
+if test "$(sha256sum "$tmp" | cut -d ' ' -f1)" != {script_hash}; then
+  printf 'Watcher Python upload did not match its expected digest.\n' >&2
   exit 1
 fi
-install -d -m 755 {dir}
-install -d -m 700 {dir}/logs
-# Invalidate the previous confirmation before making any changes.
+if ! timeout -k 1s 8s /usr/bin/python3 -I -B -u "$tmp" --check-listener; then
+  printf 'Cannot start the Python regulatory event listener on this headset.\n' >&2
+  exit 1
+fi
+# Invalidate the previous confirmation only after the staged script has passed.
 rm -f -- {applied}
 if test ! -e {script} || test "$(sha256sum {script} | cut -d ' ' -f1)" != {script_hash}; then
   if test -e {script}; then
-    backup=$(mktemp /var/lib/steam-frame-6ghz-tool/regdom-watch.sh.backup.XXXXXX)
+    backup=$(mktemp {script}.backup.XXXXXX)
     cp -p -- {script} "$backup"
     printf 'Backup: %s\n' "$backup"
   fi
-  tmp=$(mktemp /var/lib/steam-frame-6ghz-tool/.regdom-watch.XXXXXX)
-  trap 'rm -f -- "$tmp"' EXIT
-  printf %s "$watch_script" > "$tmp"
-  chmod 755 "$tmp"
+  chmod 644 "$tmp"
   mv -f -- "$tmp" {script}
-  trap - EXIT
 fi
+rm -f -- "$tmp"
+trap - EXIT
 if test ! -e {unit} || test "$(sha256sum {unit} | cut -d ' ' -f1)" != {unit_hash}; then
   if test -e {unit}; then
-    backup=$(mktemp /etc/systemd/system/steam-frame-regdom-watch.service.backup.XXXXXX)
+    backup=$(mktemp {unit}.backup.XXXXXX)
     cp -p -- {unit} "$backup"
     printf 'Backup: %s\n' "$backup"
   fi
@@ -1076,18 +1088,29 @@ systemctl enable {service}
 systemctl restart {service}
 systemctl is-enabled --quiet {service}
 systemctl is-active --quiet {service}
+# Leave the old entry point available until the Python service is ready.
+if test -f {legacy}; then
+  backup=$(mktemp {legacy}.backup.XXXXXX)
+  if ! mv -f -- {legacy} "$backup"; then
+    rm -f -- "$backup"
+    exit 1
+  fi
+  printf 'Backup: %s\n' "$backup"
+fi
 # Publish the confirmation only after systemd has restarted and verified the service.
-tmp=$(mktemp /var/lib/steam-frame-6ghz-tool/.regdom-watch.applied.XXXXXX)
+tmp=$(mktemp {dir}/.regdom-watch.applied.XXXXXX)
 trap 'rm -f -- "$tmp"' EXIT
 printf '%s\n' {version} > "$tmp"
 mv -f -- "$tmp" {applied}
 trap - EXIT
 printf 'Automatic regulatory watcher installed and running.'"#,
-        script = shell_quote(script), unit = shell_quote(unit),
+        script = shell_quote(WATCH_SCRIPT_PATH), unit = shell_quote(WATCH_UNIT_PATH),
         dir = shell_quote(WATCH_DIR),
         probe = shell_quote(&watcher_probe()),
         applied = shell_quote(WATCH_APPLIED), version = shell_quote(&watcher_version()),
-        script_content = shell_quote(&watcher_content(WATCH_SCRIPT)), unit_content = shell_quote(&watcher_content(WATCH_UNIT)),
+        legacy = shell_quote(WATCH_LEGACY_SCRIPT_PATH),
+        script_payload = shell_quote(&STANDARD.encode(watcher_content(WATCH_SCRIPT))),
+        unit_content = shell_quote(&watcher_content(WATCH_UNIT)),
         script_hash = shell_quote(&watcher_hash(WATCH_SCRIPT)),
         unit_hash = shell_quote(&watcher_hash(WATCH_UNIT)), service = WATCH_SERVICE)
 }
@@ -1107,27 +1130,35 @@ if test -e "$dir"; then
 fi"#, dir = shell_quote(WATCH_DIR))
 }
 
+fn watcher_file_guard() -> &'static str {
+    r#"require_managed_file() {
+  file=$1
+  if ! test -e "$file" && ! test -L "$file"; then return 0; fi
+  if test -f "$file" && test ! -L "$file" &&
+     tr -d '\r' < "$file" | grep -Fxq '# Managed by Steam Frame 6 GHz Tool. Do not edit in place.'; then
+    return 0
+  fi
+  printf 'Refusing to modify an unmanaged file: %s\n' "$file" >&2
+  return 1
+}"#
+}
+
 fn watcher_uninstall() -> String {
-    let (script, unit) = watcher_paths();
     format!(r#"set -eu
-export LC_ALL=C
+export PATH=/usr/bin:/bin LC_ALL=C
 service={service}
 unit={unit}
 script={script}
+legacy={legacy}
 wants=/etc/systemd/system/multi-user.target.wants
 enabled=$wants/$service
 exec 9</var/lib
 flock -w 5 -x 9
 {directory_guard}
 test ! -L "$wants"
-for file in "$unit" "$script"; do
-  if test -e "$file" || test -L "$file"; then
-    if ! test -f "$file" || test -L "$file" ||
-       ! tr -d '\r' < "$file" | grep -Fxq '# Managed by Steam Frame 6 GHz Tool. Do not edit in place.'; then
-      printf 'Refusing to remove an unmanaged file: %s\n' "$file" >&2
-      exit 1
-    fi
-  fi
+{file_guard}
+for file in "$unit" "$script" "$legacy"; do
+  require_managed_file "$file"
 done
 if test -e "$enabled" || test -L "$enabled"; then
   test -L "$enabled"
@@ -1141,25 +1172,30 @@ if test -n "$fragment" && test "$fragment" != "$unit"; then
   printf 'Refusing to stop an unmanaged service: %s\n' "$fragment" >&2
   exit 1
 fi
-if test -n "$fragment" || test "$(systemctl show "$service" -p ActiveState --value)" != inactive; then
+active=$(systemctl show "$service" -p ActiveState --value)
+if test "$active" != inactive; then
   systemctl stop "$service"
 fi
+test "$(systemctl show "$service" -p ActiveState --value)" = inactive
 if test -f "$unit"; then systemctl --no-reload disable "$service"; fi
 rm -f -- "$enabled" "$unit" "$unit".backup.?????? /etc/systemd/system/.steam-frame-regdom-watch.??????
 systemctl daemon-reload
 test "$(systemctl show "$service" -p ActiveState --value)" = inactive
 test "$(systemctl show "$service" -p LoadState --value)" = not-found
 if test -d "$dir"; then
-  rm -f -- "$script" "$script".backup.?????? "$dir"/.regdom-watch.?????? \
+  rm -f -- "$script" "$script".backup.?????? "$dir"/.regdom-watch.py.?????? \
+    "$legacy" "$legacy".backup.?????? "$dir"/.regdom-watch.?????? \
     "$dir"/regdom-watch.applied "$dir"/.regdom-watch.applied.?????? \
-    "$dir"/regdom-watch.attempts "$dir"/regdom-watch.attempts.lock "$dir"/regdom-watch.attempts.tmp "$dir"/.regdom-watch.attempts.????????
+    "$dir"/regdom-watch.attempts "$dir"/regdom-watch.attempts.lock \
+    "$dir"/regdom-watch.attempts.tmp "$dir"/.regdom-watch.attempts.*
   if test -d "$dir/logs"; then
     rm -f -- "$dir"/logs/watcher.log "$dir"/logs/watcher.log.[123]
     rmdir -- "$dir/logs"
   fi
   rmdir -- "$dir"
-fi"#, service = shell_quote(WATCH_SERVICE), script = shell_quote(script),
-        unit = shell_quote(unit), directory_guard = watcher_directory_guard())
+fi"#, service = shell_quote(WATCH_SERVICE), script = shell_quote(WATCH_SCRIPT_PATH),
+        unit = shell_quote(WATCH_UNIT_PATH), legacy = shell_quote(WATCH_LEGACY_SCRIPT_PATH),
+        directory_guard = watcher_directory_guard(), file_guard = watcher_file_guard())
 }
 
 fn watcher_export() -> String {
@@ -1621,6 +1657,10 @@ mod tests {
         assert!(!watcher_content(WATCH_UNIT).contains('\r'));
         assert!(watcher_probe().contains("tr -d '\\r'"));
         let install = watcher_install();
+        let payload = STANDARD.encode(watcher_content(WATCH_SCRIPT));
+        assert!(install.contains(&shell_quote(&payload)));
+        assert!(install.contains("/usr/bin/python3 -I -B -u \"$tmp\" --check-listener"));
+        assert!(WATCH_UNIT.contains(WATCH_SCRIPT_PATH));
         assert!(!install.contains("\r"));
     }
     #[test]
