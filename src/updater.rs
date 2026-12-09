@@ -4,7 +4,7 @@ use serde::Deserialize;
 use std::time::Duration;
 
 const API: &str = "https://api.github.com/repos/toorux/steam-frame-6ghz-tool/releases?per_page=100";
-const ASSET: &str = "steam-frame-6ghz-tool.exe";
+const LEGACY_ASSET: &str = "steam-frame-6ghz-tool.exe";
 const RELEASE_TAGS: &str = "https://github.com/toorux/steam-frame-6ghz-tool/releases/tag/";
 
 #[derive(Deserialize)]
@@ -35,11 +35,15 @@ fn choose(releases: Vec<ApiRelease>, current: &Version) -> Option<Release> {
                 return None;
             }
             let version = Version::parse(release.tag_name.strip_prefix('v')?).ok()?;
-            if version <= *current || release.prerelease == version.pre.is_empty() {
+            if version <= *current || (!release.prerelease && !version.pre.is_empty()) {
                 return None;
             }
+            let versioned_asset = format!("steam-frame-6ghz-tool-{}.exe", release.tag_name);
             if release.html_url != format!("{RELEASE_TAGS}{}", release.tag_name)
-                || !release.assets.iter().any(|asset| asset.name == ASSET)
+                || !release
+                    .assets
+                    .iter()
+                    .any(|asset| asset.name == versioned_asset || asset.name == LEGACY_ASSET)
             {
                 return None;
             }
@@ -77,7 +81,9 @@ mod tests {
             prerelease,
             draft: false,
             html_url: format!("{RELEASE_TAGS}{tag}"),
-            assets: vec![ApiAsset { name: ASSET.into() }],
+            assets: vec![ApiAsset {
+                name: LEGACY_ASSET.into(),
+            }],
         }
     }
 
@@ -92,6 +98,29 @@ mod tests {
             "0.1.0"
         );
         assert!(choose(list(), &Version::parse("0.1.0").unwrap()).is_none());
+    }
+
+    #[test]
+    fn recognizes_versioned_assets_and_respects_the_github_prerelease_flag() {
+        let candidate = |asset: &str, prerelease| {
+            let mut release = release("v0.2.0", prerelease);
+            release.assets = vec![ApiAsset { name: asset.into() }];
+            release
+        };
+        let stable = Version::parse("0.1.0").unwrap();
+        let preview = Version::parse("0.1.0-preview.1").unwrap();
+        let asset = "steam-frame-6ghz-tool-v0.2.0.exe";
+
+        assert!(choose(vec![candidate(asset, false)], &stable).is_some());
+        assert!(choose(vec![candidate(asset, true)], &stable).is_none());
+        assert!(choose(vec![candidate(asset, true)], &preview).is_some());
+        assert!(
+            choose(
+                vec![candidate("steam-frame-6ghz-tool-v0.1.0.exe", false)],
+                &stable
+            )
+            .is_none()
+        );
     }
 
     #[test]

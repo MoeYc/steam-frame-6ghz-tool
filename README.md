@@ -31,7 +31,7 @@
 
 从 [Releases](https://github.com/toorux/steam-frame-6ghz-tool/releases) 下载最新程序；下载后建议放到一个单独的文件夹中，程序运行后会在运行目录下创建 `logs` 文件夹。
 
-1. 插入适配器，运行 `steam-frame-6ghz-tool.exe`，按提示允许管理员权限。
+1. 插入适配器，运行下载的 `steam-frame-6ghz-tool-v{version}.exe`，按提示允许管理员权限。
 2. 只有一个匹配设备时自动选中并查询状态；多个设备时，选择后自动查询。
 3. 如需更改适配器地区，点击“设置 US”，确认后执行一次并自动复查。
 
@@ -173,14 +173,17 @@ sudo reboot
 
 ## 构建
 
-安装 Rust MSVC 工具链、Visual Studio C++ Build Tools 和 Windows SDK 后执行：
+在仓库根目录运行 `just build`。Windows 使用本机 MSVC 工具链，macOS 交叉编译 Windows x64。两者都生成 `dist/steam-frame-6ghz-tool-v{version}.exe`。
 
-```powershell
-cargo test --locked
-cargo build --release --locked
+- **Windows** 安装 just、Rust MSVC 工具链、Visual Studio C++ Build Tools、Windows SDK 和 Perl。
+- **macOS** 安装 Xcode 命令行工具、Rustup、Python 3、just 和 MinGW-w64，再安装 `cargo-xwin`。构建脚本用锁定的 GPUI 着色器和 Conan Center 的 Windows x64 OpenSSL 静态库。
+
+```bash
+brew install just mingw-w64
+rustup toolchain install 1.98.0 --profile minimal
+cargo +1.98.0 install --locked cargo-xwin --version 0.19.2
+just build
 ```
-
-生成文件：`target/release/steam-frame-6ghz-tool.exe`。
 
 如需在 Windows 手动运行两项只读真机测试，先构建应用并连接兼容适配器和 Steam Frame。将示例地址换成 Steam Frame 的实际 IPv4 地址。
 
@@ -194,13 +197,6 @@ cargo test --locked discovers_frame_without_authentication -- --ignored --nocapt
 
 ## 发布
 
-推送与 `Cargo.toml` 版本一致的标签后，GitHub Actions 会自动测试、构建并发布 Release，附带 Windows x64 程序和 SHA256 校验文件。
+运行 `just up-version major`、`just up-version minor` 或 `just up-version patch`，同步更新 `Cargo.toml` 和 `Cargo.lock`。版本提升脚本需要 Python 3，在 Windows 上通过 Git Bash 运行。
 
-将以下命令中的 `X.Y.Z` 换成 `Cargo.toml` 中的当前版本（包括预览版后缀）：
-
-```powershell
-git tag vX.Y.Z
-git push origin vX.Y.Z
-```
-
-也可在 Actions → Build and release → Run workflow 中选择 `main`，填写已有标签手动发布。构建使用该标签的代码。
+提交版本后，在 **Actions → Build and release → Run workflow** 选择要发布的分支，填写与代码一致的 `x.y.z` 版本，按需勾选 `prerelease`。流程会校验版本、测试并构建，然后以 `v{version}` 为标题发布带版本号的 EXE。

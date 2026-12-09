@@ -30,7 +30,7 @@
 
 Download the latest program from [Releases](https://github.com/toorux/steam-frame-6ghz-tool/releases). We recommend keeping it in a dedicated folder; when run, the program creates a `logs` folder alongside itself.
 
-1. Plug in the adapter, run `steam-frame-6ghz-tool.exe`, and approve the administrator prompt.
+1. Plug in the adapter, run the downloaded `steam-frame-6ghz-tool-v{version}.exe`, and approve the administrator prompt.
 2. If one matching adapter is found, it is selected and queried automatically. If several are found, select one to query it.
 3. To change the adapter region, click **Set US** and confirm. The tool sends one request and verifies the result.
 
@@ -166,14 +166,17 @@ sudo reboot
 
 ## Build
 
-Install the Rust MSVC toolchain, Visual Studio C++ Build Tools, and the Windows SDK, then run:
+Run `just build` from the repository root. Windows builds with native MSVC, and macOS cross-compiles to Windows x64. Both produce `dist/steam-frame-6ghz-tool-v{version}.exe`.
 
-```powershell
-cargo test --locked
-cargo build --release --locked
+- **Windows** requires just, the Rust MSVC toolchain, Visual Studio C++ Build Tools, the Windows SDK, and Perl.
+- **macOS** requires the Xcode command line tools, Rustup, Python 3, just, MinGW-w64, and `cargo-xwin`. The build uses pinned GPUI shaders and static Windows x64 OpenSSL libraries from Conan Center.
+
+```bash
+brew install just mingw-w64
+rustup toolchain install 1.98.0 --profile minimal
+cargo +1.98.0 install --locked cargo-xwin --version 0.19.2
+just build
 ```
-
-The output is `target/release/steam-frame-6ghz-tool.exe`.
 
 To run the read-only hardware smoke tests on Windows, build the app and connect a compatible adapter and Steam Frame. Replace the example IPv4 address with the Steam Frame's address.
 
@@ -187,13 +190,6 @@ cargo test --locked discovers_frame_without_authentication -- --ignored --nocapt
 
 ## Release
 
-Pushing a tag that matches the version in `Cargo.toml` makes GitHub Actions test, build, and publish a Release with a Windows x64 EXE and SHA256 checksum file.
+Use `just up-version major`, `just up-version minor`, or `just up-version patch` to update both `Cargo.toml` and `Cargo.lock`. The version script requires Python 3. On Windows it runs through Git Bash.
 
-Replace `X.Y.Z` with the current `Cargo.toml` version, including any preview suffix:
-
-```powershell
-git tag vX.Y.Z
-git push origin vX.Y.Z
-```
-
-You can also choose `main` in **Actions → Build and release → Run workflow** and supply an existing tag. The workflow builds the code at that tag.
+After committing the version, select the branch to release in **Actions → Build and release → Run workflow**. Enter the matching `x.y.z` version and select `prerelease` if needed. The workflow validates the version, tests and builds the app, then publishes the versioned EXE under the title `v{version}`.
