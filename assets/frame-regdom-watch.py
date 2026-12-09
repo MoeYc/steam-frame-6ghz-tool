@@ -30,6 +30,7 @@ GENL_ID_CTRL = 0x10
 HEADER = struct.Struct("=IHHII")
 ATTR = struct.Struct("=HH")
 COUNTRY = re.compile(r"country ([A-Z0-9]{2}):")
+PHY_NAME = re.compile(r"phy#[0-9]+")
 BOOT_ID = re.compile(r"[0-9a-f-]{36}")
 INVOCATION_ID = re.compile(r"[0-9a-f]{32}")
 
@@ -100,17 +101,33 @@ def iw(*args):
 
 
 def regions():
-    found = {}
+    global_region = None
+    phys = {}
     section = ""
     for line in iw("get").splitlines():
-        if line == "global" or line.startswith("phy#"):
-            section = line.split()[0]
-        match = COUNTRY.match(line.lstrip())
-        if match and section in ("global", "phy#0"):
-            found[section] = match[1]
-    if len(found) != 2:
-        raise ValueError("missing global or phy#0 country")
-    return found["global"], found["phy#0"]
+        line = line.strip()
+        if line == "global":
+            section = line
+        elif line.startswith("phy#"):
+            section, *flags = line.split()
+            if PHY_NAME.fullmatch(section):
+                phys[section] = ("(self-managed)" in flags, None)
+        elif match := COUNTRY.match(line):
+            if section == "global":
+                global_region = match[1]
+            elif section in phys:
+                phys[section] = (phys[section][0], match[1])
+    # Keep the same selection rule as the desktop reader. Select by header
+    # before checking the country so an incomplete PHY can't hide ambiguity.
+    self_managed = [name for name, (managed, _) in phys.items() if managed]
+    candidates = self_managed or list(phys)
+    if len(candidates) != 1:
+        raise ValueError("missing or ambiguous regulatory PHY")
+    phy = candidates[0]
+    phy_region = phys[phy][1]
+    if global_region is None or phy_region is None:
+        raise ValueError(f"missing global or {phy} country")
+    return global_region, phy, phy_region
 
 
 def regular_file(path):
@@ -241,7 +258,7 @@ class Watcher:
 
     def check(self, periodic):
         try:
-            global_region, phy_region = regions()
+            global_region, phy, phy_region = regions()
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             self.report("WARN", "READ_FAILED", str(error), periodic or self.readback)
             self.readback = False
@@ -249,7 +266,7 @@ class Watcher:
             self.read_delay = min(delay * 2, MAX_READ_RETRY)
             return delay, True
         self.read_delay = CHECK_INTERVAL
-        detail = f"global={global_region} phy#0={phy_region}"
+        detail = f"global={global_region} {phy}={phy_region}"
         if (global_region, phy_region) == ("US", "US"):
             self.report("INFO", "REPAIRED" if self.readback else "VERIFIED", detail, periodic)
             self.readback = False

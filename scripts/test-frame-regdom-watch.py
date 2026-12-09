@@ -32,27 +32,48 @@ class FrameRegdomWatchTest(unittest.TestCase):
         self.logs.mkdir()
         self.watcher = watch.Watcher(self.directory, BOOT, INVOCATION)
 
-    def test_periodic_drift_is_repaired_and_verified(self):
-        with patch.object(watch, "regions", side_effect=[("CN", "US"), ("US", "US")]), \
-             patch.object(watch, "uptime", return_value=10), patch.object(watch, "iw") as iw:
+    def test_periodic_drift_is_repaired_after_phy_reregistration(self):
+        with patch.object(watch, "iw", side_effect=[
+            "global\ncountry US:\nphy#0 (self-managed)\ncountry US:",
+            "global\ncountry US:\nphy#1 (self-managed)\ncountry CN:",
+            "",
+            "global\ncountry US:\nphy#1 (self-managed)\ncountry US:",
+        ]) as iw, patch.object(watch, "uptime", return_value=10):
+            self.assertEqual(self.watcher.check(True), (float("inf"), False))
             self.assertEqual(self.watcher.check(True), (5, False))
             self.assertEqual(self.watcher.check(False), (float("inf"), False))
-        iw.assert_called_once_with("set", "US")
+        self.assertEqual(iw.call_args_list, [call("get"), call("get"), call("set", "US"), call("get")])
         history = (self.logs / "watcher.log").read_text()
-        self.assertIn(f"{INVOCATION} 1 REQUEST_US global=CN phy#0=US", history)
-        self.assertIn(f"{INVOCATION} 2 REPAIRED global=US phy#0=US", history)
+        self.assertIn(f"{INVOCATION} 2 REQUEST_US global=US phy#1=CN", history)
+        self.assertIn(f"{INVOCATION} 3 REPAIRED global=US phy#1=US", history)
 
     def test_read_failures_back_off_and_recover_without_writes(self):
-        with patch.object(watch, "regions", side_effect=ValueError("missing phy#0")), \
-             patch.object(watch, "iw") as iw:
+        with patch.object(watch, "iw", return_value="global\ncountry US:") as iw:
             retries = [self.watcher.check(False) for _ in range(7)]
         self.assertEqual(retries, [(delay, True) for delay in (5, 10, 20, 40, 60, 60, 60)])
-        iw.assert_not_called()
+        self.assertEqual(iw.call_args_list, [call("get")] * 7)
         history = (self.logs / "watcher.log").read_text()
         self.assertEqual(history.count("READ_FAILED"), 1)
-        with patch.object(watch, "regions", return_value=("US", "US")):
+        with patch.object(watch, "iw", return_value="global\ncountry US:\nphy#12\ncountry US:"):
             self.assertEqual(self.watcher.check(False), (float("inf"), False))
-        self.assertIn("VERIFIED global=US phy#0=US", (self.logs / "watcher.log").read_text())
+        self.assertIn("VERIFIED global=US phy#12=US", (self.logs / "watcher.log").read_text())
+
+    def test_regions_selects_the_current_phy_by_header(self):
+        for phys, selected in [
+            ("phy#12\ncountry US:", ("phy#12", "US")),
+            ("phy#0\ncountry CN:\nphy#12 (self-managed)\ncountry US:", ("phy#12", "US")),
+            ("phy#12 (self-managed)\ncountry CN:\nphy#0\ncountry US:", ("phy#12", "CN")),
+            ("phy#0\ncountry US:\nphy#12\ncountry US:", None),
+            ("phy#0 (self-managed)\ncountry US:\nphy#12 (self-managed)", None),
+            ("phy#0\ncountry US:\nphy#12 (self-managed)", None),
+            ("phy#abc\ncountry US:", None),
+        ]:
+            with self.subTest(phys=phys), patch.object(watch, "iw", return_value=f"global\ncountry US:\n{phys}"):
+                if selected is None:
+                    with self.assertRaises(ValueError):
+                        watch.regions()
+                else:
+                    self.assertEqual(watch.regions(), ("US", *selected))
 
     def test_reservations_survive_restart_and_use_boot_clock(self):
         with patch.object(watch, "uptime") as elapsed, patch.object(watch.time, "time") as wall:
@@ -72,7 +93,7 @@ class FrameRegdomWatchTest(unittest.TestCase):
             self.assertEqual(watch.reserve_attempt(self.directory, BOOT), 3580)
         self.assertIn(f"10000 {BOOT} 180", state.read_text())
         state.write_text("damaged\n")
-        with patch.object(watch, "regions", return_value=("00", "US")), \
+        with patch.object(watch, "regions", return_value=("00", "phy#1", "US")), \
              patch.object(watch, "uptime", return_value=200), patch.object(watch, "iw") as iw:
             self.assertEqual(self.watcher.check(False), (60, False))
         iw.assert_not_called()
@@ -128,7 +149,7 @@ class FrameRegdomWatchTest(unittest.TestCase):
              patch.object(watch, "uptime"), patch.object(watch.os, "access", return_value=True), \
              patch.object(watch.socket, "AF_NETLINK", create=True), \
              patch.object(watch.socket, "socket") as socket, patch.object(watch, "subscribe") as subscribe, \
-             patch.object(watch, "iw", return_value="global\ncountry 00:\nphy#0\ncountry 00:\n") as iw, \
+             patch.object(watch, "iw", return_value="global\ncountry 00:\nphy#12 (self-managed)\ncountry 00:\n") as iw, \
              patch.object(watch, "Watcher") as watcher, patch.object(watch, "notify_ready") as notify:
             self.assertEqual(watch.main(), 0)
         subscribe.assert_called_once_with(socket.return_value.__enter__.return_value)

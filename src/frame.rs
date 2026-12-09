@@ -637,7 +637,8 @@ exit "$reg_exit""#);
     let sub = property("SubState");
     let enabled = property("UnitFileState");
     let invocation = property("InvocationID");
-    let (global, phy0) = if exit == 0 { regdom_regions(regdom) } else { (None, None) };
+    let (global, phy) = if exit == 0 { regdom_regions(regdom) } else { (None, None) };
+    let (phy_name, phy_region) = phy.map_or(("PHY", None), |(name, region)| (name, Some(region)));
     let verdict = if !unit_ok {
         "未能确认自启服务状态。".into()
     } else if load == "not-found" {
@@ -649,17 +650,17 @@ exit "$reg_exit""#);
     } else if invocation_after.trim() != invocation {
         "读取期间无法确认服务实例一致，请刷新头显诊断。".into()
     } else {
-        watcher_verdict(global, phy0, watcher_evidence(&history, invocation))
+        watcher_verdict(global, phy_region, watcher_evidence(&history, invocation))
     };
     if unit_ok && load == "loaded" && enabled != "enabled" {
         notes.push("服务开机启用状态未确认，详见开机配置。".into());
     }
-    if global.is_none() || phy0.is_none() {
+    if global.is_none() || phy_region.is_none() {
         notes.push("未能完整读取当前区域。".into());
     }
     let status = credentials.redact(format!(
-        "{verdict}\n自启状态 {load} / {active} / {sub} · 开机配置 {enabled} · 最近退出结果 {}\n区域 global={}，phy#0={}",
-        property("Result"), global.unwrap_or("未知"), phy0.unwrap_or("未知")));
+        "{verdict}\n自启状态 {load} / {active} / {sub} · 开机配置 {enabled} · 最近退出结果 {}\n区域 global={}，{phy_name}={}",
+        property("Result"), global.unwrap_or("未知"), phy_region.unwrap_or("未知")));
     Ok(WatcherDiagnosis { status, history: credentials.redact(history), notes })
 }
 
@@ -681,7 +682,9 @@ fn watcher_evidence<'a>(history: &'a str, invocation: &str) -> Option<(&'a str, 
         let (event, detail) = record.split_once(' ')?;
         if matches!(event, "VERIFIED" | "REPAIRED") {
             let mut fields = detail.split_whitespace();
-            if fields.next() != Some("global=US") || fields.next() != Some("phy#0=US") {
+            if fields.next() != Some("global=US") || !fields.next().is_some_and(|field| {
+                field.strip_suffix("=US").is_some_and(is_phy_name)
+            }) {
                 return None;
             }
         }
@@ -689,14 +692,14 @@ fn watcher_evidence<'a>(history: &'a str, invocation: &str) -> Option<(&'a str, 
     }).max_by_key(|(sequence, _, _)| *sequence).map(|(_, event, stamp)| (event, stamp))
 }
 
-fn watcher_verdict(global: Option<&str>, phy0: Option<&str>, evidence: Option<(&str, &str)>) -> String {
-    match (global, phy0, evidence) {
+fn watcher_verdict(global: Option<&str>, phy_region: Option<&str>, evidence: Option<(&str, &str)>) -> String {
+    match (global, phy_region, evidence) {
         (Some("US"), Some("US"), Some(("REPAIRED", stamp))) =>
             format!("本次自启服务已修复并回读 US（{stamp}），当前区域仍为 US。"),
         (Some("US"), Some("US"), Some(("VERIFIED", stamp))) =>
             format!("本次自启服务已回读确认 US（{stamp}），当前区域仍为 US。"),
         (Some("US"), Some("US"), _) => "当前区域为 US，本次自启服务的成功回读尚无可用证据。".into(),
-        (Some(_), Some(_), _) => "当前全局区域与 phy#0 尚未同时设为 US。".into(),
+        (Some(_), Some(_), _) => "当前全局区域与无线设备区域尚未同时设为 US。".into(),
         _ => "当前区域读取不完整，无法确认自启服务的运行结果。".into(),
     }
 }
@@ -948,23 +951,48 @@ mv -f -- "$tmp" "$p"
 trap - EXIT"#, after=shell_quote(after))
 }
 fn reg_is_us(output: &str) -> bool {
-    regdom_regions(output) == (Some("US"), Some("US"))
+    matches!(regdom_regions(output), (Some("US"), Some((_, "US"))))
 }
 
-fn regdom_regions(output: &str) -> (Option<&str>, Option<&str>) {
+fn is_phy_name(name: &str) -> bool {
+    name.strip_prefix("phy#").is_some_and(|number| {
+        !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+fn regdom_regions(output: &str) -> (Option<&str>, Option<(&str, &str)>) {
     let mut section = "";
     let mut global = None;
-    let mut phy0 = None;
-    for line in output.lines() {
-        if line == "global" || line.starts_with("phy#") {
-            section = line.split_whitespace().next().unwrap_or(line);
-        }
-        if let Some((country, _)) = line.trim_start().strip_prefix("country ").and_then(|s| s.split_once(':')) {
-            if section == "global" { global = Some(country); }
-            if section == "phy#0" { phy0 = Some(country); }
+    let mut phys = BTreeMap::new();
+    for line in output.lines().map(str::trim) {
+        if line == "global" {
+            section = line;
+        } else if line.starts_with("phy#") {
+            let mut fields = line.split_whitespace();
+            section = fields.next().unwrap_or_default();
+            if is_phy_name(section) {
+                phys.insert(section, (fields.any(|field| field == "(self-managed)"), None));
+            }
+        } else if let Some((country, _)) = line.strip_prefix("country ").and_then(|s| s.split_once(':'))
+            && country.len() == 2
+            && country.bytes().all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+        {
+            if section == "global" {
+                global = Some(country);
+            } else if let Some((_, region)) = phys.get_mut(section) {
+                *region = Some(country);
+            }
         }
     }
-    (global, phy0)
+    // Match the watcher: prefer a single self-managed PHY, or a single
+    // reported PHY when there is no self-managed one.
+    let has_self_managed = phys.values().any(|&(managed, _)| managed);
+    let mut candidates = phys.into_iter().filter(|(_, (managed, _))| !has_self_managed || *managed);
+    let phy = match (candidates.next(), candidates.next()) {
+        (Some((name, (_, Some(region)))), None) => Some((name, region)),
+        _ => None,
+    };
+    (global, phy)
 }
 fn confirm_regdom(
     run: &mut impl FnMut(&str) -> Result<String, String>,
@@ -974,7 +1002,7 @@ fn confirm_regdom(
     while !reg_is_us(&run(GET_REGDOM)?) {
         thread::sleep(REGDOM_VERIFY_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
         if Instant::now() >= deadline {
-            return Err("配置已写入，但在复查时限内未确认全局及 phy#0 都为 US".into());
+            return Err("配置已写入，但在复查时限内未确认全局及无线设备区域均为 US".into());
         }
     }
     Ok(())
@@ -1023,14 +1051,10 @@ fi"#,
         script_hash = shell_quote(&watcher_hash(WATCH_SCRIPT)),
         unit_hash = shell_quote(&watcher_hash(WATCH_UNIT)), service = WATCH_SERVICE)
 }
-fn watcher_install() -> String {
+fn watcher_preflight() -> String {
     format!(r#"set -eu
 export PATH=/usr/bin:/bin LC_ALL=C
-# Use an existing directory so the same lock survives removal of the state directory.
-exec 9</var/lib
-flock -w 5 -x 9
 state=$(sh -c {probe})
-if test "$state" = ready; then exit 0; fi
 if ! manager_version=$(timeout -k 1s 3s systemctl show --no-pager -p Version --value); then
   printf 'Cannot query the systemd service manager.\n' >&2
   exit 1
@@ -1053,7 +1077,21 @@ if ! printf '%s' "$payload" | base64 -d | timeout -k 1s 8s /usr/bin/python3 -I -
   printf 'The SteamOS environment did not pass the watcher preflight.\n' >&2
   exit 1
 fi
+printf '%s' "$state""#,
+        probe = shell_quote(&watcher_probe()),
+        script_payload = shell_quote(&STANDARD.encode(watcher_content(WATCH_SCRIPT))),
+        script_hash = shell_quote(&watcher_hash(WATCH_SCRIPT)))
+}
+fn watcher_install() -> String {
+    format!(r#"set -eu
+export PATH=/usr/bin:/bin LC_ALL=C
+# Use an existing directory so the same lock survives removal of the state directory.
+exec 9</var/lib
+flock -w 5 -x 9
+state=$(sh -c {probe})
+if test "$state" = ready; then exit 0; fi
 
+payload={script_payload}
 tmp=
 new_dir=0
 new_logs=0
@@ -1259,8 +1297,17 @@ fn watcher_command(session: &Session, credentials: &Credentials, script: &str, l
     }
     Ok(output)
 }
-fn ensure_watcher(run: &mut impl FnMut(&str) -> Result<String, String>, changed: &mut bool) -> Result<(), String> {
-    let state = run(&format!("sudo -S -p '' sh -c {}", shell_quote(&watcher_probe())))?;
+fn setup(run: &mut impl FnMut(&str) -> Result<String, String>, changed: &mut bool, abnormal: &mut bool) -> Result<(), String> {
+    let mut state = run(&format!("sudo -S -p '' sh -c {}", shell_quote(&watcher_preflight())))?;
+    if !matches!(state.as_str(), "ready" | "install") {
+        return Err("自动维护状态无法确认；未安装。".into());
+    }
+    apply_settings(run, changed, abnormal)?;
+    // The installer probes again under its lock. Recheck here when setup
+    // might otherwise skip installation based on the earlier state.
+    if state == "ready" {
+        state = run(&format!("sudo -S -p '' sh -c {}", shell_quote(&watcher_probe())))?;
+    }
     match state.as_str() {
         "ready" => Ok(()),
         "install" => {
@@ -1324,8 +1371,7 @@ pub fn execute(ip: Ipv4Addr, expected: &str, previous: Option<&str>, credentials
             if status != 0 { return Err(format!("远端命令失败，请查看日志 (exit {status})")); }
             Ok(output)
         };
-        apply_settings(&mut run, &mut changed, &mut abnormal)?;
-        ensure_watcher(&mut run, &mut changed)
+        setup(&mut run, &mut changed, &mut abnormal)
     })();
     let status = match &result {
         Ok(()) if !changed => SetupResult::AlreadySet,
@@ -1460,6 +1506,21 @@ mod tests {
         ));
     }
     #[test]
+    fn regdom_selects_the_current_phy_by_header() {
+        for (phys, selected) in [
+            ("phy#12\ncountry US:", Some(("phy#12", "US"))),
+            ("phy#0\ncountry CN:\nphy#12 (self-managed)\ncountry US:", Some(("phy#12", "US"))),
+            ("phy#12 (self-managed)\ncountry CN:\nphy#0\ncountry US:", Some(("phy#12", "CN"))),
+            ("phy#0\ncountry US:\nphy#12\ncountry US:", None),
+            ("phy#0 (self-managed)\ncountry US:\nphy#12 (self-managed)", None),
+            ("phy#0\ncountry US:\nphy#12 (self-managed)", None),
+            ("phy#abc\ncountry US:", None),
+        ] {
+            let output = format!("global\ncountry US:\n{phys}");
+            assert_eq!(regdom_regions(&output), (Some("US"), selected));
+        }
+    }
+    #[test]
     fn config_plans_preserve_comments_and_reject_ambiguity() {
         for value in [None, Some(""), Some(" \n")] {
             let plan = config_plan(value).unwrap();
@@ -1541,31 +1602,34 @@ mod tests {
         assert!(changed);
     }
     #[test]
-    fn setup_waits_for_phy0_before_installing_watcher() {
+    fn setup_checks_watcher_before_writes_and_waits_for_the_current_phy() {
         let mut changed = false;
         let mut abnormal = false;
         let mut writes = 0;
         let mut sets = 0;
         let mut polls = 0;
         let mut installs = 0;
+        let mut preflights = 0;
         let mut run = |code: &str| {
             Ok(match code {
                 GET_CONFIG => "WIRELESS_REGDOM=\"US\"\n",
                 "sudo -S -p '' sh -c 'iw reg set US'" => {
+                    assert_eq!(preflights, 1);
                     sets += 1;
                     ""
                 }
                 GET_REGDOM => {
                     polls += 1;
                     if polls == 1 {
-                        "global\ncountry US:\nphy#0\ncountry CN:"
+                        "global\ncountry US:\nphy#1 (self-managed)\ncountry CN:"
                     } else {
-                        "global\ncountry US:\nphy#0\ncountry US:"
+                        "global\ncountry US:\nphy#12 (self-managed)\ncountry US:"
                     }
                 }
                 // An absent config takes the path that writes it before checking the live state.
                 _ if code.contains("printf present") => "absent",
                 _ if code.contains("p=/etc/conf.d/wireless-regdom") => {
+                    assert_eq!(preflights, 1);
                     writes += 1;
                     ""
                 }
@@ -1574,13 +1638,31 @@ mod tests {
                     installs += 1;
                     ""
                 }
-                _ if code.contains("steam-frame-regdom-watch.service") => "install",
+                _ if code.contains("--check-listener") => {
+                    assert_eq!((sets, writes, polls, installs), (0, 0, 0, 0));
+                    preflights += 1;
+                    "install"
+                }
                 _ => "",
             }.into())
         };
-        apply_settings(&mut run, &mut changed, &mut abnormal).unwrap();
-        ensure_watcher(&mut run, &mut changed).unwrap();
+        setup(&mut run, &mut changed, &mut abnormal).unwrap();
         assert_eq!((sets, writes, polls, installs), (1, 1, 2, 1));
+    }
+
+    #[test]
+    fn setup_stops_on_watcher_preflight_failure_before_any_write() {
+        let mut changed = false;
+        let mut abnormal = false;
+        let mut calls = 0;
+        let error = setup(&mut |code| {
+            assert!(code.contains("--check-listener"));
+            calls += 1;
+            Err("incompatible SteamOS environment".into())
+        }, &mut changed, &mut abnormal).unwrap_err();
+        assert_eq!(calls, 1);
+        assert_eq!(error, "incompatible SteamOS environment");
+        assert!(!changed && !abnormal);
     }
 
     #[test]
@@ -1597,26 +1679,28 @@ mod tests {
 
     #[test]
     fn automatic_watcher_is_idempotent_and_reports_install_failures() {
-        let mut changed = false;
-        let mut calls = 0;
-        ensure_watcher(&mut |code| {
-            calls += 1;
-            assert!(code.contains("steam-frame-regdom-watch.service"));
-            Ok("ready".into())
-        }, &mut changed).unwrap();
-        assert_eq!(calls, 1);
-        assert!(!changed);
-
-        ensure_watcher(&mut |code| {
-            calls += 1;
-            if code.contains("systemctl restart") { Err("install failed".into()) }
-            else { Ok("install".into()) }
-        }, &mut changed).unwrap_err();
-        assert_eq!(calls, 3);
-        assert!(changed);
+        for (state, final_state) in [("ready", "ready"), ("ready", "install"), ("install", "install")] {
+            let mut changed = false;
+            let mut abnormal = false;
+            let result = setup(&mut |code| {
+                match code {
+                    GET_CONFIG => Ok("WIRELESS_REGDOM=\"US\"\n".into()),
+                    GET_REGDOM => Ok("global\ncountry US:\nphy#1\ncountry US:".into()),
+                    "sudo -S -p '' true" => Ok(String::new()),
+                    _ if code.contains(PREFLIGHT) => Ok(String::new()),
+                    _ if code.contains("printf present") => Ok("present".into()),
+                    _ if code.contains("--check-listener") => Ok(state.into()),
+                    _ if code.contains("systemctl restart") => Err("install failed".into()),
+                    _ if code.contains("systemctl is-active --quiet") => Ok(final_state.into()),
+                    _ => panic!("unexpected setup command: {code}"),
+                }
+            }, &mut changed, &mut abnormal);
+            assert_eq!(result, if final_state == "ready" { Ok(()) } else { Err("install failed".into()) });
+            assert_eq!(changed, final_state == "install");
+        }
         assert!(watcher_probe().contains("/etc/systemd/system/*.service"));
         assert!(watcher_probe().contains("findmnt flock"));
-        assert!(watcher_install().contains("--check-listener"));
+        assert!(watcher_preflight().contains("--check-listener"));
         assert!(watcher_install().contains("systemctl is-active --quiet"));
         assert!(WATCH_UNIT.contains("Type=notify"));
         assert!(WATCH_SCRIPT.contains("notify_ready()"));
@@ -1634,12 +1718,14 @@ mod tests {
              2026-12-09T23:59:00Z [WARN] watcher-v2 {current} 4 READ_FAILED timed out\n\
              2026-12-10T00:00:02Z [INFO] watcher-v2 {current} 2 READY listening\n"
         );
+        assert_eq!(watcher_evidence(history.lines().next().unwrap(), current), Some(("VERIFIED", "2026-12-10T00:00:10Z")));
         let evidence = watcher_evidence(&history, current);
         assert_eq!(evidence, Some(("READ_FAILED", "2026-12-09T23:59:00Z")));
         assert!(watcher_verdict(Some("US"), Some("US"), evidence).contains("尚无可用证据"));
         assert_eq!(watcher_evidence(&history, "00000000000000000000000000000000"), None);
 
-        let recovered = format!("{history}2026-12-10T00:00:21Z [INFO] watcher-v2 {current} 6 REPAIRED global=US phy#0=US");
+        let recovered = format!("{history}2026-12-10T00:00:21Z [INFO] watcher-v2 {current} 6 REPAIRED global=US phy#12=US\n\
+            2026-12-10T00:00:22Z [INFO] watcher-v2 {current} 7 VERIFIED global=US phy#bad=US");
         let evidence = watcher_evidence(&recovered, current);
         assert!(watcher_verdict(Some("US"), Some("US"), evidence).contains("已修复"));
         assert!(watcher_verdict(Some("US"), Some("CN"), evidence).contains("尚未同时"));
@@ -1679,12 +1765,15 @@ mod tests {
         assert!(!watcher_content(WATCH_SCRIPT).contains('\r'));
         assert!(!watcher_content(WATCH_UNIT).contains('\r'));
         assert!(watcher_probe().contains("tr -d '\\r'"));
+        let preflight = watcher_preflight();
         let install = watcher_install();
         let payload = STANDARD.encode(watcher_content(WATCH_SCRIPT));
+        assert!(preflight.contains(&shell_quote(&payload)));
         assert!(install.contains(&shell_quote(&payload)));
-        let check = install.find("/usr/bin/python3 -I -B -u - --check-listener").unwrap();
-        assert!(check < install.find("install -d -m 755").unwrap());
-        assert!(check < install.find("systemctl restart").unwrap());
+        let check = preflight.find("/usr/bin/python3 -I -B -u - --check-listener").unwrap();
+        assert!(preflight.find("Watcher Python payload did not match").unwrap() < check);
+        assert!(!preflight.contains("install -d -m 755"));
+        assert!(!preflight.contains("systemctl restart"));
         assert!(WATCH_UNIT.contains(WATCH_SCRIPT_PATH));
         assert!(!install.contains("\r"));
     }
