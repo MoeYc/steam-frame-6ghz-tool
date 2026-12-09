@@ -117,24 +117,38 @@ pub struct LogView {
 }
 
 impl LogView {
-    fn read(directory: crate::protocol::Result<PathBuf>, family: &str) -> Self {
+    fn read(directories: &logs::GuiDirectories, family: &str) -> Self {
         let mut view = Self::default();
-        match directory {
-            Ok(dir) => {
-                view.scan(&dir, family);
-                if dir.is_dir() { view.directory = Some(dir); }
+        for dir in &directories.legacy {
+            if view.scan(dir, family) {
+                view.legacy_directories.push(dir.clone());
             }
-            Err(error) => view.history.notes.push(error),
+        }
+        match &directories.active {
+            Ok(dir) => {
+                view.scan(dir, family);
+                if dir.is_dir() { view.directory = Some(dir.clone()); }
+            }
+            Err(error) => view.history.notes.push(error.clone()),
         }
         view
     }
 
     fn scan(&mut self, dir: &std::path::Path, family: &str) -> bool {
         let mut found = false;
-        match logs::scan_history(dir, family, |text| {
+        // Each snapshot already includes the retained remote history. Prefer the
+        // current directory's latest snapshot over matching copies in older folders.
+        let mut snapshot = History::default();
+        let history = if family == "watcher" { &mut snapshot } else { &mut self.history };
+        let result = logs::scan_history(dir, family, |text| {
             found = true;
-            self.history.add_lines(text, matches!(family, "program" | "headset"));
-        }) {
+            history.add_lines(text, matches!(family, "program" | "headset"));
+        });
+        if family == "watcher" && found {
+            snapshot.notes = std::mem::take(&mut self.history.notes);
+            self.history = snapshot;
+        }
+        match result {
             Ok(notes) => self.history.notes.extend(notes),
             Err(error) => self.history.notes.push(error),
         }
@@ -170,8 +184,13 @@ impl LogView {
     }
 
     fn fallback(&mut self, recent: &RecentLines) {
-        if self.history.raw.is_empty() && !recent.is_empty() {
-            self.history.notes.push("当前显示本次运行的内存日志。".into());
+        if (self.history.raw.is_empty() || self.directory.is_none()) && !recent.is_empty() {
+            let note = if self.history.raw.is_empty() {
+                "当前显示本次运行的内存日志。"
+            } else {
+                "另显示本次运行的内存日志。"
+            };
+            self.history.notes.push(note.into());
             for record in recent.iter() {
                 self.history.add(record);
             }
@@ -196,7 +215,9 @@ pub struct WatcherResult {
 }
 
 impl WatcherResult {
-    pub fn collect(target: String, snapshot: crate::frame::WatcherDiagnosis) -> Self {
+    pub fn collect(
+        target: String, snapshot: crate::frame::WatcherDiagnosis, directory: crate::protocol::Result<PathBuf>,
+    ) -> Self {
         let checked_at = crate::backend::timestamp();
         let mut history = History::default();
         let context = format!("头显 {target} · {checked_at}\n{}", snapshot.status);
@@ -204,7 +225,10 @@ impl WatcherResult {
         history.add(&snapshot.history);
         history.notes = snapshot.notes;
         let contents = format!("{context}\n{}\n\n{}", history.notes.join("\n"), snapshot.history);
-        let directory = match logs::save_watcher_snapshot(&contents) {
+        let directory = match directory.and_then(|dir| {
+            logs::save_watcher_snapshot(&dir, &contents)?;
+            Ok(dir)
+        }) {
             Ok(dir) => Some(dir),
             Err(error) => {
                 history.notes.push(format!("本地快照保存失败：{error}"));
@@ -232,7 +256,7 @@ impl Diagnostics {
     }
 
     pub fn refresh(
-        &mut self, writer: Option<GuiLog>, program: RecentLines, receiver: RecentLines,
+        &mut self, directories: logs::GuiDirectories, writer: Option<GuiLog>, program: RecentLines, receiver: RecentLines,
         service: RecentLines, demo: bool,
     ) {
         if self.refreshing() { return; }
@@ -243,11 +267,10 @@ impl Diagnostics {
             let mut local = LocalLogs::default();
             if !demo {
                 let flush = writer.as_ref().map(GuiLog::flush_for_diagnosis);
-                let dir = logs::current_directory();
-                local.program = LogView::read(dir.clone(), "program");
-                local.receiver = LogView::read(dir.clone(), "receiver");
-                local.headset = LogView::read(dir.clone(), "headset");
-                local.watcher = LogView::read(dir, "watcher");
+                local.program = LogView::read(&directories, "program");
+                local.receiver = LogView::read(&directories, "receiver");
+                local.headset = LogView::read(&directories, "headset");
+                local.watcher = LogView::read(&directories, "watcher");
                 local.service = LogView::windows_service();
                 if let Some(Err(error)) = flush {
                     for view in [&mut local.program, &mut local.receiver, &mut local.headset] {
@@ -283,11 +306,46 @@ impl Diagnostics {
             Source::Watcher => self.watcher.as_ref().map_or(&self.local.watcher, |result| &result.view),
         }
     }
+
+    pub fn legacy_directories(&self) -> &[PathBuf] {
+        if self.source == Source::Watcher {
+            &self.local.watcher.legacy_directories
+        } else {
+            &self.view().legacy_directories
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostics_include_old_gui_logs_and_prefer_the_current_watcher_snapshot() {
+        let current = tempfile::tempdir().unwrap();
+        let old = tempfile::tempdir().unwrap();
+        for (directory, message) in [(current.path(), "current"), (old.path(), "legacy")] {
+            for family in ["program", "watcher"] {
+                std::fs::write(directory.join(format!("{family}-1.log")), message).unwrap();
+            }
+        }
+        let directories = logs::GuiDirectories {
+            active: Ok(current.path().into()),
+            legacy: vec![old.path().into()],
+        };
+        let program = LogView::read(&directories, "program");
+        assert_eq!(program.directory.as_deref(), Some(current.path()));
+        assert_eq!(program.legacy_directories, directories.legacy);
+        let messages: Vec<_> = program.history.raw.iter()
+            .filter(|line| !line.starts_with("---"))
+            .map(String::as_str).collect();
+        assert_eq!(messages, ["legacy", "current"]);
+
+        let watcher = LogView::read(&directories, "watcher");
+        assert!(watcher.history.raw.iter().any(|line| line == "current"));
+        assert!(!watcher.history.raw.iter().any(|line| line == "legacy"));
+        assert_eq!(watcher.legacy_directories, directories.legacy);
+    }
 
     #[test]
     fn diagnostics_recognize_remote_and_local_failures_without_flagging_success() {

@@ -450,11 +450,7 @@ pub fn start_scan(nets: Vec<Network>) -> Result<Scan, String> {
 #[derive(Serialize, Deserialize, Default)]
 struct KnownHosts(BTreeMap<String, String>);
 fn known_hosts_path() -> Result<PathBuf, String> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .ok_or("找不到 LOCALAPPDATA")?;
-    Ok(PathBuf::from(base)
-        .join("SteamFrame6GHzTool")
-        .join("known-hosts.json"))
+    Ok(crate::paths::user_data_directory()?.join("known-hosts.json"))
 }
 fn known_hosts(path: &Path) -> Result<KnownHosts, String> {
     match fs::read(path) {

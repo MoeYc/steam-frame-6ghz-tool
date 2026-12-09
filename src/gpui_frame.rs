@@ -48,6 +48,7 @@ pub struct FrameUi {
     lines: RecentLines,
     pending_logs: RecentLines,
     log: Option<logs::GuiLog>,
+    log_directory: Result<PathBuf, String>,
     demo: bool,
     result: Option<frame::SetupResult>,
     diagnosis: Option<Result<crate::diagnostics::WatcherResult, String>>,
@@ -58,7 +59,7 @@ impl Drop for FrameUi {
     }
 }
 impl FrameUi {
-    pub fn new(demo: bool) -> Self {
+    pub fn new(demo: bool, log_directory: Result<PathBuf, String>) -> Self {
         let mut this = Self {
             scan: None,
             rescan_pending: false,
@@ -80,6 +81,7 @@ impl FrameUi {
             lines: RecentLines::default(),
             pending_logs: RecentLines::default(),
             log: None,
+            log_directory,
             demo,
             result: None,
             diagnosis: None,
@@ -339,6 +341,7 @@ impl FrameUi {
         self.status_error = false;
         let (tx, rx) = mpsc::sync_channel(256);
         self.receiver = Some(rx);
+        let log_directory = self.log_directory.clone();
         thread::spawn(move || {
             let result = match action {
                 FrameAction::Setup => Event::Execute(frame::execute(ip, &preview.fingerprint,
@@ -348,7 +351,7 @@ impl FrameUi {
                     preview.previous.as_deref(), credentials)),
                 FrameAction::Diagnose => Event::Diagnose(frame::diagnose_watcher(ip, &preview.fingerprint,
                     preview.previous.as_deref(), credentials).map(|snapshot| {
-                        crate::diagnostics::WatcherResult::collect(ip.to_string(), snapshot)
+                        crate::diagnostics::WatcherResult::collect(ip.to_string(), snapshot, log_directory)
                     }).map_err(|error| format!("头显 {ip}：{error}"))),
             };
             let _ = tx.send(result);
@@ -408,9 +411,13 @@ impl FrameUi {
 mod error_tests {
     use super::{Event, FrameAction, FrameUi, Outcome, mpsc, frame};
 
+    fn demo_ui() -> FrameUi {
+        FrameUi::new(true, Err("测试模式".into()))
+    }
+
     #[test]
     fn demo_never_enters_either_scan_path() {
-        let mut ui = FrameUi::new(true);
+        let mut ui = demo_ui();
         let status = ui.status.clone();
         ui.large_scan = true;
         ui.scan();
@@ -425,7 +432,7 @@ mod error_tests {
     fn every_final_result_opens_a_dialog_and_retains_logs() {
         for result in [frame::SetupResult::AlreadySet, frame::SetupResult::Success, frame::SetupResult::NeedsRestart,
             frame::SetupResult::Partial, frame::SetupResult::Failed] {
-            let mut ui = FrameUi::new(true);
+            let mut ui = demo_ui();
             let (tx, rx) = mpsc::channel();
             ui.receiver = Some(rx);
             tx.send(Event::Log("execution details".into())).unwrap();
@@ -446,7 +453,7 @@ mod error_tests {
 
     #[test]
     fn service_log_export_failure_does_not_replace_setup_result() {
-        let mut ui = FrameUi::new(true);
+        let mut ui = demo_ui();
         ui.result = Some(frame::SetupResult::Success);
         ui.password = "secret".into();
         let (tx, rx) = mpsc::channel();
@@ -462,7 +469,7 @@ mod error_tests {
 
     #[test]
     fn first_connection_waits_for_trust_and_blocks_repeat_clicks() {
-        let mut ui = FrameUi::new(true);
+        let mut ui = demo_ui();
         ui.ip = "192.0.2.1".into();
         ui.password = "secret".into();
         let (tx, rx) = mpsc::channel();
@@ -482,7 +489,7 @@ mod error_tests {
 
     #[test]
     fn changed_host_key_waits_for_retrust_without_sending_password() {
-        let mut ui = FrameUi::new(true);
+        let mut ui = demo_ui();
         ui.ip = "192.0.2.1".into();
         ui.password = "secret".into();
         let (tx, rx) = mpsc::channel();
@@ -500,7 +507,7 @@ mod error_tests {
 
     #[test]
     fn uninstall_waits_for_confirmation_even_with_a_trusted_host() {
-        let mut ui = FrameUi::new(true);
+        let mut ui = demo_ui();
         ui.ip = "192.0.2.1".into();
         ui.password = "secret".into();
         let (tx, rx) = mpsc::channel();
@@ -518,7 +525,7 @@ mod error_tests {
 
     #[test]
     fn validation_and_partial_failure_show_dialog_and_keep_logs() {
-        let mut ui = FrameUi::new(true);
+        let mut ui = demo_ui();
         ui.ip = "invalid".into();
         ui.probe(FrameAction::Setup);
         let validation = ui.error_dialog.take().expect("validation dialog");

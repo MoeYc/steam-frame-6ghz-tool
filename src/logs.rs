@@ -106,8 +106,36 @@ pub fn beside(exe: &Path) -> Result<PathBuf> {
     Ok(cache_logs(exe.parent().ok_or("无法确定程序目录")?))
 }
 
-pub fn current_directory() -> Result<PathBuf> {
-    std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| beside(&exe))
+#[derive(Clone)]
+pub struct GuiDirectories {
+    pub active: Result<PathBuf>,
+    pub legacy: Vec<PathBuf>,
+}
+
+impl GuiDirectories {
+    pub fn resolve(portable: bool) -> Self {
+        Self::from_locations(
+            portable,
+            std::env::current_exe().map_err(|error| error.to_string()),
+            crate::paths::user_data_directory,
+        )
+    }
+
+    fn from_locations(
+        portable: bool, executable: Result<PathBuf>, user_data: impl FnOnce() -> Result<PathBuf>,
+    ) -> Self {
+        let beside_exe = executable.as_ref().map_err(Clone::clone).and_then(|exe| beside(exe));
+        let active = if portable {
+            beside_exe.clone()
+        } else {
+            user_data().map(|dir| dir.join(LOG_DIR))
+        };
+        let older = executable.ok().and_then(|exe| exe.parent().map(|dir| dir.join(LOG_DIR)));
+        let legacy = [older, beside_exe.ok()].into_iter().flatten()
+            .filter(|dir| active.as_ref().ok() != Some(dir))
+            .collect();
+        Self { active, legacy }
+    }
 }
 
 pub fn open_directory(dir: &Path) -> Result<()> {
@@ -251,9 +279,11 @@ impl Session {
             return Err("日志目录必须是本地绝对路径，不能含上级路径或数据流".into());
         }
         let parent = dir.parent().ok_or("无效的日志目录")?;
-        let mut directories = if parent.ends_with(CACHE_DIR) && dir.ends_with(LOG_DIR) {
-            let program_dir = parent.parent().ok_or("无法确定程序目录")?;
-            let mut directories = lock_directories(program_dir)?;
+        let mut directories = if dir.ends_with(LOG_DIR)
+            && (parent.ends_with(CACHE_DIR) || parent.ends_with(crate::paths::USER_DATA_DIR))
+        {
+            let root = parent.parent().ok_or("无法确定日志数据根目录")?;
+            let mut directories = lock_directories(root)?;
             directories.push(create_log_directory(parent)?);
             directories
         } else {
@@ -556,10 +586,8 @@ pub fn scan_history(dir: &Path, family: &str, mut visit: impl FnMut(&str)) -> Re
     Ok(notes)
 }
 
-pub fn save_watcher_snapshot(text: &str) -> Result<PathBuf> {
-    let dir = current_directory()?;
-    Session::new_gui(&dir, "watcher")?.write(text)?;
-    Ok(dir)
+pub fn save_watcher_snapshot(dir: &Path, text: &str) -> Result<()> {
+    Session::new_gui(dir, "watcher")?.write(text)
 }
 
 pub fn write_export<T>(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> Result<T>) -> Result<T> {
@@ -674,7 +702,7 @@ pub struct GuiLog {
 }
 
 impl GuiLog {
-    pub fn start() -> io::Result<(Self, JoinHandle<()>)> {
+    pub fn start(directory: Result<PathBuf>) -> io::Result<(Self, JoinHandle<()>)> {
         let (sender, receiver) = mpsc::sync_channel(WRITE_QUEUE);
         let log = Self {
             sender,
@@ -685,7 +713,7 @@ impl GuiLog {
         let omitted = log.omitted.clone();
         let worker = thread::Builder::new().name("gui-log".into())
             .spawn(move || {
-                write_gui_logs(receiver, &error, &omitted, current_directory());
+                write_gui_logs(receiver, &error, &omitted, directory);
             })?;
         Ok((log, worker))
     }
@@ -882,6 +910,35 @@ fn write_gui_logs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_log_directory_defaults_to_user_data_and_portable_skips_that_lookup() {
+        let exe = PathBuf::from(r"F:\tools\steam-frame-6ghz-tool.exe");
+        let data = PathBuf::from(r"C:\Users\test\AppData\Local\SteamFrame6GHzTool");
+        let old_cache = beside(&exe).unwrap();
+        let old_logs = exe.parent().unwrap().join("logs");
+        let default = GuiDirectories::from_locations(false, Ok(exe.clone()), || Ok(data.clone()));
+        assert_eq!(default.active.unwrap(), data.join("logs"));
+        assert_eq!(default.legacy, [old_logs.clone(), old_cache.clone()]);
+
+        let portable = GuiDirectories::from_locations(true, Ok(exe), || panic!("portable logs need no AppData lookup"));
+        assert_eq!(portable.active.unwrap(), old_cache);
+        assert_eq!(portable.legacy, [old_logs]);
+    }
+
+    #[test]
+    fn first_run_creates_the_product_and_log_folders_in_local_app_data() {
+        let local_data = tempfile::tempdir().unwrap();
+        let dir = local_data.path().join(crate::paths::USER_DATA_DIR).join("logs");
+        let session = Session::new_gui(&dir, "program").unwrap();
+        session.write("first run").unwrap();
+        save_watcher_snapshot(&dir, "headset snapshot").unwrap();
+        let mut messages = String::new();
+        assert!(scan_history(&dir, "program", |line| messages.push_str(line)).unwrap().is_empty());
+        assert!(messages.contains("first run"));
+        assert!(scan_history(&dir, "watcher", |line| messages.push_str(line)).unwrap().is_empty());
+        assert!(messages.contains("headset snapshot"));
+    }
 
     #[test]
     fn recent_lines_evict_old_records_and_keep_utf8_when_truncating() {

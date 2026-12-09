@@ -7,6 +7,7 @@ mod gpui_frame;
 mod gpui_log;
 mod gpui_state;
 mod logs;
+mod paths;
 mod protocol;
 mod service;
 mod settings;
@@ -14,7 +15,7 @@ mod ui_log;
 mod windows_process;
 
 use std::{os::windows::ffi::OsStrExt, ptr::{null, null_mut}, thread, time::{Duration, Instant}};
-use windows_sys::core::w;
+use windows_sys::core::{PCWSTR, w};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, GetLastError, HANDLE},
     System::Threading::CreateMutexW,
@@ -29,6 +30,43 @@ const DEMO_GUI_MUTEX: &str = "Local\\SteamFrame6GHzToolGuiDemoV1";
 
 fn window_title(demo: bool) -> &'static str {
     if demo { "Steam Frame 6GHz Tool (Demo)" } else { WINDOW_TITLE }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct GuiOptions {
+    demo: bool,
+    portable_logs: bool,
+}
+
+impl GuiOptions {
+    fn parse(args: &[String]) -> Option<Self> {
+        let mut options = Self::default();
+        for arg in args {
+            match arg.as_str() {
+                "--demo" if !options.demo => options.demo = true,
+                "--portable-logs" if !options.portable_logs => options.portable_logs = true,
+                _ => return None,
+            }
+        }
+        Some(options)
+    }
+
+    fn window_title(self) -> &'static str {
+        match (self.demo, self.portable_logs) {
+            (demo, false) => window_title(demo),
+            (false, true) => "Steam Frame 6GHz Tool (Portable Logs)",
+            (true, true) => "Steam Frame 6GHz Tool (Demo, Portable Logs)",
+        }
+    }
+
+    fn elevation_parameters(self) -> PCWSTR {
+        match (self.demo, self.portable_logs) {
+            (false, false) => null(),
+            (true, false) => w!("--demo"),
+            (false, true) => w!("--portable-logs"),
+            (true, true) => w!("--demo --portable-logs"),
+        }
+    }
 }
 
 struct GuiInstance(HANDLE);
@@ -98,11 +136,11 @@ fn worker_executable() -> std::io::Result<std::path::PathBuf> {
     Ok(path)
 }
 
-fn request_administrator(demo: bool) -> Result<(), String> {
+fn request_administrator(options: GuiOptions) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let path: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
     let verb: Vec<u16> = "runas\0".encode_utf16().collect();
-    let parameters = if demo { w!("--demo") } else { null() };
+    let parameters = options.elevation_parameters();
     let result = unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), path.as_ptr(), parameters, null(), SW_SHOWNORMAL) };
     if result as isize > 32 { return Ok(()); }
     let error = unsafe { GetLastError() };
@@ -139,27 +177,34 @@ fn main() {
         }
         return;
     }
-    let demo = args == ["--demo"];
-    if !args.is_empty() && !demo {
+    let Some(options) = GuiOptions::parse(&args) else {
         rfd::MessageDialog::new().set_title("参数错误")
-            .set_description("支持无参数启动、--demo 演示、--list 只读枚举；--service 仅由 Windows 服务管理器调用。")
+            .set_description("支持无参数启动、--demo 演示、--portable-logs 将桌面日志写到 exe 旁、--list 只读枚举。--service 由 Windows 服务管理器调用。")
             .show();
         return;
-    }
-    let title = window_title(demo);
+    };
+    let title = options.window_title();
     if unsafe { IsUserAnAdmin() } == 0 {
         if activate_existing(title, false) { return; }
-        if let Err(error) = request_administrator(demo) {
+        if let Err(error) = request_administrator(options) {
             rfd::MessageDialog::new().set_title(title)
                 .set_description(format!("无法申请管理员权限: {error}"))
                 .show();
         }
         return;
     }
-    let _instance = match GuiInstance::enter(if demo { DEMO_GUI_MUTEX } else { GUI_MUTEX }) {
+    let _instance = match GuiInstance::enter(if options.demo { DEMO_GUI_MUTEX } else { GUI_MUTEX }) {
         Ok(Some(instance)) => instance,
         Ok(None) => {
-            if !activate_existing(title, true) {
+            let other = GuiOptions { portable_logs: !options.portable_logs, ..options };
+            if activate_existing(title, false) {
+                return;
+            }
+            if activate_existing(other.window_title(), false) {
+                rfd::MessageDialog::new().set_title(title)
+                    .set_description("请先关闭当前窗口，再切换日志存放模式。")
+                    .show();
+            } else if !activate_existing(title, true) {
                 rfd::MessageDialog::new().set_title(title)
                     .set_description("程序已在运行，但未找到它的窗口。")
                     .show();
@@ -173,12 +218,22 @@ fn main() {
             return;
         }
     };
-    gpui_state::open(demo);
+    gpui_state::open(options.demo, options.portable_logs, title);
 }
 
 #[cfg(test)]
 mod startup_tests {
-    use super::GuiInstance;
+    use super::{GuiInstance, GuiOptions};
+
+    #[test]
+    fn portable_logging_is_opt_in_and_can_be_combined_with_demo() {
+        let parse = |args: &[&str]| GuiOptions::parse(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
+        assert_eq!(parse(&[]), Some(GuiOptions::default()));
+        assert_eq!(parse(&["--portable-logs"]), Some(GuiOptions { demo: false, portable_logs: true }));
+        assert_eq!(parse(&["--portable-logs", "--demo"]), Some(GuiOptions { demo: true, portable_logs: true }));
+        assert!(parse(&["--portable-logs", "--service"]).is_none());
+        assert!(parse(&["--portable-logs", "--portable-logs"]).is_none());
+    }
 
     #[test]
     fn only_one_gui_instance_can_hold_the_name() {

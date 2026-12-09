@@ -19,7 +19,10 @@ pub(crate) struct FrameView {
 }
 
 impl FrameView {
-    pub(crate) fn new(demo: bool, log: Option<logs::GuiLog>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        demo: bool, log: Option<logs::GuiLog>, log_directory: Result<PathBuf, String>,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) -> Self {
         cx.spawn(async move |this, cx| loop {
             let Some(this) = this.upgrade() else { break };
             let interval = this.update(cx, |view, cx| {
@@ -37,7 +40,7 @@ impl FrameView {
             });
             cx.background_executor().timer(interval).await;
         }).detach();
-        let mut workflow = FrameUi::new(demo);
+        let mut workflow = FrameUi::new(demo, log_directory);
         workflow.log = log;
         Self {
             workflow,
@@ -339,7 +342,9 @@ mod interaction_tests {
     #[gpui_kit::test]
     fn cancel_clears_masked_ssh_input(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let handle = cx.open_window(size(px(860.), px(760.)), |window, cx| FrameView::new(true, None, window, cx));
+        let handle = cx.open_window(size(px(860.), px(760.)), |window, cx| {
+            FrameView::new(true, None, Err("测试模式".into()), window, cx)
+        });
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("ip-help").is_none());

@@ -6510,6 +6510,7 @@ name = "steam-frame-6ghz-tool"
 version = "0.5.0"
 dependencies = [
  "base64 0.23.1",
+ "dirs 6.0.0",
  "gpui-kit",
  "rfd",
  "serde",

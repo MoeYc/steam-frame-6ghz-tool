@@ -136,7 +136,7 @@ impl Dashboard {
             .children(history.notes.iter().map(|note| Self::muted(note.clone()).text_color(rgb(0x8a4b08))))
             .when_some(state.action_error.as_ref(), |panel, error| panel.child(Self::muted(error.clone()).text_color(rgb(ERROR))))
             .when_some(view.directory.as_ref(), |panel, dir| panel.child(Self::muted(dir.display().to_string()).truncate()))
-            .children(view.legacy_directories.iter().enumerate().map(|(index, dir)| {
+            .children(state.legacy_directories().iter().enumerate().map(|(index, dir)| {
                 let location = dir.clone();
                 Button::new(("diagnostic-legacy-folder", index)).small().ghost()
                     .label(format!("打开旧日志目录：{}", dir.display()))

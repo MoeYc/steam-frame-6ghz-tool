@@ -25,7 +25,9 @@ enum MainModal { SetUs, EnableAuto, DisableAuto, CleanupAuto, UpdateService, Exi
 enum Page { Local, Headset, Diagnostics, Settings }
 
 impl Dashboard {
-    fn new(demo: bool, program_log: Option<logs::GuiLog>, cx: &mut Context<Self>) -> Self {
+    fn new(
+        demo: bool, program_log: Option<logs::GuiLog>, directories: logs::GuiDirectories, cx: &mut Context<Self>,
+    ) -> Self {
         cx.spawn(async move |this, cx| loop {
             let Some(this) = this.upgrade() else { break };
             let interval = this.update(cx, |view, cx| {
@@ -43,11 +45,13 @@ impl Dashboard {
             });
             cx.background_executor().timer(interval).await;
         }).detach();
-        Self { data: App::new(demo, program_log), modal: None, page: Page::Local, frame: None, adapter_menu: false, close_blocked: false, log_scroll: ScrollHandle::new() }
+        Self { data: App::new(demo, program_log, directories), modal: None, page: Page::Local, frame: None, adapter_menu: false, close_blocked: false, log_scroll: ScrollHandle::new() }
     }
     fn show_headset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.frame.is_none() {
-            self.frame = Some(cx.new(|cx| crate::gpui_frame::FrameView::new(self.data.demo, self.data.program_log.clone(), window, cx)));
+            self.frame = Some(cx.new(|cx| crate::gpui_frame::FrameView::new(
+                self.data.demo, self.data.program_log.clone(), self.data.gui_log_directories.active.clone(), window, cx,
+            )));
         }
         self.page = Page::Headset;
         self.adapter_menu = false;
@@ -414,8 +418,9 @@ impl Render for Dashboard {
     }
 }
 
-pub(crate) fn open(demo: bool) {
-    let (worker, startup_error) = match logs::GuiLog::start() {
+pub(crate) fn open(demo: bool, portable_logs: bool, title: &'static str) {
+    let directories = logs::GuiDirectories::resolve(portable_logs);
+    let (worker, startup_error) = match logs::GuiLog::start(directories.active.clone()) {
         Ok(worker) => (Some(worker), None),
         Err(error) => (None, Some(error.to_string())),
     };
@@ -439,12 +444,12 @@ pub(crate) fn open(demo: bool) {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(720.), px(840.)), cx))),
             is_resizable: true,
             window_min_size: Some(size(px(640.), px(480.))),
-            titlebar: Some(TitlebarOptions { title: Some(crate::window_title(demo).into()), ..TitleBar::title_bar_options() }),
+            titlebar: Some(TitlebarOptions { title: Some(title.into()), ..TitleBar::title_bar_options() }),
             ..TitleBar::window_options()
         };
         cx.open_window(options, |window, cx| {
             let view = cx.new(|cx| {
-                let mut view = Dashboard::new(demo, logger, cx);
+                let mut view = Dashboard::new(demo, logger, directories, cx);
                 if let Some(error) = startup_error {
                     view.data.error_popup = Some(format!("无法启动日志写入: {error}"));
                 }

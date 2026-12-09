@@ -31,6 +31,7 @@ struct App {
     log: logs::RecentLines,
     receiver_log: logs::RecentLines,
     program_log: Option<logs::GuiLog>,
+    gui_log_directories: logs::GuiDirectories,
     writer_error: Option<String>,
     service_log: logs::RecentLines,
     rows: Vec<ui_log::Row>,
@@ -58,7 +59,11 @@ struct App {
     diagnosis_scroll: gpui_kit::ScrollHandle,
 }
 impl App {
+    #[cfg(test)]
     fn empty(demo: bool) -> Self {
+        Self::with_log_directories(demo, logs::GuiDirectories::resolve(false))
+    }
+    fn with_log_directories(demo: bool, gui_log_directories: logs::GuiDirectories) -> Self {
         Self {
             adapters: vec![],
             selected: None,
@@ -70,6 +75,7 @@ impl App {
             log: logs::RecentLines::default(),
             receiver_log: logs::RecentLines::default(),
             program_log: None,
+            gui_log_directories,
             writer_error: None,
             service_log: logs::RecentLines::default(),
             rows: vec![],
@@ -97,8 +103,8 @@ impl App {
             diagnosis_scroll: gpui_kit::ScrollHandle::new(),
         }
     }
-    fn new(demo: bool, program_log: Option<logs::GuiLog>) -> Self {
-        let mut app = Self::empty(demo);
+    fn new(demo: bool, program_log: Option<logs::GuiLog>, directories: logs::GuiDirectories) -> Self {
+        let mut app = Self::with_log_directories(demo, directories);
         app.program_log = program_log;
         app.record(&format!(
             "{} {}",
@@ -132,7 +138,7 @@ impl App {
     }
     fn refresh_diagnostics(&mut self) {
         self.diagnostics.refresh(
-            self.program_log.clone(), self.log.clone(), self.receiver_log.clone(),
+            self.gui_log_directories.clone(), self.program_log.clone(), self.log.clone(), self.receiver_log.clone(),
             self.service_log.clone(), self.demo,
         );
     }

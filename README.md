@@ -28,7 +28,7 @@
 
 ## 开始使用
 
-从 [Releases](https://github.com/toorux/steam-frame-6ghz-tool/releases) 下载最新程序；下载后建议放到一个单独的文件夹中，图形界面会将日志写到可执行文件旁的 `steam-frame-6ghz-tool-cache/logs/`。
+从 [Releases](https://github.com/toorux/steam-frame-6ghz-tool/releases) 下载最新程序。桌面程序默认将日志写到 `%LOCALAPPDATA%\SteamFrame6GHzTool\logs\`。
 
 1. 插入适配器，运行下载的 `steam-frame-6ghz-tool-v{version}.exe`，按提示允许管理员权限。
 2. 只有一个匹配设备时自动选中并查询状态；多个设备时，选择后自动查询。
@@ -44,6 +44,8 @@
 ## 运行诊断
 
 - 「运行诊断」可查看程序、接收器、Windows 自启服务、SteamOS 头显操作和 SteamOS 自启脚本的日志。选择「只看异常」可筛出按日志内容识别的警告和错误。选择「在资源管理器中打开」可用编辑器查看原始文件。
+- 使用 `--portable-logs` 启动可将桌面日志写到 exe 旁的 `steam-frame-6ghz-tool-cache\logs\`。切换日志模式前请关闭当前窗口。默认模式会读取当前 exe 旁的旧日志，并提供打开旧目录的入口。
+- 桌面日志目录随运行程序的 Windows 账号确定。若 UAC 使用了另一个管理员账号的凭据，日志会保存在该账号的 LocalAppData 下。可在「运行诊断」查看实际位置。
 - 查看 SteamOS 自启脚本的实时状态时，在「头显设置」填写 SSH 信息并选择「读取自启诊断」。连接成功后会查看当前区域及自启服务状态，并把读取到的日志保存为本地快照。没有独立日志时会尝试读取该服务的近期 journal 记录。
 - Windows 端的程序日志、接收器日志、头显操作日志和自启快照按来源轮转。每份最多 1 MiB，每类最多保留 16 份，超过 30 天的日志在后续清理或轮转时删除。Windows 自启服务在 ProgramData 下单独轮转。SteamOS 头显上的独立自启日志最多保留四份，每份 128 KiB。
 
