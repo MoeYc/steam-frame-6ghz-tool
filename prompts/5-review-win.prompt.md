@@ -1,0 +1,4 @@
+审计从 >=596efc1418e9dacdc39ae49bd08df2631f5ff6df 这个commit开始提交的fix代码，不包括文档。
+因为我是在本机macos上fix的，有些东西依赖windows没法跑，重点看一下windows专用的，涉及到windows的代码是否存在问题和潜在的风险：
+比如build不了，实际在windows上运行会出错，会crash，用了不存在的api，用了不稳健的方式等。
+避免因fix导致的windows兼容问题，做到macos改了windows的东西必然成功。
