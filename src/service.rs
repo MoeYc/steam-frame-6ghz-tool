@@ -183,11 +183,10 @@ fn command(dir: &Path) -> String {
     format!("\"{}\" --service", dir.join(EXE).display())
 }
 
-fn configured_log_directory(dir: &Path) -> Result<PathBuf> {
+fn read_log_location(dir: &Path) -> Result<PathBuf> {
     let bytes = fs::read(dir.join(LOG_CONFIG))
         .map_err(|e| format!("读取日志位置失败，请重新安装自动服务：{e}"))?;
-    let dir = serde_json::from_slice(&bytes).map_err(|e| format!("日志位置配置无效：{e}"))?;
-    logs::from_service_config(dir)
+    serde_json::from_slice(&bytes).map_err(|e| format!("日志位置配置无效：{e}"))
 }
 pub fn log_directory() -> Result<PathBuf> {
     let data = data_directory()?;
@@ -197,10 +196,26 @@ pub fn log_directory() -> Result<PathBuf> {
     // Allow the GUI to read the old location until the installed copy is upgraded.
     let installed = directory()?;
     if check_install_file(&installed.join(LOG_CONFIG))? {
-        configured_log_directory(&installed)
+        logs::from_service_config(read_log_location(&installed)?)
     } else {
         Ok(data)
     }
+}
+
+pub fn legacy_log_directories() -> Result<Vec<PathBuf>> {
+    let installed = directory()?;
+    let mut dirs = Vec::new();
+    if check_install_file(&installed.join(LOG_CONFIG))? {
+        let configured = logs::validate_service_config(read_log_location(&installed)?)?;
+        let cache = logs::from_service_config(configured.clone())?;
+        dirs.extend([configured, cache]);
+    }
+    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    if let Some(parent) = exe.parent() {
+        dirs.push(parent.join("logs"));
+    }
+    dirs.extend([logs::beside(&exe)?, installed]);
+    Ok(dirs)
 }
 
 struct Run {
@@ -1171,7 +1186,7 @@ fn apply_batch(dir: &Run) -> Result<()> {
             Ok(items) if !items.is_empty() => break items,
             Ok(_) => {}
             Err(_) if stopping() => return Ok(()),
-            Err(e) => log(dir, &format!("等待无线接口：{e}"))?,
+            Err(e) => log(dir, &format!("[WARN] 等待无线接口：{e}"))?,
         }
         if Instant::now() >= deadline {
             return Err("等待适配器就绪超时；未发送设置".into());
@@ -1196,7 +1211,7 @@ fn apply_adapters(
         if let Err(reason) = &adapter.compatibility {
             log(
                 dir,
-                &format!("跳过 {}：{reason}", adapter.id),
+                &format!("[WARN] 跳过 {}：{reason}", adapter.id),
             )?;
             failures.push(format!("{}：{reason}", adapter.id));
             continue;
@@ -1294,7 +1309,7 @@ fn run_service(dir: &Run) -> Result<()> {
     loop {
         if let Err(e) = apply_batch(dir) {
             failed = true;
-            log(dir, &e)?;
+            log(dir, &format!("[ERROR] {e}"))?;
         }
         // Serialize the last pending-event check with the SCM callback. Events
         // after this point return SHUTDOWN_IN_PROGRESS and are requeued by SCM.

@@ -29,7 +29,9 @@ struct App {
     status: String,
     status_level: Level,
     log: logs::RecentLines,
+    receiver_log: logs::RecentLines,
     program_log: Option<logs::GuiLog>,
+    writer_error: Option<String>,
     service_log: logs::RecentLines,
     rows: Vec<ui_log::Row>,
     visible_rows: Vec<usize>,
@@ -52,6 +54,8 @@ struct App {
     log_dir: Option<PathBuf>,
     export_receiver: Option<Receiver<logs::ExportResult>>,
     settings: crate::settings::Settings,
+    diagnostics: crate::diagnostics::Diagnostics,
+    diagnosis_scroll: gpui_kit::ScrollHandle,
 }
 impl App {
     fn empty(demo: bool) -> Self {
@@ -64,7 +68,9 @@ impl App {
             status: "请选择适配器。".into(),
             status_level: Level::Info,
             log: logs::RecentLines::default(),
+            receiver_log: logs::RecentLines::default(),
             program_log: None,
+            writer_error: None,
             service_log: logs::RecentLines::default(),
             rows: vec![],
             visible_rows: vec![],
@@ -87,6 +93,8 @@ impl App {
             log_dir: None,
             export_receiver: None,
             settings: Default::default(),
+            diagnostics: Default::default(),
+            diagnosis_scroll: gpui_kit::ScrollHandle::new(),
         }
     }
     fn new(demo: bool, program_log: Option<logs::GuiLog>) -> Self {
@@ -111,8 +119,22 @@ impl App {
     fn record(&mut self, text: &str) {
         let entry = self.preview_record(text);
         if let Some(log) = &self.program_log {
-            log.record(entry, false);
+            log.record(entry, logs::GuiSource::Program);
         }
+    }
+    fn record_receiver(&mut self, text: &str) {
+        let entry = self.preview_record(text);
+        self.receiver_log.push(&entry);
+        if let Some(log) = &self.program_log {
+            let source = if self.demo { logs::GuiSource::Program } else { logs::GuiSource::Receiver };
+            log.record(entry, source);
+        }
+    }
+    fn refresh_diagnostics(&mut self) {
+        self.diagnostics.refresh(
+            self.program_log.clone(), self.log.clone(), self.receiver_log.clone(),
+            self.service_log.clone(), self.demo,
+        );
     }
     fn preview_record(&mut self, text: &str) -> String {
         let entry = format!("[{}] {text}", backend::timestamp());
@@ -122,6 +144,7 @@ impl App {
     }
     fn poll_log_writer(&mut self) {
         if let Some(error) = self.program_log.as_ref().and_then(logs::GuiLog::take_error) {
+            self.writer_error = Some(error.clone());
             self.status = format!("程序日志写入异常: {error}");
             self.status_level = Level::Warning;
             self.preview_record(&format!("[WARN] {}", self.status));
@@ -134,6 +157,11 @@ impl App {
         if popup {
             self.error_popup = Some(detail);
         }
+    }
+    fn receiver_failure(&mut self, summary: &str, detail: &str) {
+        self.status = summary.into();
+        self.status_level = Level::Error;
+        self.record_receiver(&format!("[ERROR] {detail}"));
     }
     fn busy_status(&mut self, message: &str) {
         self.status = message.into();
@@ -148,6 +176,7 @@ impl App {
         self.device_status = None;
         self.confirm = None;
         self.busy_status("正在查找 Steam Frame 适配器…");
+        self.record_receiver("开始枚举 Steam Frame 接收器。");
         self.next_service_refresh = Instant::now();
         let (tx, rx) = mpsc::channel();
         self.receiver = Some(rx);
@@ -253,7 +282,7 @@ impl App {
             return;
         }
         self.confirm = None;
-        self.record(&format!(
+        self.record_receiver(&format!(
             "{}：{} [{}]",
             if set_us {
                 "用户确认设置 US"
@@ -299,7 +328,7 @@ impl App {
             match adapter.compatibility.as_ref() {
                 Ok(_) => self.start(adapter, false),
                 Err(reason) => {
-                    self.failure(&format!("当前无法设置。{reason}"), reason.clone(), false);
+                    self.receiver_failure(&format!("当前无法设置。{reason}"), reason);
                 }
             }
         }
@@ -367,6 +396,7 @@ impl App {
         let previous_service_state = self.auto_state;
         let logs_were_dirty = self.logs_dirty;
         let device_changed = self.poll();
+        let diagnosis_changed = self.diagnostics.poll();
         self.poll_export();
         self.poll_service();
         if let Some(line) = self.settings.poll_multilink() {
@@ -381,7 +411,7 @@ impl App {
             return true;
         }
         let logs_changed = self.logs_dirty && !logs_were_dirty;
-        device_changed || logs_changed || self.auto_state != previous_service_state
+        device_changed || diagnosis_changed || logs_changed || self.auto_state != previous_service_state
     }
 
     fn poll(&mut self) -> bool {
@@ -399,8 +429,9 @@ impl App {
                                 } else {
                                     "请选择适配器，选中后自动读取状态。"
                                 });
+                                self.record_receiver(&format!("枚举完成，发现 {} 个接收器。", items.len()));
                                 for a in &items {
-                                    self.record(&format!(
+                                    self.record_receiver(&format!(
                                         "发现 {} [{}] / {} / {:?}",
                                         a.name, a.id, a.pnp, a.compatibility
                                     ));
@@ -410,10 +441,9 @@ impl App {
                                     self.select(Some(0));
                                 }
                             }
-                            Err(e) => self.failure(
+                            Err(e) => self.receiver_failure(
                                 "无法读取适配器，请查看日志。",
-                                e,
-                                false,
+                                &e,
                             ),
                         }
                     }
@@ -441,12 +471,12 @@ impl App {
                     }
                     Event::Operation(report) => {
                         for line in report.logs {
-                            self.record(&line);
+                            self.record_receiver(&line);
                         }
                         self.uncertain = report.uncertain;
                         match report.status {
                             Ok(status) => {
-                                self.record(&format!(
+                                self.record_receiver(&format!(
                                     "{}\n{}",
                                     status_summary(&status),
                                     status.info
@@ -462,7 +492,7 @@ impl App {
                                     e.lines().next().unwrap_or("设备操作未完成，请查看日志。")
                                         .chars().take(160).collect::<String>()
                                 };
-                                self.failure(&summary, e, false);
+                                self.receiver_failure(&summary, &e);
                             }
                         }
                     }
@@ -612,6 +642,7 @@ fn demo_adapter() -> Adapter {
 }
 
 include!("gpui_main_view.rs");
+include!("gpui_diagnostics_view.rs");
 
 #[cfg(test)]
 mod state_tests {

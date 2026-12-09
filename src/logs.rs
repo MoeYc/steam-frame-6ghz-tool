@@ -24,7 +24,8 @@ use windows_sys::Win32::{Foundation::ERROR_SHARING_VIOLATION, Storage::FileSyste
 const CACHE_DIR: &str = "steam-frame-6ghz-tool-cache";
 const LOG_DIR: &str = "logs";
 const MAX_SIZE: u64 = 1_048_576;
-const SERVICE_LOG_FILES: usize = 16;
+const RETAINED_FILES: usize = 16;
+const LOG_FAMILIES: [&str; 5] = ["program", "receiver", "headset", "watcher", "auto"];
 const KEEP_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const PREVIEW_BYTES: usize = 256 * 1024;
@@ -105,10 +106,28 @@ pub fn beside(exe: &Path) -> Result<PathBuf> {
     Ok(cache_logs(exe.parent().ok_or("无法确定程序目录")?))
 }
 
-pub fn from_service_config(dir: PathBuf) -> Result<PathBuf> {
-    if !local_absolute(&dir) || !dir.ends_with(LOG_DIR) {
-        return Err("日志位置配置无效：需要本地绝对日志目录".into());
+pub fn current_directory() -> Result<PathBuf> {
+    std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| beside(&exe))
+}
+
+pub fn open_directory(dir: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::{core::w, Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL}};
+
+    let _directories = lock_directories(dir)?;
+    let path: Vec<_> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    let result = unsafe {
+        ShellExecuteW(std::ptr::null_mut(), w!("open"), path.as_ptr(), std::ptr::null(),
+            std::ptr::null(), SW_SHOWNORMAL)
+    };
+    if result as isize <= 32 {
+        return Err(format!("无法在资源管理器中打开日志目录（Windows Shell 错误 {}）", result as isize));
     }
+    Ok(())
+}
+
+pub fn from_service_config(dir: PathBuf) -> Result<PathBuf> {
+    let dir = validate_service_config(dir)?;
     let parent = dir.parent().ok_or("无效的日志目录")?;
     if parent.ends_with(CACHE_DIR) {
         Ok(dir)
@@ -116,6 +135,13 @@ pub fn from_service_config(dir: PathBuf) -> Result<PathBuf> {
         // Older installations stored the logs directory directly beside the original executable.
         Ok(cache_logs(parent))
     }
+}
+
+pub fn validate_service_config(dir: PathBuf) -> Result<PathBuf> {
+    if !local_absolute(&dir) || !dir.ends_with(LOG_DIR) {
+        return Err("日志位置配置无效：需要本地绝对日志目录".into());
+    }
+    Ok(dir)
 }
 
 fn local_absolute(path: &Path) -> bool {
@@ -203,6 +229,7 @@ impl RunFiles {
 
 pub struct Session {
     pub dir: PathBuf,
+    family: &'static str,
     prefix: String,
     file: RefCell<BufWriter<File>>,
     size: Cell<u64>,
@@ -212,14 +239,14 @@ pub struct Session {
 }
 impl Session {
     pub fn new(dir: &Path) -> Result<Self> {
-        Self::new_named(dir, "auto".into())
+        Self::new_named(dir, "auto", "auto".into())
     }
 
-    fn new_gui(dir: &Path, prefix: &str) -> Result<Self> {
-        Self::new_named(dir, file_stem(prefix))
+    fn new_gui(dir: &Path, family: &'static str) -> Result<Self> {
+        Self::new_named(dir, family, file_stem(family))
     }
 
-    fn new_named(dir: &Path, prefix: String) -> Result<Self> {
+    fn new_named(dir: &Path, family: &'static str, prefix: String) -> Result<Self> {
         if !local_absolute(dir) {
             return Err("日志目录必须是本地绝对路径，不能含上级路径或数据流".into());
         }
@@ -233,12 +260,13 @@ impl Session {
             lock_directories(parent)?
         };
         directories.push(create_log_directory(dir)?);
-        let file = Self::new_file(dir, &prefix)?;
-        if prefix != "auto" {
+        if family == "program" {
             Self::cleanup(dir)?;
         }
+        let file = Self::new_file(dir, family, &prefix)?;
         Ok(Self {
             dir: dir.to_owned(),
+            family,
             prefix,
             file: RefCell::new(BufWriter::with_capacity(32 * 1024, file)),
             size: Cell::new(0),
@@ -247,10 +275,8 @@ impl Session {
             _directories: directories,
         })
     }
-    fn new_file(dir: &Path, prefix: &str) -> Result<File> {
-        if prefix == "auto" {
-            Self::prune_service_logs(dir)?;
-        }
+    fn new_file(dir: &Path, family: &str, prefix: &str) -> Result<File> {
+        Self::prune(dir, family, RETAINED_FILES - 1)?;
         let file = loop {
             let name = if prefix == "auto" {
                 format!("{}.log", file_stem(prefix))
@@ -272,70 +298,58 @@ impl Session {
         };
         Ok(file)
     }
-    fn prune_service_logs(dir: &Path) -> Result<()> {
+    fn prune(dir: &Path, family: &str, limit: usize) -> Result<()> {
         let now = SystemTime::now();
         let mut paths = Vec::new();
-        for_each_file(dir, "auto", |path| paths.push(path))?;
+        for_each_file(dir, family, |path| paths.push(path))?;
         let mut logs = Vec::with_capacity(paths.len());
         for path in paths {
             let metadata = match fs::symlink_metadata(&path) {
                 Ok(metadata) => metadata,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(format!("读取服务日志属性 {} 失败：{e}", path.display())),
+                Err(e) => return Err(format!("读取日志属性 {} 失败：{e}", path.display())),
             };
             if metadata.is_file() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
                 let modified = metadata.modified().unwrap_or(now);
                 let expired = now.duration_since(modified).is_ok_and(|age| age >= KEEP_AGE);
-                logs.push((path, modified, expired || metadata.len() > MAX_SIZE));
+                logs.push((path, modified, expired || (family == "auto" && metadata.len() > MAX_SIZE)));
             }
         }
         logs.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         let mut retained = logs.len();
         for (path, _, expired) in logs {
-            if !expired && retained < SERVICE_LOG_FILES {
+            if !expired && retained <= limit {
                 continue;
             }
             match fs::remove_file(&path) {
                 Ok(()) => retained -= 1,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => retained -= 1,
                 // The current log can still be open during rotation. Try the next oldest file.
-                Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) && !expired => {}
-                Err(e) => return Err(format!("清理服务日志 {} 失败：{e}", path.display())),
+                Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {}
+                Err(e) => return Err(format!("清理日志 {} 失败：{e}", path.display())),
             }
         }
-        if retained >= SERVICE_LOG_FILES {
-            return Err("服务日志已达文件数上限，无法轮转".into());
+        if retained > limit {
+            return Err(format!("{family} 日志已达文件数上限，无法轮转"));
         }
         Ok(())
     }
 
     fn cleanup(dir: &Path) -> Result<()> {
-        let now = SystemTime::now();
-        for prefix in ["auto", "program", "headset"] {
-            for_each_file(dir, prefix, |path| {
-                let Ok(metadata) = fs::symlink_metadata(&path) else { return };
-                if metadata.is_file()
-                    && metadata.modified().ok()
-                        .and_then(|modified| now.duration_since(modified).ok())
-                        .is_some_and(|age| age >= KEEP_AGE)
-                {
-                    // An active file stays locked; retry it at the next cleanup.
-                    let _ = fs::remove_file(path);
-                }
-            })?;
+        for family in LOG_FAMILIES {
+            Self::prune(dir, family, RETAINED_FILES)?;
         }
         Ok(())
     }
 
     fn append(&self, text: &str) -> Result<()> {
-        let is_service = self.prefix == "auto";
-        if !is_service && self.last_cleanup.get().elapsed() >= CLEANUP_INTERVAL {
+        if self.family == "program" && self.last_cleanup.get().elapsed() >= CLEANUP_INTERVAL {
             Self::cleanup(&self.dir)?;
             self.last_cleanup.set(Instant::now());
         }
 
         let mut end = text.len();
-        let suffix = if is_service && end as u64 >= MAX_SIZE {
+        let suffix = if end as u64 >= MAX_SIZE {
             let omitted = "…[日志记录已截断]";
             end = MAX_SIZE as usize - omitted.len() - 1;
             while !text.is_char_boundary(end) {
@@ -346,15 +360,10 @@ impl Session {
             ""
         };
         let size = (end + suffix.len()) as u64 + 1;
-        let rotate = if is_service {
-            self.size.get() + size > MAX_SIZE
-        } else {
-            self.size.get() >= MAX_SIZE
-        };
-        if rotate {
+        if self.size.get() + size > MAX_SIZE {
             self.flush()?;
             *self.file.borrow_mut() = BufWriter::with_capacity(
-                32 * 1024, Self::new_file(&self.dir, &self.prefix)?,
+                32 * 1024, Self::new_file(&self.dir, self.family, &self.prefix)?,
             );
             self.size.set(0);
         }
@@ -483,6 +492,76 @@ pub fn stream_service(dir: Result<PathBuf>, output: &mut impl Write) -> Result<b
     }
 }
 
+pub fn scan_history(dir: &Path, family: &str, mut visit: impl FnMut(&str)) -> Result<Vec<String>> {
+    if !dir.try_exists().map_err(|error| error.to_string())? {
+        return Ok(Vec::new());
+    }
+    let _directories = lock_directories(dir)?;
+    let mut newest = BTreeSet::new();
+    let mut notes = Vec::new();
+    let mut older = false;
+    // Each watcher snapshot contains all retained remote logs at collection time.
+    let file_limit = if family == "watcher" { 1 } else { RETAINED_FILES };
+    for_each_file(dir, family, |path| {
+        newest.insert(path);
+        if newest.len() > file_limit {
+            newest.pop_first();
+            older = true;
+        }
+    })?;
+    if older && family != "watcher" {
+        notes.push(format!("仅扫描最近 {file_limit} 个轮转文件。"));
+    }
+    let mut paths = Vec::new();
+    if family == "auto" {
+        for name in ["auto-apply.previous.log", "auto-apply.log"] {
+            let path = dir.join(name);
+            match fs::symlink_metadata(&path) {
+                Ok(_) => paths.push(path),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => notes.push(format!("{name}：{error}")),
+            }
+        }
+    }
+    paths.extend(newest);
+    // Older GUI logs could exceed the size limit by one queued record.
+    let limit = MAX_SIZE + MAX_QUEUED_RECORD as u64;
+    for path in paths {
+        let name = path.file_name().unwrap().to_string_lossy();
+        let read = || -> Result<Vec<u8>> {
+            let file = open_log(&path)?;
+            let len = file.metadata().map_err(|error| error.to_string())?.len();
+            let mut bytes = Vec::new();
+            file.take(len.min(limit + 1)).read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+            Ok(bytes)
+        };
+        match read() {
+            Ok(mut bytes) if !bytes.is_empty() => {
+                if bytes.len() as u64 > limit {
+                    notes.push(format!("{name} 超过读取上限，内容已截断。"));
+                    bytes.truncate(limit as usize);
+                }
+                visit(&format!("--- {name} ---"));
+                visit(&String::from_utf8_lossy(&bytes));
+            }
+            Ok(_) => {}
+            Err(error) => notes.push(format!("{name}：{error}")),
+        }
+    }
+    if notes.len() > 3 {
+        let additional = notes.len() - 3;
+        notes.truncate(3);
+        notes.push(format!("另有 {additional} 项读取异常。"));
+    }
+    Ok(notes)
+}
+
+pub fn save_watcher_snapshot(text: &str) -> Result<PathBuf> {
+    let dir = current_directory()?;
+    Session::new_gui(&dir, "watcher")?.write(text)?;
+    Ok(dir)
+}
+
 pub fn write_export<T>(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> Result<T>) -> Result<T> {
     let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
@@ -578,8 +657,11 @@ struct GuiFiles {
     omitted: bool,
 }
 
+#[derive(Clone, Copy)]
+pub enum GuiSource { Program, Receiver, Headset }
+
 enum WriteRequest {
-    Record { text: String, headset: bool },
+    Record { text: String, source: GuiSource },
     Flush(mpsc::Sender<GuiFiles>),
     Stop,
 }
@@ -603,14 +685,12 @@ impl GuiLog {
         let omitted = log.omitted.clone();
         let worker = thread::Builder::new().name("gui-log".into())
             .spawn(move || {
-                let directory = std::env::current_exe().map_err(|e| e.to_string())
-                    .and_then(|exe| beside(&exe));
-                write_gui_logs(receiver, &error, &omitted, directory);
+                write_gui_logs(receiver, &error, &omitted, current_directory());
             })?;
         Ok((log, worker))
     }
 
-    pub fn record(&self, text: String, headset: bool) {
+    pub fn record(&self, text: String, source: GuiSource) {
         if text.len() > MAX_QUEUED_RECORD {
             let mut end = MAX_QUEUED_RECORD - '…'.len_utf8();
             while !text.is_char_boundary(end) {
@@ -618,14 +698,14 @@ impl GuiLog {
             }
             let text = format!("{}…", &text[..end]);
             self.omitted.store(true, Ordering::Relaxed);
-            self.enqueue(text, headset);
+            self.enqueue(text, source);
         } else {
-            self.enqueue(text, headset);
+            self.enqueue(text, source);
         }
     }
 
-    fn enqueue(&self, text: String, headset: bool) {
-        if let Err(error) = self.sender.try_send(WriteRequest::Record { text, headset }) {
+    fn enqueue(&self, text: String, source: GuiSource) {
+        if let Err(error) = self.sender.try_send(WriteRequest::Record { text, source }) {
             self.omitted.store(true, Ordering::Relaxed);
             let message = match error {
                 TrySendError::Full(_) => "日志写入队列已满，部分日志未写入磁盘",
@@ -644,6 +724,14 @@ impl GuiLog {
         self.send_before(WriteRequest::Flush(sender), deadline)?;
         receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .map_err(log_wait_error)
+    }
+
+    pub fn flush_for_diagnosis(&self) -> Result<()> {
+        let files = self.files(Instant::now() + LOG_WAIT)?;
+        if files.omitted {
+            return Err("本次运行有日志未能完整写入磁盘。".into());
+        }
+        Ok(())
     }
 
     pub fn export(log: Option<&Self>, headset: bool, recent: &RecentLines, output: &mut impl Write) -> Result<bool> {
@@ -730,9 +818,10 @@ fn write_gui_logs(
         report(message.clone());
     }
     let mut headset = None;
+    let mut receiver_log = None;
     let mut deadline: Option<Instant> = None;
-    let flush = |headset: &Option<Result<Session>>| {
-        for session in program.iter().chain(headset.iter().filter_map(|item| item.as_ref().ok())) {
+    let flush = |headset: &Option<Result<Session>>, receiver: &Option<Result<Session>>| {
+        for session in program.iter().chain(headset.iter().flatten()).chain(receiver.iter().flatten()) {
             if let Err(message) = session.flush() {
                 report(message);
             }
@@ -745,9 +834,14 @@ fn write_gui_logs(
             None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
         match request {
-            Ok(WriteRequest::Record { text, headset: is_headset }) => {
-                let stamped = if is_headset {
-                    let session = headset.get_or_insert_with(|| open("headset"));
+            Ok(WriteRequest::Record { text, source }) => {
+                let destination = match source {
+                    GuiSource::Program => None,
+                    GuiSource::Receiver => Some((&mut receiver_log, "receiver")),
+                    GuiSource::Headset => Some((&mut headset, "headset")),
+                };
+                if let Some((destination, family)) = destination {
+                    let session = destination.get_or_insert_with(|| open(family));
                     match session {
                         Ok(session) => {
                             if let Err(message) = session.append(&text) {
@@ -756,19 +850,16 @@ fn write_gui_logs(
                         }
                         Err(message) => report(message.clone()),
                     }
-                    format!("[{}] {text}", backend::timestamp())
-                } else {
-                    text
-                };
+                }
                 if let Ok(session) = &program
-                    && let Err(message) = session.append(&stamped)
+                    && let Err(message) = session.append(&text)
                 {
                     report(message);
                 }
                 deadline.get_or_insert_with(|| Instant::now() + WRITE_INTERVAL);
             }
             Ok(WriteRequest::Flush(reply)) => {
-                flush(&headset);
+                flush(&headset, &receiver_log);
                 deadline = None;
                 let _ = reply.send(GuiFiles {
                     program: program.as_ref().ok().map(Session::run_files),
@@ -777,11 +868,11 @@ fn write_gui_logs(
                 });
             }
             Err(RecvTimeoutError::Timeout) => {
-                flush(&headset);
+                flush(&headset, &receiver_log);
                 deadline = None;
             }
             Ok(WriteRequest::Stop) | Err(RecvTimeoutError::Disconnected) => {
-                flush(&headset);
+                flush(&headset, &receiver_log);
                 break;
             }
         }
@@ -840,19 +931,44 @@ mod tests {
         let log = GuiLog { sender, error: Arc::default(), omitted: Arc::default() };
         let (error, omitted, destination) = (log.error.clone(), log.omitted.clone(), dir.clone());
         let worker = thread::spawn(move || write_gui_logs(receiver, &error, &omitted, Ok(destination)));
-        log.record("app only".into(), false);
-        log.record("headset entry".into(), true);
+        log.record("app only".into(), GuiSource::Program);
+        log.record("receiver entry".into(), GuiSource::Receiver);
+        log.record("headset entry".into(), GuiSource::Headset);
         let files = log.files(Instant::now() + LOG_WAIT).unwrap();
         assert!(!files.omitted);
         let mut program = Vec::new();
         files.program.unwrap().stream(&mut program).unwrap();
         let program = String::from_utf8(program).unwrap();
-        assert!(program.contains("app only") && program.contains("headset entry"));
+        assert!(program.contains("app only") && program.contains("headset entry") && program.contains("receiver entry"));
         let mut headset = Vec::new();
         files.headset.unwrap().stream(&mut headset).unwrap();
         assert_eq!(headset, b"headset entry\n");
+        let mut receiver_text = String::new();
+        let notes = scan_history(&dir, "receiver", |chunk| receiver_text.push_str(chunk)).unwrap();
+        assert!(notes.is_empty());
+        assert!(receiver_text.contains("receiver entry"));
+        assert!(!receiver_text.contains("app only") && !receiver_text.contains("headset entry"));
         log.finish(worker).unwrap();
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn receiver_rotation_limits_each_file_and_keeps_latest_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Session::new_gui(dir.path(), "receiver").unwrap();
+        let record = "r".repeat(MAX_SIZE as usize - 100);
+        for _ in 0..=RETAINED_FILES {
+            session.append(&record).unwrap();
+            session.append("x".repeat(110).as_str()).unwrap();
+        }
+        session.append("[ERROR] latest receiver issue").unwrap();
+        session.flush().unwrap();
+        let files: Vec<_> = fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap()).collect();
+        assert_eq!(files.len(), RETAINED_FILES);
+        assert!(files.iter().all(|file| file.metadata().unwrap().len() <= MAX_SIZE));
+        let mut found = false;
+        scan_history(dir.path(), "receiver", |chunk| found |= chunk.contains("latest receiver issue")).unwrap();
+        assert!(found);
     }
 
     #[test]

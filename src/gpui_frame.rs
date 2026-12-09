@@ -18,13 +18,14 @@ fn share_logs(lines: Vec<String>) {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum FrameAction { Setup, Uninstall }
+enum FrameAction { Setup, Uninstall, Diagnose }
 
 enum Event {
     Probe(FrameAction, Ipv4Addr, String, Result<Probe, String>),
     Log(String),
     Execute(Outcome),
     Uninstall(Result<(), String>),
+    Diagnose(Result<crate::diagnostics::WatcherResult, String>),
 }
 pub struct FrameUi {
     scan: Option<Scan>,
@@ -49,6 +50,7 @@ pub struct FrameUi {
     log: Option<logs::GuiLog>,
     demo: bool,
     result: Option<frame::SetupResult>,
+    diagnosis: Option<Result<crate::diagnostics::WatcherResult, String>>,
 }
 impl Drop for FrameUi {
     fn drop(&mut self) {
@@ -80,6 +82,7 @@ impl FrameUi {
             log: None,
             demo,
             result: None,
+            diagnosis: None,
         };
         if demo {
             this.status = "演示模式：不会连接网络或修改头显。".into();
@@ -172,8 +175,12 @@ impl FrameUi {
                 };
                 if let Some(error) = error {
                     self.scan_failed(error);
-                } else if self.receiver.is_none() && self.lines.is_empty() {
-                    self.status = summary.into();
+                } else {
+                    let show_summary = self.receiver.is_none() && self.preview.is_none() && self.lines.is_empty();
+                    self.record(format!("头显扫描完成，发现 {} 个候选。{summary}", self.candidates.len()));
+                    if show_summary {
+                        self.status = summary.into();
+                    }
                 }
                 self.scan = None;
                 if std::mem::take(&mut self.rescan_pending) {
@@ -193,10 +200,13 @@ impl FrameUi {
                             self.preview = Some((action, ip, username, probe));
                             self.status_error = false;
                             self.status = "请核对并信任主机指纹。".into();
-                            if self.trust_new && action == FrameAction::Setup { self.execute(); }
+                            if self.trust_new && action != FrameAction::Uninstall { self.execute(); }
                         }
-                        Ok(_) => self.error("连接信息已变化，请重新确认。".into()),
-                        Err(e) => self.error(e),
+                        Ok(_) => self.connection_error(action, "连接信息已变化，请重新确认。".into()),
+                        Err(e) => {
+                            let error = if action == FrameAction::Diagnose { format!("头显 {ip}：{e}") } else { e };
+                            self.connection_error(action, error);
+                        }
                     }
                 }
                 Some(Ok(Event::Log(line))) => {
@@ -224,6 +234,10 @@ impl FrameUi {
                         }
                         Err(error) => self.error(format!("卸载未完成。{error}")),
                     }
+                }
+                Some(Ok(Event::Diagnose(result))) => {
+                    self.receiver = None;
+                    self.finish_diagnosis(result);
                 }
                 Some(Err(mpsc::TryRecvError::Disconnected)) => {
                     self.receiver = None;
@@ -258,20 +272,45 @@ impl FrameUi {
         self.status_error = true;
         self.record(format!("[ERROR] {error}"));
     }
+    fn connection_error(&mut self, action: FrameAction, error: String) {
+        if action == FrameAction::Diagnose {
+            self.finish_diagnosis(Err(error));
+        } else {
+            self.error(error);
+        }
+    }
+    fn finish_diagnosis(&mut self, result: Result<crate::diagnostics::WatcherResult, String>) {
+        self.preview = None;
+        self.password.zeroize();
+        self.status = "头显自启诊断已返回，详情见「运行诊断」。".into();
+        self.status_error = result.is_err();
+        let message = match &result {
+            Ok(snapshot) => format!("已读取 {} 的 SteamOS 自启诊断。", snapshot.target),
+            Err(error) => format!("[ERROR] 读取 SteamOS 自启诊断失败：{error}"),
+        };
+        self.record(message);
+        self.diagnosis = Some(result);
+    }
     fn probe(&mut self, action: FrameAction) {
         if self.busy() { return; }
-        self.result = None;
+        if action != FrameAction::Diagnose { self.result = None; }
         self.error_dialog = None;
         let Ok(ip) = self.ip.trim().parse::<Ipv4Addr>() else {
-            self.error("请输入有效的 IPv4 地址。".into());
+            self.connection_error(action, "请输入有效的 IPv4 地址。".into());
             return;
         };
         if self.username.trim().is_empty() || self.password.is_empty() {
-            self.error("请填写用户名和 SSH 密码。".into());
+            self.connection_error(action, "请填写用户名和 SSH 密码。".into());
             return;
         }
         self.status = "正在读取 SSH 主机密钥；尚未发送密码…".into();
         self.status_error = false;
+        let operation = match action {
+            FrameAction::Setup => "设置",
+            FrameAction::Uninstall => "卸载自启服务",
+            FrameAction::Diagnose => "读取自启诊断",
+        };
+        self.record(format!("连接头显 {ip}，操作：{operation}。"));
         let username = self.username.trim().to_owned();
         let (tx, rx) = mpsc::channel();
         self.receiver = Some(rx);
@@ -284,7 +323,7 @@ impl FrameUi {
             return;
         };
         if self.ip.trim() != ip.to_string() || self.username.trim() != username {
-            self.error("连接信息已变化，请重新确认。".into());
+            self.connection_error(action, "连接信息已变化，请重新确认。".into());
             return;
         }
         let credentials = Credentials {
@@ -295,6 +334,7 @@ impl FrameUi {
         self.status = match action {
             FrameAction::Setup => "正在通过 SSH 设置并复查…",
             FrameAction::Uninstall => "正在卸载头显自启服务…",
+            FrameAction::Diagnose => "正在读取头显自启状态和日志…",
         }.into();
         self.status_error = false;
         let (tx, rx) = mpsc::sync_channel(256);
@@ -306,6 +346,10 @@ impl FrameUi {
                     |line| { let _ = tx.send(Event::Log(line)); })),
                 FrameAction::Uninstall => Event::Uninstall(frame::uninstall(ip, &preview.fingerprint,
                     preview.previous.as_deref(), credentials)),
+                FrameAction::Diagnose => Event::Diagnose(frame::diagnose_watcher(ip, &preview.fingerprint,
+                    preview.previous.as_deref(), credentials).map(|snapshot| {
+                        crate::diagnostics::WatcherResult::collect(ip.to_string(), snapshot)
+                    }).map_err(|error| format!("头显 {ip}：{error}"))),
             };
             let _ = tx.send(result);
         });
@@ -348,7 +392,8 @@ impl FrameUi {
         self.lines.push(&line);
         self.pending_logs.push(&line);
         if let Some(log) = &self.log {
-            log.record(line, true);
+            let entry = format!("[{}] {line}", crate::backend::timestamp());
+            log.record(entry, logs::GuiSource::Headset);
         }
     }
     pub fn take_log(&mut self) -> Vec<String> {

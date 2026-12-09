@@ -566,6 +566,73 @@ pub fn headset_service_log(ip: Ipv4Addr, credentials: Credentials) -> Result<Str
     }
 }
 
+pub struct WatcherDiagnosis {
+    pub status: String,
+    pub history: String,
+    pub notes: Vec<String>,
+}
+
+pub fn diagnose_watcher(
+    ip: Ipv4Addr, expected: &str, previous: Option<&str>, credentials: Credentials,
+) -> Result<WatcherDiagnosis, String> {
+    let session = confirmed_session(ip, expected, previous, &credentials)?;
+    let read_status = format!(r#"export LC_ALL=C
+systemctl show --no-pager -p LoadState -p ActiveState -p SubState -p UnitFileState -p Result -- {WATCH_SERVICE} || :
+printf '\n--- iw reg get ---\n'
+iw reg get"#);
+    let (exit, output) = command(&session, &read_status, None, COMMAND_OUTPUT_LIMIT, &mut |_| {})?;
+    let (unit, regdom) = output.split_once("--- iw reg get ---\n").unwrap_or((&output, ""));
+    let property = |name| unit.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        (key == name).then_some(value)
+    }).filter(|value| !value.is_empty()).unwrap_or("未知");
+    let active = property("ActiveState");
+    let load = property("LoadState");
+    let (global, phy0) = regdom_regions(regdom);
+    let status = credentials.redact(format!(
+        "自启状态 {load} / {active} / {} · 开机配置 {} · 最近退出结果 {}\n区域 global={}，phy#0={}",
+        property("SubState"), property("UnitFileState"), property("Result"),
+        global.unwrap_or("未知"), phy0.unwrap_or("未知")));
+    let mut notes = Vec::new();
+    if exit != 0 || global.is_none() || phy0.is_none() {
+        notes.push("未能完整读取当前区域。".into());
+    }
+    if active == "failed" {
+        notes.push("自启服务当前处于失败状态。".into());
+    } else if load == "not-found" {
+        notes.push("头显未安装本工具的自启服务。".into());
+    }
+    if let (Some(global), Some(phy0)) = (global, phy0)
+        && (global != "US" || phy0 != "US")
+    {
+        notes.push("当前全局区域与 phy#0 尚未同时设为 US。".into());
+    }
+    let mut history = match watcher_command(&session, &credentials, &watcher_export(), WATCH_LOG_EXPORT_LIMIT) {
+        Ok(history) => credentials.redact(history),
+        Err(error) => {
+            notes.push(format!("读取自启日志失败：{}", credentials.redact(error)));
+            String::new()
+        }
+    };
+    if history.trim().is_empty() {
+        let journal = format!(
+            "journalctl --no-pager --quiet -u {WATCH_SERVICE} -n 60 -o short-iso | tail -c 49152"
+        );
+        let command = format!("bash -o pipefail -c {}", shell_quote(&journal));
+        match watcher_command(&session, &credentials, &command, 48 * 1024) {
+            Ok(output) if output.trim().is_empty() => {
+                notes.push("未找到独立自启日志或该服务的 journal 记录。".into());
+            }
+            Ok(output) => {
+                notes.push("显示该服务最近的 SteamOS journal 记录。".into());
+                history = format!("--- SteamOS journal ---\n{}", credentials.redact(output));
+            }
+            Err(error) => notes.push(format!("读取 SteamOS journal 失败：{}", credentials.redact(error))),
+        }
+    }
+    Ok(WatcherDiagnosis { status, history, notes })
+}
+
 pub struct Credentials {
     pub username: String,
     pub password: String,
@@ -615,7 +682,10 @@ fn command(
     limit: usize,
     log: &mut impl FnMut(String),
 ) -> Result<(i32, String), String> {
-    log(format!("$ {code}"));
+    // Log the command header and its results. Embedded scripts are source code, not events.
+    let first = code.lines().next().unwrap_or(code);
+    let continuation = if first.len() < code.len() { " …" } else { "" };
+    log(format!("$ {first}{continuation}"));
     let mut channel = session.channel_session().map_err(|e| e.to_string())?;
     // Merge both streams before reading so neither SSH stream can block the other.
     channel.handle_extended_data(ssh2::ExtendedData::Merge).map_err(|e| e.to_string())?;
@@ -731,17 +801,23 @@ mv -f -- "$tmp" "$p"
 trap - EXIT"#, after=shell_quote(after))
 }
 fn reg_is_us(output: &str) -> bool {
+    regdom_regions(output) == (Some("US"), Some("US"))
+}
+
+fn regdom_regions(output: &str) -> (Option<&str>, Option<&str>) {
     let mut section = "";
-    let mut global = false;
-    let mut phy0 = false;
+    let mut global = None;
+    let mut phy0 = None;
     for line in output.lines() {
-        if line == "global" || line.starts_with("phy#") { section = line; }
-        if line.trim_start().starts_with("country US:") {
-            if section == "global" { global = true; }
-            if section.starts_with("phy#0") { phy0 = true; }
+        if line == "global" || line.starts_with("phy#") {
+            section = line.split_whitespace().next().unwrap_or(line);
+        }
+        if let Some((country, _)) = line.trim_start().strip_prefix("country ").and_then(|s| s.split_once(':')) {
+            if section == "global" { global = Some(country); }
+            if section == "phy#0" { phy0 = Some(country); }
         }
     }
-    global && phy0
+    (global, phy0)
 }
 fn confirm_regdom(
     run: &mut impl FnMut(&str) -> Result<String, String>,

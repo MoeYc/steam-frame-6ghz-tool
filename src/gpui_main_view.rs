@@ -22,7 +22,7 @@ pub(crate) struct Dashboard {
 #[derive(Clone, Copy)]
 enum MainModal { SetUs, EnableAuto, DisableAuto, CleanupAuto, UpdateService, ExitDuringExport }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Page { Local, Headset, Settings }
+enum Page { Local, Headset, Diagnostics, Settings }
 
 impl Dashboard {
     fn new(demo: bool, program_log: Option<logs::GuiLog>, cx: &mut Context<Self>) -> Self {
@@ -30,12 +30,13 @@ impl Dashboard {
             let Some(this) = this.upgrade() else { break };
             let interval = this.update(cx, |view, cx| {
                 let changed = view.data.poll_background();
+                let watcher_changed = view.poll_watcher_diagnosis(cx);
                 let animating = view.page == Page::Local && view.data.refreshing;
                 let close_unblocked = view.close_blocked && !view.operations_pending(cx);
                 if close_unblocked {
                     view.close_blocked = false;
                 }
-                if changed || animating || close_unblocked {
+                if changed || watcher_changed || animating || close_unblocked {
                     cx.notify();
                 }
                 if animating { Duration::from_millis(16) } else { Duration::from_millis(180) }
@@ -341,6 +342,9 @@ impl Render for Dashboard {
             .child(tab(self.page == Page::Headset)
                 .child(Button::new("headset-tab").label("头显设置").ghost()
                     .on_click(cx.listener(|this, _, window, cx| this.show_headset(window, cx)))))
+            .child(tab(self.page == Page::Diagnostics)
+                .child(Button::new("diagnostics-tab").label("运行诊断").ghost()
+                    .on_click(cx.listener(|this, _, window, cx| this.show_diagnostics(window, cx)))))
             .child(tab(self.page == Page::Settings)
                 .child(Button::new("settings-tab").label("其他设置").ghost()
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -393,6 +397,7 @@ impl Render for Dashboard {
         let page = match self.page {
             Page::Local => content.into_any_element(),
             Page::Headset => self.frame.as_ref().expect("headset page initialized").clone().into_any_element(),
+            Page::Diagnostics => self.diagnostics_page(cx).into_any_element(),
             Page::Settings => self.settings_page(cx).into_any_element(),
         };
         self.close_blocked = self.close_blocked && self.operations_pending(cx);
@@ -454,14 +459,15 @@ pub(crate) fn open(demo: bool) {
             cx.new(|cx| Root::new(view, window, cx))
         }).expect("could not open GPUI window");
     });
-    if let Some((log, worker)) = worker
-        && let Err(error) = log.finish(worker)
-    {
-        rfd::MessageDialog::new()
-            .set_title("退出时日志可能未保存完整")
-            .set_description(error)
-            .set_level(rfd::MessageLevel::Warning)
-            .show();
+    if let Some((log, worker)) = worker {
+        log.record(format!("[{}] 程序正常退出。", backend::timestamp()), logs::GuiSource::Program);
+        if let Err(error) = log.finish(worker) {
+            rfd::MessageDialog::new()
+                .set_title("退出时日志可能未保存完整")
+                .set_description(error)
+                .set_level(rfd::MessageLevel::Warning)
+                .show();
+        }
     }
 }
 
@@ -709,6 +715,14 @@ mod interaction_tests {
         handle.update(cx, |view, _, _| {
             assert_eq!(view.page, Page::Headset);
             assert!(view.frame.is_some());
+        }).unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("diagnostics-tab", cx);
+        }).unwrap();
+        handle.update(cx, |view, _, _| {
+            assert_eq!(view.page, Page::Diagnostics);
+            assert!(view.data.diagnostics.refreshing());
         }).unwrap();
     }
 

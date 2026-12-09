@@ -80,6 +80,18 @@ impl FrameView {
         self.workflow.receiver.is_some()
     }
 
+    pub(crate) fn take_diagnosis(&mut self) -> Option<Result<crate::diagnostics::WatcherResult, String>> {
+        self.workflow.diagnosis.take()
+    }
+
+    pub(crate) fn diagnosis_ready(&self) -> bool {
+        self.workflow.diagnosis.is_some()
+    }
+
+    pub(crate) fn setup_result(&self) -> Option<frame::SetupResult> {
+        self.workflow.result
+    }
+
     pub(crate) fn export_pending(&self) -> bool {
         self.export_receiver.is_some()
             || self.service_export_receiver.is_some()
@@ -242,6 +254,9 @@ impl Render for FrameView {
                     .child(Button::new("export-service-log").label("导出头显日志")
                         .ghost().small().text_color(rgb(MUTED)).disabled(busy || self.workflow.demo)
                         .on_click(cx.listener(|this, _, window, cx| this.export_service_log(window, cx))))
+                    .child(Button::new("diagnose-watcher").label("读取自启诊断")
+                        .ghost().small().disabled(busy || self.workflow.demo)
+                        .on_click(cx.listener(|this, _, window, cx| this.run_probe(FrameAction::Diagnose, window, cx))))
                     .child(Button::new("uninstall-headset-service").label("卸载头显自启服务")
                         .ghost().small().text_color(rgb(ERROR)).disabled(busy || self.workflow.demo)
                         .on_click(cx.listener(|this, _, window, cx| this.run_probe(FrameAction::Uninstall, window, cx))))
@@ -274,6 +289,8 @@ impl Render for FrameView {
                 .when(changed, |card| card.child(Self::muted("SSH 主机指纹已更改。请核对指纹和目标设备。")))
                 .child(Self::muted(if uninstall {
                     "将停止并移除自启服务、服务备份和头显日志。US 区域设置会保留。"
+                } else if action == FrameAction::Diagnose {
+                    "请通过可信渠道核对指纹。继续后将读取当前状态和自启脚本日志。"
                 } else {
                     "请通过可信渠道核对指纹。继续后将设置 US 并安装自动维护服务。"
                 }))

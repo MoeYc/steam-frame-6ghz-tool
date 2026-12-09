@@ -1,0 +1,318 @@
+use crate::{logs::{self, GuiLog, RecentLines}, service, ui_log::{self, Level}};
+use std::{path::PathBuf, sync::mpsc::{self, Receiver}, thread};
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Source {
+    #[default]
+    Program,
+    Receiver,
+    WindowsService,
+    Headset,
+    Watcher,
+}
+
+impl Source {
+    pub const ALL: [Self; 5] = [Self::Program, Self::Receiver, Self::WindowsService, Self::Headset, Self::Watcher];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Program => "软件本身",
+            Self::Receiver => "接收器操作",
+            Self::WindowsService => "Windows 自启服务",
+            Self::Headset => "SteamOS 头显操作",
+            Self::Watcher => "SteamOS 自启脚本",
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct History {
+    pub raw: RecentLines,
+    pub issues: RecentLines,
+    pub errors: usize,
+    pub warnings: usize,
+    pub notes: Vec<String>,
+}
+
+impl History {
+    pub fn add(&mut self, text: &str) {
+        self.add_lines(text, false);
+    }
+
+    fn add_lines(&mut self, text: &str, legacy_commands: bool) {
+        let mut command_body = false;
+        for line in text.lines().filter(|line| !line.trim().is_empty()) {
+            self.raw.push(line);
+            let body = message(line);
+            if legacy_commands {
+                // Older SSH operation logs include complete multiline shell scripts.
+                if body.starts_with("$ ") {
+                    command_body = true;
+                    continue;
+                }
+                if timestamped(line) || body.starts_with("[exit ") || body.starts_with("[ERROR] ") {
+                    command_body = false;
+                }
+                if command_body { continue; }
+            }
+            match severity(line) {
+                Level::Info => continue,
+                Level::Warning => self.warnings += 1,
+                Level::Error => self.errors += 1,
+            }
+            self.issues.push(line);
+        }
+    }
+}
+
+fn timestamped(line: &str) -> bool {
+    line.as_bytes().get(0..12).is_some_and(|prefix| {
+        prefix[0] == b'[' && prefix[5] == b'-' && prefix[8] == b'-' && prefix[11] == b'T'
+    })
+}
+
+fn message(line: &str) -> &str {
+    if timestamped(line) {
+        return line.split_once("] ").map_or(line, |(_, body)| body);
+    }
+    if line.as_bytes().get(19..21) == Some(b"Z ") {
+        return &line[21..];
+    }
+    line
+}
+
+pub fn severity(line: &str) -> Level {
+    let body = message(line);
+    if body.starts_with("$ ") || (body.starts_with("--- ") && body.ends_with(" ---")) {
+        return Level::Info;
+    }
+    match ui_log::level(body) {
+        Level::Info => {
+            let lower = body.to_ascii_lowercase();
+            if ["error ", "error:", "[error]", "fatal:", "failed:", "traceback (", "[fatal]"]
+                .iter().any(|prefix| lower.starts_with(prefix))
+                || ["timed out", "connection refused", "connection reset", " failed with result ",
+                    " main process exited, ", "失败。", "超时，"]
+                    .iter().any(|needle| lower.contains(needle))
+            {
+                Level::Error
+            } else if ["[warning]", "[warn]", "warning:", "warn:"].iter().any(|prefix| lower.starts_with(prefix))
+                || ["6G NOT Support", "环境异常", "待确认", "输出已截断", "connection closed"]
+                    .iter().any(|needle| body.contains(needle))
+            {
+                Level::Warning
+            } else {
+                Level::Info
+            }
+        }
+        level => level,
+    }
+}
+
+#[derive(Default)]
+pub struct LogView {
+    pub directory: Option<PathBuf>,
+    pub legacy_directories: Vec<PathBuf>,
+    pub history: History,
+}
+
+impl LogView {
+    fn read(directory: crate::protocol::Result<PathBuf>, family: &str) -> Self {
+        let mut view = Self::default();
+        match directory {
+            Ok(dir) => {
+                view.scan(&dir, family);
+                if dir.is_dir() { view.directory = Some(dir); }
+            }
+            Err(error) => view.history.notes.push(error),
+        }
+        view
+    }
+
+    fn scan(&mut self, dir: &std::path::Path, family: &str) -> bool {
+        let mut found = false;
+        match logs::scan_history(dir, family, |text| {
+            found = true;
+            self.history.add_lines(text, matches!(family, "program" | "headset"));
+        }) {
+            Ok(notes) => self.history.notes.extend(notes),
+            Err(error) => self.history.notes.push(error),
+        }
+        found
+    }
+
+    fn windows_service() -> Self {
+        let mut view = Self::default();
+        let primary = match service::log_directory() {
+            Ok(dir) => Some(dir),
+            Err(error) => {
+                view.history.notes.push(error);
+                None
+            }
+        };
+        match service::legacy_log_directories() {
+            Ok(dirs) => for dir in dirs {
+                if primary.as_ref() == Some(&dir) || view.legacy_directories.contains(&dir) { continue; }
+                if view.scan(&dir, "auto") {
+                    view.legacy_directories.push(dir);
+                }
+            },
+            Err(error) => view.history.notes.push(format!("无法定位旧版日志：{error}")),
+        }
+        if let Some(dir) = primary {
+            view.scan(&dir, "auto");
+            if dir.is_dir() { view.directory = Some(dir); }
+        }
+        if view.directory.is_none() && !view.legacy_directories.is_empty() {
+            view.directory = view.legacy_directories.pop();
+        }
+        view
+    }
+
+    fn fallback(&mut self, recent: &RecentLines) {
+        if self.history.raw.is_empty() && !recent.is_empty() {
+            self.history.notes.push("当前显示本次运行的内存日志。".into());
+            for record in recent.iter() {
+                self.history.add(record);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct LocalLogs {
+    program: LogView,
+    receiver: LogView,
+    service: LogView,
+    headset: LogView,
+    watcher: LogView,
+}
+
+pub struct WatcherResult {
+    pub target: String,
+    pub checked_at: String,
+    pub status: String,
+    pub view: LogView,
+}
+
+impl WatcherResult {
+    pub fn collect(target: String, snapshot: crate::frame::WatcherDiagnosis) -> Self {
+        let checked_at = crate::backend::timestamp();
+        let mut history = History::default();
+        let context = format!("头显 {target} · {checked_at}\n{}", snapshot.status);
+        history.add(&context);
+        history.add(&snapshot.history);
+        history.notes = snapshot.notes;
+        let contents = format!("{context}\n{}\n\n{}", history.notes.join("\n"), snapshot.history);
+        let directory = match logs::save_watcher_snapshot(&contents) {
+            Ok(dir) => Some(dir),
+            Err(error) => {
+                history.notes.push(format!("本地快照保存失败：{error}"));
+                None
+            }
+        };
+        Self { target, checked_at, status: snapshot.status, view: LogView { directory, history, ..LogView::default() } }
+    }
+}
+
+#[derive(Default)]
+pub struct Diagnostics {
+    pub source: Source,
+    pub issues_only: bool,
+    pub action_error: Option<String>,
+    pub watcher: Option<WatcherResult>,
+    pub watcher_error: Option<String>,
+    local: LocalLogs,
+    receiver: Option<Receiver<LocalLogs>>,
+}
+
+impl Diagnostics {
+    pub fn refreshing(&self) -> bool {
+        self.receiver.is_some()
+    }
+
+    pub fn refresh(
+        &mut self, writer: Option<GuiLog>, program: RecentLines, receiver: RecentLines,
+        service: RecentLines, demo: bool,
+    ) {
+        if self.refreshing() { return; }
+        self.action_error = None;
+        let (tx, rx) = mpsc::channel();
+        self.receiver = Some(rx);
+        thread::spawn(move || {
+            let mut local = LocalLogs::default();
+            if !demo {
+                let flush = writer.as_ref().map(GuiLog::flush_for_diagnosis);
+                let dir = logs::current_directory();
+                local.program = LogView::read(dir.clone(), "program");
+                local.receiver = LogView::read(dir.clone(), "receiver");
+                local.headset = LogView::read(dir.clone(), "headset");
+                local.watcher = LogView::read(dir, "watcher");
+                local.service = LogView::windows_service();
+                if let Some(Err(error)) = flush {
+                    for view in [&mut local.program, &mut local.receiver, &mut local.headset] {
+                        view.history.notes.push(error.clone());
+                    }
+                }
+            }
+            local.program.fallback(&program);
+            local.receiver.fallback(&receiver);
+            local.service.fallback(&service);
+            let _ = tx.send(local);
+        });
+    }
+
+    pub fn poll(&mut self) -> bool {
+        match self.receiver.as_ref().map(Receiver::try_recv) {
+            Some(Ok(local)) => self.local = local,
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.action_error = Some("诊断读取线程意外结束。".into());
+            }
+            _ => return false,
+        }
+        self.receiver = None;
+        true
+    }
+
+    pub fn view(&self) -> &LogView {
+        match self.source {
+            Source::Program => &self.local.program,
+            Source::Receiver => &self.local.receiver,
+            Source::WindowsService => &self.local.service,
+            Source::Headset => &self.local.headset,
+            Source::Watcher => self.watcher.as_ref().map_or(&self.local.watcher, |result| &result.view),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostics_recognize_remote_and_local_failures_without_flagging_success() {
+        let mut history = History::default();
+        history.add_lines(concat!(
+            "[2026-12-10T00:00:00.000Z] $ sudo sh -c 'echo Error:'\n",
+            "echo '[ERROR] fallback'\n",
+            "[2026-12-10T00:00:01.000Z] [exit 3]\n",
+            "2026-12-10T00:00:02Z [WARN] Repair rate limited\n",
+            "result=0, bytes=336\n",
+            "执行结果：Ok(US)；uncertain=false\n",
+        ), true);
+        assert_eq!((history.errors, history.warnings), (1, 1));
+        assert_eq!(history.issues.iter().count(), 2);
+        assert_eq!(history.raw.iter().count(), 6);
+    }
+
+    #[test]
+    fn issues_remain_visible_after_rotated_history_exceeds_preview() {
+        let mut history = History::default();
+        history.add("[2026-12-09T00:00:00.000Z] [ERROR] retained failure");
+        history.add(&"normal activity\n".repeat(1_100));
+        assert_eq!(history.raw.iter().count(), 1_000);
+        assert!(!history.raw.iter().any(|line| line.contains("retained failure")));
+        assert_eq!(history.errors, 1);
+        assert!(history.issues.iter().any(|line| line.contains("retained failure")));
+    }
+}

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod backend;
+mod diagnostics;
 mod frame;
 mod gpui_frame;
 mod gpui_log;
