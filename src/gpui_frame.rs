@@ -24,7 +24,7 @@ enum Event {
     Probe(FrameAction, Ipv4Addr, String, Result<Probe, String>),
     Log(String),
     Execute(Outcome),
-    Uninstall(Result<(), String>),
+    Uninstall(Result<(), frame::CommandError>),
     Diagnose(Result<crate::diagnostics::WatcherResult, String>),
 }
 pub struct FrameUi {
@@ -234,7 +234,11 @@ impl FrameUi {
                             self.status_error = false;
                             self.record(self.status.clone());
                         }
-                        Err(error) => self.error(format!("卸载未完成。{error}")),
+                        Err(frame::CommandError::Unconfirmed) => {
+                            self.error(String::from(frame::CommandError::Unconfirmed));
+                            self.result = Some(frame::SetupResult::Unconfirmed);
+                        }
+                        Err(error) => self.error(format!("卸载未完成。{}", String::from(error))),
                     }
                 }
                 Some(Ok(Event::Diagnose(result))) => {
@@ -431,12 +435,12 @@ mod error_tests {
     #[test]
     fn every_final_result_opens_a_dialog_and_retains_logs() {
         for result in [frame::SetupResult::AlreadySet, frame::SetupResult::Success, frame::SetupResult::NeedsRestart,
-            frame::SetupResult::Partial, frame::SetupResult::Failed] {
+            frame::SetupResult::Partial, frame::SetupResult::Unconfirmed, frame::SetupResult::Failed] {
             let mut ui = demo_ui();
             let (tx, rx) = mpsc::channel();
             ui.receiver = Some(rx);
             tx.send(Event::Log("execution details".into())).unwrap();
-            let failed = matches!(result, frame::SetupResult::Partial | frame::SetupResult::Failed);
+            let failed = matches!(result, frame::SetupResult::Partial | frame::SetupResult::Unconfirmed | frame::SetupResult::Failed);
             tx.send(Event::Execute(Outcome {
                 result, error: failed.then(|| "failure details".into()),
             })).unwrap();

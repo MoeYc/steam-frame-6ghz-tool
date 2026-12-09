@@ -312,6 +312,7 @@ impl Render for FrameView {
                 Some(frame::SetupResult::Success) => ("设置成功", INK),
                 Some(frame::SetupResult::NeedsRestart) => ("请重启头显测试", 0x8a4b08),
                 Some(frame::SetupResult::Partial) => ("设置部分完成", ERROR),
+                Some(frame::SetupResult::Unconfirmed) => ("操作结果待确认", 0x8a4b08),
                 _ => ("操作未完成", ERROR),
             };
             page = page.child(div().absolute().inset_0().occlude().bg(rgba(0x1f3445b0)).flex().items_center().justify_center()

@@ -5,7 +5,9 @@ After=systemd-udev-trigger.service
 ConditionPathExists=/usr/bin/iw
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=all
+TimeoutStartSec=45s
 ExecStart=/usr/bin/bash /var/lib/steam-frame-6ghz-tool/regdom-watch.sh
 Restart=always
 RestartSec=5s

@@ -4,7 +4,7 @@ use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use ssh2::{HashType, KeyboardInteractivePrompt, Prompt, Session};
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::{ffi::OsStringExt, io::AsRawSocket};
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
@@ -29,9 +29,9 @@ use windows_sys::Win32::{
         },
         Ndis::IfOperStatusUp,
     },
-    Networking::WinSock::{AF_INET, NI_NAMEREQD, SOCKADDR, SOCKADDR_IN, WSADATA, WSACleanup, WSAStartup, getnameinfo},
+    Networking::WinSock::{AF_INET, NI_NAMEREQD, SD_BOTH, SOCKADDR, SOCKADDR_IN, WSADATA, WSACleanup, WSAStartup, getnameinfo, shutdown},
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 const GET_CONFIG: &str = "sudo -S -p '' cat /etc/conf.d/wireless-regdom";
 const GET_REGDOM: &str = "sudo -S -p '' sh -c 'iw reg get'";
@@ -42,6 +42,7 @@ const WATCH_UNIT: &str = include_str!("../assets/frame-regdom-watch.service");
 const WATCH_SERVICE: &str = "steam-frame-regdom-watch.service";
 const WATCH_DIR: &str = "/var/lib/steam-frame-6ghz-tool";
 const WATCH_APPLIED: &str = "/var/lib/steam-frame-6ghz-tool/regdom-watch.applied";
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 const COMMAND_OUTPUT_LIMIT: usize = 64 * 1024;
 const WATCH_LOG_EXPORT_LIMIT: usize = 516 * 1024;
 
@@ -606,7 +607,7 @@ iw reg get"#);
     let mut history = match watcher_command(&session, &credentials, &watcher_export(), WATCH_LOG_EXPORT_LIMIT) {
         Ok(history) => credentials.redact(history),
         Err(error) => {
-            notes.push(format!("读取自启日志失败：{}", credentials.redact(error)));
+            notes.push(format!("读取自启日志失败：{}", credentials.redact(error.into())));
             String::new()
         }
     };
@@ -623,7 +624,7 @@ iw reg get"#);
                 notes.push("显示该服务最近的 SteamOS journal 记录。".into());
                 history = format!("--- SteamOS journal ---\n{}", credentials.redact(output));
             }
-            Err(error) => notes.push(format!("读取 SteamOS journal 失败：{}", credentials.redact(error))),
+            Err(error) => notes.push(format!("读取 SteamOS journal 失败：{}", credentials.redact(error.into()))),
         }
     }
     Ok(WatcherDiagnosis { status, history, notes })
@@ -654,7 +655,7 @@ impl Drop for Credentials {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SetupResult { AlreadySet, Success, NeedsRestart, Partial, Failed }
+pub enum SetupResult { AlreadySet, Success, NeedsRestart, Partial, Unconfirmed, Failed }
 impl SetupResult {
     pub fn message(self) -> &'static str {
         match self {
@@ -662,6 +663,7 @@ impl SetupResult {
             Self::Success => "设置成功；自动维护已开启，请重启头显测试。",
             Self::NeedsRestart => "环境异常，本次设置不保证成功，请重启头显测试",
             Self::Partial => "设置部分完成，请查看日志中的已完成步骤和错误。",
+            Self::Unconfirmed => "头显操作结果待确认。",
             Self::Failed => "设置失败，请查看日志。",
         }
     }
@@ -673,35 +675,104 @@ pub struct Outcome {
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
+
+#[derive(Debug)]
+pub enum CommandError {
+    Failed(String),
+    TimedOutBeforeExec,
+    Unconfirmed,
+}
+
+impl From<CommandError> for String {
+    fn from(error: CommandError) -> Self {
+        match error {
+            CommandError::Failed(message) => message,
+            CommandError::TimedOutBeforeExec => "SSH 命令超时，尚未发送给头显。".into(),
+            CommandError::Unconfirmed => "SSH 命令超时，远端结果待确认，请在头显上复查。".into(),
+        }
+    }
+}
+
+struct CommandDeadline {
+    expires_at: Instant,
+    may_have_run: bool,
+}
+
+impl CommandDeadline {
+    fn wait<T>(&self, mut operation: impl FnMut() -> io::Result<T>) -> Result<T, CommandError> {
+        while Instant::now() < self.expires_at {
+            match operation() {
+                Ok(value) => return Ok(value),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    let remaining = self.expires_at.saturating_duration_since(Instant::now());
+                    thread::sleep(remaining.min(Duration::from_millis(10)));
+                }
+                Err(error) => return Err(CommandError::Failed(error.to_string())),
+            }
+        }
+        Err(if self.may_have_run {
+            CommandError::Unconfirmed
+        } else {
+            CommandError::TimedOutBeforeExec
+        })
+    }
+}
+
 fn command(
     session: &Session, code: &str, sudo_password: Option<&str>,
     limit: usize,
     log: &mut impl FnMut(String),
-) -> Result<(i32, String), String> {
+) -> Result<(i32, String), CommandError> {
     // Log the command header and its results. Embedded scripts are source code, not events.
     let first = code.lines().next().unwrap_or(code);
     let continuation = if first.len() < code.len() { " …" } else { "" };
     log(format!("$ {first}{continuation}"));
-    let mut channel = session.channel_session().map_err(|e| e.to_string())?;
-    // Merge both streams before reading so neither SSH stream can block the other.
-    channel.handle_extended_data(ssh2::ExtendedData::Merge).map_err(|e| e.to_string())?;
-    channel.exec(code).map_err(|e| e.to_string())?;
-    if let Some(password) = sudo_password {
-        let mut secret = password.as_bytes().to_vec();
-        secret.push(b'\n');
-        let result = channel.write_all(&secret);
-        secret.zeroize();
-        result.map_err(|e| e.to_string())?;
+
+    // Use one deadline for the command without changing the session's login timeout.
+    let blocking = session.is_blocking();
+    session.set_blocking(false);
+    let result = command_until(session, code, sudo_password, limit, log, Instant::now() + COMMAND_TIMEOUT);
+    if matches!(result, Err(CommandError::TimedOutBeforeExec | CommandError::Unconfirmed)) {
+        // The session owns this socket. Shut it down so a timed-out channel
+        // cannot keep waiting for the peer during session cleanup.
+        unsafe { shutdown(session.as_raw_socket() as _, SD_BOTH); }
     }
-    channel.send_eof().map_err(|e| e.to_string())?;
+    session.set_blocking(blocking);
+    result
+}
+
+fn command_until(
+    session: &Session, code: &str, sudo_password: Option<&str>,
+    limit: usize,
+    log: &mut impl FnMut(String),
+    expires_at: Instant,
+) -> Result<(i32, String), CommandError> {
+    let mut deadline = CommandDeadline { expires_at, may_have_run: false };
+    let mut channel = deadline.wait(|| session.channel_session().map_err(io::Error::from))?;
+    // Merge both streams before reading so neither SSH stream can block the other.
+    deadline.wait(|| channel.handle_extended_data(ssh2::ExtendedData::Merge).map_err(io::Error::from))?;
+    // The server may act on the exec request before its acknowledgment arrives.
+    deadline.may_have_run = true;
+    deadline.wait(|| channel.exec(code).map_err(io::Error::from))?;
+    if let Some(password) = sudo_password {
+        let mut secret = Zeroizing::new(password.as_bytes().to_vec());
+        secret.push(b'\n');
+        let mut written = 0;
+        while written < secret.len() {
+            let count = deadline.wait(|| channel.write(&secret[written..]))?;
+            if count == 0 {
+                return Err(CommandError::Failed("无法向头显命令写入 sudo 输入。".into()));
+            }
+            written += count;
+        }
+    }
+    deadline.wait(|| channel.send_eof().map_err(io::Error::from))?;
     let mut output = Vec::new();
     let mut pending = Vec::new();
     let mut buffer = [0u8; 2048];
     let mut truncated = false;
-    let started = std::time::Instant::now();
     loop {
-        if started.elapsed() > Duration::from_secs(60) { return Err("远端命令超时，结果可能不完整。".into()); }
-        let count = channel.read(&mut buffer).map_err(|e| e.to_string())?;
+        let count = deadline.wait(|| channel.read(&mut buffer))?;
         if count == 0 { break; }
         let keep = count.min(limit.saturating_sub(output.len()));
         output.extend_from_slice(&buffer[..keep]);
@@ -713,12 +784,17 @@ fn command(
         truncated |= keep < count;
     }
     if !pending.is_empty() { log(String::from_utf8_lossy(&pending).into_owned()); }
-    channel.wait_close().map_err(|e| e.to_string())?;
-    let status = channel.exit_status().map_err(|e| e.to_string())?;
+    deadline.wait(|| channel.wait_close().map_err(io::Error::from))?;
+    let status = channel.exit_status().map_err(|e| CommandError::Failed(e.to_string()))?;
+    deadline.wait(|| channel.close().map_err(io::Error::from))?;
     if truncated { log("[输出已截断]".into()); }
     log(format!("[exit {status}]"));
-    if truncated { return Err("远端输出超过大小上限，未使用不完整结果。".into()); }
-    Ok((status, String::from_utf8(output).map_err(|_| "输出不是有效 UTF-8；未继续处理")?))
+    if truncated {
+        return Err(CommandError::Failed("远端输出超过大小上限，未使用不完整结果。".into()));
+    }
+    let output = String::from_utf8(output)
+        .map_err(|_| CommandError::Failed("输出不是有效 UTF-8；未继续处理".into()))?;
+    Ok((status, output))
 }
 #[derive(Debug)]
 struct ConfigPlan { content: String, changed: bool, abnormal: bool }
@@ -839,7 +915,13 @@ fn watcher_version() -> String {
 fn watcher_probe() -> String {
     let (script, unit) = watcher_paths();
     format!(r#"set -eu
-command -v iw >/dev/null; command -v stdbuf >/dev/null; command -v awk >/dev/null; command -v tr >/dev/null; command -v sha256sum >/dev/null; command -v systemctl >/dev/null; command -v findmnt >/dev/null; command -v flock >/dev/null
+export PATH=/usr/bin:/bin
+for cmd in awk cat chmod cp cut date dirname findmnt flock grep install iw mktemp mv python3 rm sha256sum sleep stat systemctl systemd-notify tr wc; do
+  if ! command -v "$cmd" >/dev/null; then
+    printf 'Required command not available: %s\n' "$cmd" >&2
+    exit 1
+  fi
+done
 test "$(findmnt -T /var -n -o TARGET)" = /var
 grep -Fxq '/etc/systemd/system/*.service' /usr/lib/rauc/atomic-update-keep.conf
 grep -Fxq '/etc/systemd/system/*.wants/**' /usr/lib/rauc/atomic-update-keep.conf
@@ -876,6 +958,11 @@ exec 9</var/lib
 flock -w 5 -x 9
 state=$(sh -c {probe})
 if test "$state" = ready; then exit 0; fi
+watch_script={script_content}
+if ! /usr/bin/bash -c "$watch_script" regdom-watch --check-listener; then
+  printf 'Cannot subscribe to regulatory events using Python 3 on this headset.\n' >&2
+  exit 1
+fi
 install -d -m 755 {dir}
 install -d -m 700 {dir}/logs
 # Invalidate the previous confirmation before making any changes.
@@ -888,7 +975,7 @@ if test ! -e {script} || test "$(sha256sum {script} | cut -d ' ' -f1)" != {scrip
   fi
   tmp=$(mktemp /var/lib/steam-frame-6ghz-tool/.regdom-watch.XXXXXX)
   trap 'rm -f -- "$tmp"' EXIT
-  printf %s {script_content} > "$tmp"
+  printf %s "$watch_script" > "$tmp"
   chmod 755 "$tmp"
   mv -f -- "$tmp" {script}
   trap - EXIT
@@ -910,8 +997,8 @@ test "$(sha256sum {script} | cut -d ' ' -f1)" = {script_hash}
 test "$(sha256sum {unit} | cut -d ' ' -f1)" = {unit_hash}
 systemctl daemon-reload
 systemctl enable {service}
+# The restart job waits for READY=1 from the Type=notify service.
 systemctl restart {service}
-sleep 2
 systemctl is-enabled --quiet {service}
 systemctl is-active --quiet {service}
 # Publish the confirmation only after systemd has restarted and verified the service.
@@ -1022,14 +1109,14 @@ for name in watcher.log.3 watcher.log.2 watcher.log.1 watcher.log; do
 done"#, directory_guard = watcher_directory_guard())
 }
 
-fn watcher_command(session: &Session, credentials: &Credentials, script: &str, limit: usize) -> Result<String, String> {
+fn watcher_command(session: &Session, credentials: &Credentials, script: &str, limit: usize) -> Result<String, CommandError> {
     let code = format!("sudo -S -p '' sh -c {}", shell_quote(script));
     let (status, output) = command(session, &code, Some(credentials.sudo()), limit, &mut |_| {})?;
     if status != 0 {
         let output = credentials.redact(output);
         let detail = output.trim();
-        return Err(if detail.is_empty() { format!("头显命令失败 (exit {status})") }
-            else { format!("头显命令失败 (exit {status})\n{detail}") });
+        return Err(CommandError::Failed(if detail.is_empty() { format!("头显命令失败 (exit {status})") }
+            else { format!("头显命令失败 (exit {status})\n{detail}") }));
     }
     Ok(output)
 }
@@ -1073,8 +1160,8 @@ fn confirmed_session(ip: Ipv4Addr, expected: &str, previous: Option<&str>, crede
     Ok(session)
 }
 
-pub fn uninstall(ip: Ipv4Addr, expected: &str, previous: Option<&str>, credentials: Credentials) -> Result<(), String> {
-    let session = confirmed_session(ip, expected, previous, &credentials)?;
+pub fn uninstall(ip: Ipv4Addr, expected: &str, previous: Option<&str>, credentials: Credentials) -> Result<(), CommandError> {
+    let session = confirmed_session(ip, expected, previous, &credentials).map_err(CommandError::Failed)?;
     watcher_command(&session, &credentials, &watcher_uninstall(), COMMAND_OUTPUT_LIMIT)?;
     Ok(())
 }
@@ -1084,12 +1171,17 @@ pub fn execute(ip: Ipv4Addr, expected: &str, previous: Option<&str>, credentials
     let mut log = |line| emit(credentials.redact(line));
     let mut changed = false;
     let mut abnormal = false;
+    let mut unconfirmed = false;
     let result = (|| -> Result<(), String> {
         let session = confirmed_session(ip, expected, previous, &credentials)?;
 
         log("SSH 登录成功；检查环境…".into());
         let mut run = |code: &str| -> Result<String, String> {
-            let (status, output) = command(&session, code, Some(credentials.sudo()), COMMAND_OUTPUT_LIMIT, &mut log)?;
+            let (status, output) = command(&session, code, Some(credentials.sudo()), COMMAND_OUTPUT_LIMIT, &mut log)
+                .map_err(|error| {
+                    unconfirmed = matches!(error, CommandError::Unconfirmed);
+                    String::from(error)
+                })?;
             if status != 0 { return Err(format!("远端命令失败，请查看日志 (exit {status})")); }
             Ok(output)
         };
@@ -1100,6 +1192,7 @@ pub fn execute(ip: Ipv4Addr, expected: &str, previous: Option<&str>, credentials
         Ok(()) if !changed => SetupResult::AlreadySet,
         Ok(()) if abnormal => SetupResult::NeedsRestart,
         Ok(()) => SetupResult::Success,
+        Err(_) if unconfirmed => SetupResult::Unconfirmed,
         Err(_) if changed => SetupResult::Partial,
         Err(_) => SetupResult::Failed,
     };
@@ -1383,10 +1476,36 @@ mod tests {
         assert_eq!(calls, 3);
         assert!(changed);
         assert!(watcher_probe().contains("/etc/systemd/system/*.service"));
-        assert!(watcher_probe().contains("command -v flock"));
+        assert!(watcher_probe().contains("findmnt flock"));
+        assert!(watcher_install().contains("--check-listener"));
         assert!(watcher_install().contains("systemctl is-active --quiet"));
-        assert!(WATCH_SCRIPT.contains("stdbuf -oL iw event -T"));
+        assert!(WATCH_UNIT.contains("Type=notify"));
+        assert!(WATCH_SCRIPT.contains("systemd-notify --ready"));
         assert!(WATCH_SCRIPT.contains("attempts >= 3"));
+    }
+
+    #[test]
+    fn ssh_command_retries_would_block_and_classifies_deadline_by_exec_state() {
+        let mut deadline = CommandDeadline {
+            expires_at: Instant::now(),
+            may_have_run: false,
+        };
+        assert!(matches!(deadline.wait(|| Ok(())), Err(CommandError::TimedOutBeforeExec)));
+
+        deadline.expires_at = Instant::now() + Duration::from_secs(2);
+        deadline.may_have_run = true;
+        let mut calls = 0;
+        let value = deadline.wait(|| {
+            calls += 1;
+            if calls == 1 { Err(io::ErrorKind::WouldBlock.into()) } else { Ok(42) }
+        }).unwrap();
+        assert_eq!((value, calls), (42, 2));
+
+        deadline.expires_at = Instant::now() + Duration::from_millis(20);
+        assert!(matches!(
+            deadline.wait(|| Err::<(), _>(io::ErrorKind::WouldBlock.into())),
+            Err(CommandError::Unconfirmed)
+        ));
     }
     #[test]
     fn watcher_payload_uses_unix_line_endings_even_from_crlf_assets() {
