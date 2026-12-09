@@ -359,11 +359,13 @@ def main():
             raise FileNotFoundError("/usr/bin/iw is unavailable or not executable")
         with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_GENERIC) as sock:
             subscribe(sock)
-            if watcher:
+            if check_only:
+                regions()
+            else:
                 notify_ready()
                 watcher.log("INFO", "READY", "regulatory event listener subscribed")
                 watcher.run(sock)
-    except (OSError, ValueError, KeyError, struct.error) as error:
+    except (OSError, ValueError, KeyError, struct.error, subprocess.SubprocessError) as error:
         if watcher:
             watcher.log("ERROR", "STOP", str(error))
         else:

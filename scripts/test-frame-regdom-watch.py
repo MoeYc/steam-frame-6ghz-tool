@@ -122,17 +122,31 @@ class FrameRegdomWatchTest(unittest.TestCase):
             watch.reserve_attempt(self.directory, BOOT)
         self.assertEqual(protected.read_text(), "keep this")
 
-    def test_file_preflight_subscribes_without_starting_watcher(self):
-        with patch.object(sys, "argv", [str(SCRIPT), "--check-listener"]), \
+    def test_preflight_reads_the_radio_without_starting_watcher(self):
+        with patch.object(sys, "argv", ["-", "--check-listener"]), \
              patch.object(watch.Path, "read_text", return_value=BOOT), \
              patch.object(watch, "uptime"), patch.object(watch.os, "access", return_value=True), \
              patch.object(watch.socket, "AF_NETLINK", create=True), \
              patch.object(watch.socket, "socket") as socket, patch.object(watch, "subscribe") as subscribe, \
+             patch.object(watch, "iw", return_value="global\ncountry 00:\nphy#0\ncountry 00:\n") as iw, \
              patch.object(watch, "Watcher") as watcher, patch.object(watch, "notify_ready") as notify:
             self.assertEqual(watch.main(), 0)
         subscribe.assert_called_once_with(socket.return_value.__enter__.return_value)
+        iw.assert_called_once_with("get")
         watcher.assert_not_called()
         notify.assert_not_called()
+
+    def test_preflight_reports_radio_read_timeout(self):
+        stderr = io.StringIO()
+        timeout = watch.subprocess.TimeoutExpired(["iw", "reg", "get"], 2)
+        with patch.object(sys, "argv", ["-", "--check-listener"]), \
+             patch.object(watch.Path, "read_text", return_value=BOOT), \
+             patch.object(watch, "uptime"), patch.object(watch.os, "access", return_value=True), \
+             patch.object(watch.socket, "AF_NETLINK", create=True), patch.object(watch.socket, "socket"), \
+             patch.object(watch, "subscribe"), patch.object(watch, "iw", side_effect=timeout), \
+             contextlib.redirect_stderr(stderr):
+            self.assertEqual(watch.main(), 1)
+        self.assertIn("timed out", stderr.getvalue())
 
     def test_event_burst_and_overflow_are_coalesced_before_sampling(self):
         class EndSimulation(Exception):

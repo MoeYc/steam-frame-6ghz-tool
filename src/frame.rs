@@ -993,8 +993,12 @@ for cmd in base64 cat chmod cp cut findmnt flock grep install mktemp mv rm rmdir
     exit 1
   fi
 done
-test -x /usr/bin/python3
-test -x /usr/bin/iw
+for executable in /usr/bin/python3 /usr/bin/iw; do
+  if ! test -x "$executable"; then
+    printf 'Required executable is unavailable: %s\n' "$executable" >&2
+    exit 1
+  fi
+done
 test "$(findmnt -T /var -n -o TARGET)" = /var
 grep -Fxq '/etc/systemd/system/*.service' /usr/lib/rauc/atomic-update-keep.conf
 grep -Fxq '/etc/systemd/system/*.wants/**' /usr/lib/rauc/atomic-update-keep.conf
@@ -1027,6 +1031,29 @@ exec 9</var/lib
 flock -w 5 -x 9
 state=$(sh -c {probe})
 if test "$state" = ready; then exit 0; fi
+if ! manager_version=$(timeout -k 1s 3s systemctl show --no-pager -p Version --value); then
+  printf 'Cannot query the systemd service manager.\n' >&2
+  exit 1
+fi
+manager_major=${{manager_version#v}}
+manager_major=${{manager_major%%[!0-9]*}}
+# Invocation IDs are required by the watcher and were added in systemd 232.
+if ! test "$manager_major" -ge 232 2>/dev/null; then
+  printf 'The watcher requires systemd 232 or newer (found: %s).\n' "$manager_version" >&2
+  exit 1
+fi
+
+payload={script_payload}
+# Verify the exact source before running its read-only preflight from stdin.
+if test "$(printf '%s' "$payload" | base64 -d | sha256sum | cut -d ' ' -f1)" != {script_hash}; then
+  printf 'Watcher Python payload did not match its expected digest.\n' >&2
+  exit 1
+fi
+if ! printf '%s' "$payload" | base64 -d | timeout -k 1s 8s /usr/bin/python3 -I -B -u - --check-listener; then
+  printf 'The SteamOS environment did not pass the watcher preflight.\n' >&2
+  exit 1
+fi
+
 tmp=
 new_dir=0
 new_logs=0
@@ -1045,16 +1072,12 @@ if ! test -d {dir}/logs; then
   new_logs=1
 fi
 tmp=$(mktemp {dir}/.regdom-watch.py.XXXXXX)
-printf '%s' {script_payload} | base64 -d > "$tmp"
+printf '%s' "$payload" | base64 -d > "$tmp"
 if test "$(sha256sum "$tmp" | cut -d ' ' -f1)" != {script_hash}; then
   printf 'Watcher Python upload did not match its expected digest.\n' >&2
   exit 1
 fi
-if ! timeout -k 1s 8s /usr/bin/python3 -I -B -u "$tmp" --check-listener; then
-  printf 'Cannot start the Python regulatory event listener on this headset.\n' >&2
-  exit 1
-fi
-# Invalidate the previous confirmation only after the staged script has passed.
+# Invalidate the previous confirmation only after preflight and staging have passed.
 rm -f -- {applied}
 if test ! -e {script} || test "$(sha256sum {script} | cut -d ' ' -f1)" != {script_hash}; then
   if test -e {script}; then
@@ -1659,7 +1682,9 @@ mod tests {
         let install = watcher_install();
         let payload = STANDARD.encode(watcher_content(WATCH_SCRIPT));
         assert!(install.contains(&shell_quote(&payload)));
-        assert!(install.contains("/usr/bin/python3 -I -B -u \"$tmp\" --check-listener"));
+        let check = install.find("/usr/bin/python3 -I -B -u - --check-listener").unwrap();
+        assert!(check < install.find("install -d -m 755").unwrap());
+        assert!(check < install.find("systemctl restart").unwrap());
         assert!(WATCH_UNIT.contains(WATCH_SCRIPT_PATH));
         assert!(!install.contains("\r"));
     }
