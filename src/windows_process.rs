@@ -11,12 +11,17 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_NO_DATA, HANDLE, HANDLE_FLAG_INHERIT,
-        SetHandleInformation, WAIT_FAILED, WAIT_OBJECT_0,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_INVALID_PARAMETER,
+        ERROR_NO_DATA, ERROR_NO_MORE_FILES, FILETIME, HANDLE, HANDLE_FLAG_INHERIT,
+        INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     Security::SECURITY_ATTRIBUTES,
     Storage::FileSystem::ReadFile,
     System::{
+        Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        },
         JobObjects::*,
         Pipes::{CreatePipe, PeekNamedPipe},
         Threading::*,
@@ -160,6 +165,8 @@ fn environment(overrides: &[(&str, String)]) -> Vec<u16> {
 pub(crate) struct Process {
     job: Option<Handle>,
     process: Handle,
+    pid: u32,
+    cleanup_on_drop: bool,
     input: Option<File>,
     stdout: Handle,
     stderr: Handle,
@@ -250,6 +257,8 @@ impl Process {
         let process = Self {
             job: private_job,
             process: Handle(process.hProcess),
+            pid: process.dwProcessId,
+            cleanup_on_drop: true,
             input: input.then(|| stdin.into_file()),
             stdout,
             stderr,
@@ -297,6 +306,9 @@ impl Process {
                         code = Some(status);
                         // A descendant can inherit the writers even after the direct child exits.
                         self.terminate_job()?;
+                        if self.job.is_none() {
+                            self.reap_children(deadline.min(Instant::now() + CLEANUP))?;
+                        }
                     }
                     _ => {}
                 }
@@ -323,7 +335,7 @@ impl Process {
                 thread::sleep(POLL.min(work_until.saturating_duration_since(Instant::now())));
             }
         })();
-        match result {
+        let result = match result {
             Ok(output) => Ok(output),
             Err(error) => {
                 self.input.take();
@@ -334,7 +346,9 @@ impl Process {
                     ))),
                 }
             }
-        }
+        };
+        self.cleanup_on_drop = false;
+        result
     }
 
     fn active(&self) -> io::Result<u32> {
@@ -362,13 +376,14 @@ impl Process {
     }
 
     fn terminate(&self, deadline: Instant) -> io::Result<()> {
-        self.terminate_job()?;
-        if self.job.is_none() && unsafe { WaitForSingleObject(self.process.0, 0) } != WAIT_OBJECT_0 {
-            let result = check(unsafe { TerminateProcess(self.process.0, 1) });
-            if unsafe { WaitForSingleObject(self.process.0, 0) } != WAIT_OBJECT_0 {
-                result?;
-            }
+        if self.job.is_none() {
+            terminate_process(&self.process)?;
+            // Let the worker finish exiting before taking the snapshot so it cannot
+            // start a CIM query after we've taken it.
+            wait_for_exit(&self.process, deadline)?;
+            return self.reap_children(deadline);
         }
+        self.terminate_job()?;
         loop {
             let root_exited = match unsafe { WaitForSingleObject(self.process.0, 0) } {
                 WAIT_OBJECT_0 => true,
@@ -388,13 +403,123 @@ impl Process {
             thread::sleep(POLL.min(remaining));
         }
     }
+
+    fn reap_children(&self, deadline: Instant) -> io::Result<()> {
+        // The restricted Job fallback has one level of subprocesses: the driver's
+        // PowerShell CIM query. The retained worker handle keeps its PID reserved.
+        let ids = child_ids(self.pid)?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let parent_created = creation_time(&self.process)?;
+        let mut children = Vec::new();
+        for pid in ids {
+            let child = unsafe {
+                OpenProcess(
+                    PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                    0,
+                    pid,
+                )
+            };
+            if child.is_null() {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                    continue; // The child exited before we could open a handle.
+                }
+                return Err(error);
+            }
+            let child = Handle(child);
+            if creation_time(&child)? >= parent_created {
+                children.push((pid, child));
+            }
+        }
+        if children.is_empty() {
+            return Ok(());
+        }
+        // Verify parentage with the child handles held, in case a PID was reused
+        // between the first snapshot and OpenProcess.
+        let confirmed = child_ids(self.pid)?;
+        children.retain(|(pid, _)| confirmed.contains(pid));
+        for (_, child) in &children {
+            terminate_process(child)?;
+        }
+        for (_, child) in &children {
+            wait_for_exit(child, deadline)?;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Process {
     fn drop(&mut self) {
-        if self.job.is_none() && unsafe { WaitForSingleObject(self.process.0, 0) } != WAIT_OBJECT_0 {
-            unsafe { TerminateProcess(self.process.0, 1) };
+        if self.job.is_none() && self.cleanup_on_drop {
+            let _ = self.terminate(Instant::now() + CLEANUP);
         }
+    }
+}
+
+fn child_ids(parent: u32) -> io::Result<Vec<u32>> {
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let snapshot = Handle(snapshot);
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut children = Vec::new();
+    let mut found = unsafe { Process32FirstW(snapshot.0, &mut entry) };
+    while found != 0 {
+        if entry.th32ParentProcessID == parent {
+            children.push(entry.th32ProcessID);
+        }
+        found = unsafe { Process32NextW(snapshot.0, &mut entry) };
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() != Some(ERROR_NO_MORE_FILES as i32) {
+        return Err(error);
+    }
+    Ok(children)
+}
+
+fn creation_time(process: &Handle) -> io::Result<u64> {
+    let (mut created, mut exited, mut kernel, mut user) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    check(unsafe {
+        GetProcessTimes(process.0, &mut created, &mut exited, &mut kernel, &mut user)
+    })?;
+    Ok((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
+fn terminate_process(process: &Handle) -> io::Result<()> {
+    if unsafe { WaitForSingleObject(process.0, 0) } != WAIT_OBJECT_0 {
+        let result = check(unsafe { TerminateProcess(process.0, 1) });
+        if unsafe { WaitForSingleObject(process.0, 0) } != WAIT_OBJECT_0 {
+            result?;
+        }
+    }
+    Ok(())
+}
+
+fn wait_for_exit(process: &Handle, deadline: Instant) -> io::Result<()> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let millis = remaining
+        .as_nanos()
+        .div_ceil(1_000_000)
+        .min(u128::from(u32::MAX - 1)) as u32;
+    match unsafe { WaitForSingleObject(process.0, millis) } {
+        WAIT_OBJECT_0 => Ok(()),
+        WAIT_FAILED => Err(io::Error::last_os_error()),
+        WAIT_TIMEOUT => Err(io::Error::new(
+            ErrorKind::TimedOut,
+            "Windows 尚未确认子进程退出",
+        )),
+        _ => Err(io::Error::other("等待 Windows 子进程时返回了意外状态")),
     }
 }
 
@@ -481,6 +606,10 @@ pub(crate) fn powershell(
     deadline: Instant,
     limits: (usize, usize),
 ) -> io::Result<Output> {
+    spawn_powershell(script, env)?.capture(deadline, limits)
+}
+
+fn spawn_powershell(script: &str, env: &[(&str, String)]) -> io::Result<Process> {
     use base64::Engine;
     let bytes: Vec<_> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
@@ -498,8 +627,7 @@ pub(crate) fn powershell(
         ],
         env,
         false,
-    )?
-    .capture(deadline, limits)
+    )
 }
 
 #[cfg(test)]
@@ -517,6 +645,40 @@ mod tests {
                 Instant::now() + Duration::from_secs(10), (1024, 1024)).unwrap();
             assert_eq!(output.code, 0);
             assert_eq!(output.stdout, b"ran inside the job");
+
+            let script = r#"$ErrorActionPreference='Stop'
+$exe = Join-Path $PSHOME 'powershell.exe'
+$child = Start-Process -FilePath $exe -ArgumentList '-NoProfile -NonInteractive -Command Start-Sleep -Seconds 60' -NoNewWindow -PassThru
+[Console]::WriteLine($child.Id)
+$child.WaitForExit()"#;
+            let worker = spawn_powershell(script, &[]).unwrap();
+            assert!(worker.job.is_none());
+            let cancelled = std::cell::Cell::new(false);
+            let mut child = None;
+            let result = worker.wait(
+                Instant::now() + Duration::from_secs(10),
+                (64, 4096),
+                || cancelled.get(),
+                |stdout, _| {
+                    if let Some(end) = stdout.iter().position(|&byte| byte == b'\n') {
+                        let pid = String::from_utf8_lossy(&stdout[..end]).trim().parse().unwrap();
+                        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+                        assert!(!handle.is_null(), "{}", io::Error::last_os_error());
+                        child = Some(Handle(handle));
+                        assert_eq!(unsafe { WaitForSingleObject(handle, 0) }, WAIT_TIMEOUT);
+                        cancelled.set(true);
+                    }
+                    Ok(())
+                },
+            );
+            assert_eq!(
+                result.err().expect("operation should be cancelled").kind(),
+                ErrorKind::Interrupted
+            );
+            assert_eq!(
+                unsafe { WaitForSingleObject(child.unwrap().0, 0) },
+                WAIT_OBJECT_0
+            );
             return;
         }
         if in_job(unsafe { GetCurrentProcess() }).unwrap() {
@@ -535,7 +697,10 @@ mod tests {
             &[(MARKER, "1".into())],
             false,
             Some(host_job),
-        ).unwrap().capture(Instant::now() + Duration::from_secs(15), (4096, 4096)).unwrap();
+        )
+        .unwrap()
+        .capture(Instant::now() + Duration::from_secs(25), (4096, 4096))
+        .unwrap();
         assert_eq!(output.code, 0, "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
         assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
     }
