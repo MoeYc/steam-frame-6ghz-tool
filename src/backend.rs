@@ -1,9 +1,7 @@
-use crate::protocol::{self, Command, Result, Status, Transport};
+use crate::protocol::{self, Command, Result, SettingOutcome, Status, Transport};
 use crate::windows_process::{self, Process};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
-    fs,
     io::{self, Read, Write},
     path::PathBuf,
     ptr::{null, null_mut},
@@ -11,7 +9,7 @@ use std::{
 };
 use windows_sys::{
     Win32::{
-        Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE},
+        Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE},
         NetworkManagement::WiFi::*,
         System::{
             SystemInformation::{GetSystemDirectoryW, GetSystemTime, GetWindowsDirectoryW},
@@ -47,10 +45,10 @@ pub(crate) fn system_dir() -> Result<PathBuf> {
 fn check(code: u32, context: &str) -> Result<()> {
     if code == 0 {
         Ok(())
+    } else if code == ERROR_ACCESS_DENIED {
+        Err(format!("{context} 权限不足，请以管理员身份运行（Windows 错误 {code}）。"))
     } else {
-        Err(format!(
-            "{context}: Windows 错误 {code}。错误 5 请以管理员身份运行；设备拔出请刷新列表。"
-        ))
+        Err(format!("{context} 失败（Windows 错误 {code}）。"))
     }
 }
 fn guid_text(g: GUID) -> String {
@@ -99,7 +97,6 @@ pub struct Adapter {
     pub pnp: String,
     pub service: String,
     pub compatibility: std::result::Result<String, String>,
-    pub unverified_driver: bool,
 }
 impl Adapter {
     pub fn supported(&self) -> bool {
@@ -154,33 +151,18 @@ fn supported_hardware(pnp: &str, service: &str) -> bool {
     steam_frame_hardware(pnp) && service.eq_ignore_ascii_case("rtwlanuval")
 }
 
-fn driver_compatibility(
-    pnp: &str,
-    service: &str,
-    path_matches: bool,
-    hash: &Result<String>,
-) -> Result<String> {
-    match hash {
-        _ if !supported_hardware(pnp, service) => {
-            Err("不是已验证的 Valve USB 适配器 / rtwlanuval 服务".into())
-        }
-        _ if !path_matches => Err("驱动服务路径无法核验；禁止私有请求".into()),
-        Err(e) => Err(format!("无法读取驱动文件：{e}")),
-        Ok(h) if h != protocol::DRIVER_HASH => {
-            Ok(format!("提示：驱动版本未验证，仍允许操作 / SHA256 {h}"))
-        }
-        _ => Ok(format!(
-            "已验证 5.32.908.2026 / SHA256 {}",
-            protocol::DRIVER_HASH
-        )),
+fn driver_compatibility(pnp: &str, service: &str, path_matches: bool) -> Result<String> {
+    if !supported_hardware(pnp, service) {
+        return Err("适配器需要使用 Valve USB 的 rtwlanuval 驱动服务。".into());
     }
+    if !path_matches {
+        return Err("无法核验适配器的驱动服务路径。".into());
+    }
+    Ok("适配器与驱动服务已识别".into())
 }
 
 fn enumerate_local() -> Result<Vec<(Adapter, GUID)>> {
     let device_info = inventory().map_err(|e| format!("无法识别 Steam Frame 适配器：{e}"))?;
-    let hash = system_dir()
-        .and_then(|p| fs::read(p.join("drivers/rtwlanuval.sys")).map_err(|e| e.to_string()))
-        .map(|bytes| format!("{:x}", Sha256::digest(bytes)));
     let wlan = Wlan::open()?;
     let mut list = null_mut();
     check(
@@ -238,7 +220,7 @@ fn enumerate_local() -> Result<Vec<(Adapter, GUID)>> {
                 );
                 expected.is_ok_and(|p| expanded.trim_start_matches("\\??\\") == p)
             });
-        let compatibility = driver_compatibility(&pnp, &service, path_matches, &hash);
+        let compatibility = driver_compatibility(&pnp, &service, path_matches);
         let len = entry
             .strInterfaceDescription
             .iter()
@@ -251,7 +233,6 @@ fn enumerate_local() -> Result<Vec<(Adapter, GUID)>> {
                 pnp,
                 service,
                 compatibility,
-                unverified_driver: hash.as_ref().is_ok_and(|h| h != protocol::DRIVER_HASH),
             },
             entry.InterfaceGuid,
         ));
@@ -350,7 +331,7 @@ pub struct Report {
     pub logs: Vec<String>,
     pub uncertain: bool,
     #[serde(default)]
-    pub verified_rejection: bool,
+    pub confirmed_failure: bool,
 }
 impl Report {
     fn failure(error: String, uncertain: bool) -> Self {
@@ -358,7 +339,7 @@ impl Report {
             logs: vec![format!("[ERROR] {error}")],
             status: Err(error),
             uncertain,
-            verified_rejection: false,
+            confirmed_failure: false,
         }
     }
 }
@@ -446,9 +427,7 @@ fn supervise(
             }
             match decode_worker_output::<Option<Report>>(&output) {
                 Ok(Some(mut report)) => {
-                    if mode == "automatic" {
-                        report.uncertain &= committed;
-                    }
+                    report.uncertain &= committed;
                     Some(report)
                 }
                 Ok(None) if !committed => None,
@@ -460,16 +439,14 @@ fn supervise(
             }
         }
         Err(e) => {
-            let uncertain =
-                committed || (mode != "automatic" && e.kind() != io::ErrorKind::Interrupted);
-            let message = if uncertain {
+            let message = if committed {
                 format!("驱动操作未完成，结果待确认，请手动复查；没有重发：{e}")
             } else if e.kind() == io::ErrorKind::Interrupted {
                 "已停止驱动操作，未提交设置。".into()
             } else {
                 format!("驱动操作未完成，未提交设置：{e}")
             };
-            Some(Report::failure(message, uncertain))
+            Some(Report::failure(message, committed))
         }
     }
 }
@@ -512,13 +489,6 @@ pub(crate) fn worker(args: &[String]) -> Result<()> {
         .map_err(|e| e.to_string())
 }
 
-fn validate_setting_baseline(before: &Status) -> Result<()> {
-    if before.country_known() || before.country == protocol::UNKNOWN_COUNTRY {
-        Ok(())
-    } else {
-        Err("国家码响应无效；未发送设置请求。".into())
-    }
-}
 fn operate_local(id: &str, pnp: &str, mode: &str) -> Report {
     let set_us = mode != "status";
     let mut driver = None;
@@ -528,7 +498,7 @@ fn operate_local(id: &str, pnp: &str, mode: &str) -> Report {
         if set_us { "SET_US_ONCE" } else { "STATUS" }
     )];
     let mut uncertain = false;
-    let mut verified_rejection = false;
+    let mut confirmed_failure = false;
     let result = (|| {
         // Re-enumerate immediately before IHV calls; do not trust an old UI selection.
         let (current, guid) = enumerate_local()?
@@ -542,7 +512,7 @@ fn operate_local(id: &str, pnp: &str, mode: &str) -> Report {
             logs: vec![],
         });
         let d = driver.as_mut().unwrap();
-        let before = protocol::status(d)?;
+        let before = protocol::status(d).map_err(|error| format!("无法读取设备状态。{error}"))?;
         lines.push(format!(
             "修改前 / 当前国家={}\n{}",
             before.country, before.info
@@ -550,41 +520,31 @@ fn operate_local(id: &str, pnp: &str, mode: &str) -> Report {
         if !set_us {
             return Ok(before);
         }
-        // No baseline -> no write. Already in the requested state -> no redundant write.
-        validate_setting_baseline(&before)?;
-        if !before.country_known() {
-            lines.push(format!(
-                "[WARN] 原国家码为 00 00；诊断查询正常，{}仅发送一次设置并严格复查。",
-                if mode == "automatic" {
-                    "自动应用"
-                } else {
-                    "用户确认后"
-                }
-            ));
-        }
-        if before.manual_us_supported() {
+        let Some(setting) = protocol::set_us_if_needed(d, &before) else {
             lines.push("已经是 US/MANUAL 且 6 GHz 支持；未重复发送设置。".into());
             return Ok(before);
+        };
+        lines.push(format!("设置请求返回：{:?}", setting.reply));
+        match &setting.after {
+            Ok(state) => lines.push(format!("自动复查国家={}\n{}", state.country, state.info)),
+            Err(error) => lines.push(format!("自动复查未确认：{error}")),
         }
-        let test = protocol::set_us_once(d);
-        uncertain = test.uncertain;
-        verified_rejection = test.verified_rejection;
-        lines.push(format!("手动请求返回：{:?}", test.reply));
-        if let Ok(s) = &test.after {
-            lines.push(format!("自动复查国家={}\n{}", s.country, s.info));
+        match setting.outcome {
+            SettingOutcome::Applied => setting.after,
+            SettingOutcome::Rejected | SettingOutcome::NotApplied => {
+                confirmed_failure = true;
+                Err(if setting.outcome == SettingOutcome::Rejected {
+                    "驱动拒绝设置，已复查设备状态。".into()
+                } else {
+                    "设置未生效，复查未达到 US / MANUAL 且 6 GHz 可用。".into()
+                })
+            }
+            SettingOutcome::Uncertain => {
+                uncertain = true;
+                Err(setting.reply.err().or_else(|| setting.after.err())
+                    .unwrap_or_else(|| "无法根据回执和回读确认设置结果。".into()))
+            }
         }
-        let reply = test.reply?;
-        let state = test.after?;
-        if verified_rejection
-            || !reply.contains("Country code has changed to US")
-            || !state.manual_us_supported()
-        {
-            return Err(format!(
-                "未确认设置成功。后端返回={reply}；复查国家={}\n{}",
-                state.country, state.info
-            ));
-        }
-        Ok(state)
     })();
     if let Some(d) = driver {
         lines.extend(d.logs);
@@ -596,7 +556,7 @@ fn operate_local(id: &str, pnp: &str, mode: &str) -> Report {
         status: result,
         logs: lines,
         uncertain,
-        verified_rejection,
+        confirmed_failure,
     }
 }
 
@@ -604,35 +564,12 @@ fn operate_local(id: &str, pnp: &str, mode: &str) -> Report {
 mod tests {
     use super::*;
     #[test]
-    fn explicit_unknown_country_allows_one_checked_setting() {
-        let mut before = Status {
-            country: protocol::UNKNOWN_COUNTRY.into(),
-            info: "[6G Info]\n6G NOT Support".into(),
-        };
-        assert!(validate_setting_baseline(&before).is_ok());
-        before.country = "CN".into();
-        assert!(validate_setting_baseline(&before).is_ok());
-        before.country.clear();
-        assert!(validate_setting_baseline(&before).is_err());
-    }
-    #[test]
-    fn unknown_driver_warns_without_bypassing_device_checks() {
+    fn probe_requires_matching_hardware_service_and_path() {
         let pnp = "USB\\VID_28DE&PID_2432\\SERIAL";
-        let unknown = Ok("unverified-sha256".into());
-        assert!(
-            driver_compatibility(pnp, "rtwlanuval", true, &unknown)
-                .unwrap()
-                .contains("未验证")
-        );
-        assert!(
-            driver_compatibility(pnp, "rtwlanuval", true, &Ok(protocol::DRIVER_HASH.into()))
-                .unwrap()
-                .starts_with("已验证")
-        );
-        assert!(driver_compatibility("PCI\\OTHER", "rtwlanuval", true, &unknown).is_err());
-        assert!(driver_compatibility(pnp, "other", true, &unknown).is_err());
-        assert!(driver_compatibility(pnp, "rtwlanuval", false, &unknown).is_err());
-        assert!(driver_compatibility(pnp, "rtwlanuval", true, &Err("unreadable".into())).is_err());
+        assert!(driver_compatibility(pnp, "rtwlanuval", true).is_ok());
+        assert!(driver_compatibility("PCI\\OTHER", "rtwlanuval", true).is_err());
+        assert!(driver_compatibility(pnp, "other", true).is_err());
+        assert!(driver_compatibility(pnp, "rtwlanuval", false).is_err());
     }
     #[test]
     fn hardware_gate() {

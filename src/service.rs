@@ -1079,7 +1079,7 @@ fn attempt_once(
     cleanup.map_err(|e| e.to_string())?;
     match report.status {
         Ok(_) => Ok(Attempt::Complete),
-        Err(e) if !requested_permit || (submitted && report.verified_rejection) => {
+        Err(e) if !requested_permit || (submitted && report.confirmed_failure) => {
             Ok(Attempt::AdapterFailed(e))
         }
         // Permit/marker errors and other failures after submission still stop the batch.
@@ -1193,11 +1193,12 @@ fn apply_adapters(
         if stopping() {
             break;
         }
-        if !adapter.supported() {
+        if let Err(reason) = &adapter.compatibility {
             log(
                 dir,
-                &format!("跳过 {}：{:?}", adapter.id, adapter.compatibility),
+                &format!("跳过 {}：{reason}", adapter.id),
             )?;
+            failures.push(format!("{}：{reason}", adapter.id));
             continue;
         }
         log(dir, &format!("自动检查 {} / {}", adapter.id, adapter.pnp))?;
@@ -1668,7 +1669,7 @@ mod tests {
             },
             logs: vec!["模拟请求和复查；未访问硬件".into()],
             uncertain,
-            verified_rejection: false,
+            confirmed_failure: false,
         }
     }
     #[test]
@@ -1693,7 +1694,7 @@ mod tests {
                     status: Err("无法取得诊断互斥锁".into()),
                     logs: vec![],
                     uncertain: false,
-                    verified_rejection: false,
+                    confirmed_failure: false,
                 })
             }).unwrap(),
             Attempt::AdapterFailed("无法取得诊断互斥锁".into()),
@@ -1747,14 +1748,17 @@ mod tests {
                 state_dir: dir.0.clone(),
                 logs: logs::Session::new(&dir.0.join("logs")).unwrap(),
             };
-            let adapters = ["removed", "second", "third"]
+            let adapters = ["blocked", "removed", "second", "third"]
                 .map(|id| backend::Adapter {
                     id: id.into(),
                     name: id.into(),
                     pnp: "test".into(),
                     service: "test".into(),
-                    compatibility: Ok("test".into()),
-                    unverified_driver: false,
+                    compatibility: if id == "blocked" {
+                        Err("无法核验驱动路径".into())
+                    } else {
+                        Ok("test".into())
+                    },
                 })
                 .to_vec();
             let mut attempted = Vec::new();
@@ -1765,14 +1769,14 @@ mod tests {
                         status: Err("适配器已移除".into()),
                         logs: vec![],
                         uncertain: false,
-                        verified_rejection: false,
+                        confirmed_failure: false,
                     });
                 }
                 authorize(&mut || Ok(())).unwrap();
                 if adapter.id == "second" && !uncertain {
                     return Some(backend::Report {
                         status: Err("驱动拒绝设置，已复查".into()),
-                        verified_rejection: true,
+                        confirmed_failure: true,
                         ..report(false)
                     });
                 }
@@ -1784,6 +1788,7 @@ mod tests {
                 assert!(error.contains("自动应用暂停"));
             } else {
                 assert_eq!(attempted, ["removed", "second", "third"]);
+                assert!(error.contains("blocked：无法核验驱动路径"));
                 assert!(error.contains("removed：适配器已移除"));
                 assert!(error.contains("second：驱动拒绝设置，已复查"));
             }

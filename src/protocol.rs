@@ -1,9 +1,8 @@
-//! Fixed, version-specific vendor protocol. No arbitrary OIDs or command input.
+//! Fixed vendor protocol. No arbitrary OIDs or command input.
 use std::{thread, time::Duration};
 
 pub type Result<T> = std::result::Result<T, String>;
 pub const UNKNOWN_COUNTRY: &str = "未知";
-pub const DRIVER_HASH: &str = "378ffaee3b782b9a7f5382c294a846e7c4b3b952717991fd1fd93795c5a85612";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -83,13 +82,17 @@ pub fn country(t: &mut impl Transport) -> Result<String> {
         // Observed on real hardware. This is not ASCII "00" or a known region.
         return Ok(UNKNOWN_COUNTRY.into());
     }
-    if b.len() != 2 || !b.iter().all(|c| (32..=126).contains(c)) {
+    if !known_country(&b) {
         return Err(format!(
-            "国家码响应无效：payload_len={}，payload_hex={b:02X?}（预期为 2 个可打印 ASCII 字节）",
+            "国家码响应无效：payload_len={}，payload_hex={b:02X?}（预期为两个大写字母或 00）",
             b.len()
         ));
     }
     Ok(String::from_utf8(b).unwrap())
+}
+
+fn known_country(bytes: &[u8]) -> bool {
+    bytes == b"00" || (bytes.len() == 2 && bytes.iter().all(u8::is_ascii_uppercase))
 }
 
 fn done(t: &mut impl Transport) -> Result<bool> {
@@ -140,7 +143,7 @@ fn diagnostic(t: &mut impl Transport, command: Command, delay: Duration) -> Resu
         }
     }
     if !completed {
-        return Err("等待驱动超时：没有重发，实际状态未知；请稍后手动查看状态".into());
+        return Err("等待驱动诊断响应超时".into());
     }
     let mut out = Output::default();
     for _ in 0..64 {
@@ -159,18 +162,52 @@ pub struct Status {
     pub country: String,
     pub info: String,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SixGhz {
+    Unavailable,
+    Available { domain: u8, manual: bool },
+}
+
 impl Status {
-    pub fn country_known(&self) -> bool {
-        self.country.len() == 2 && self.country.bytes().all(|b| (32..=126).contains(&b))
+    fn country_known(&self) -> bool {
+        known_country(self.country.as_bytes())
     }
+
+    pub fn six_ghz(&self) -> Option<SixGhz> {
+        let mut state = None;
+        for line in self.info.lines().map(str::trim) {
+            let parsed = if line.strip_prefix("6G NOT Support").is_some_and(|suffix| {
+                suffix.is_empty() || suffix.starts_with([' ', '\t', '(', ',', ':'])
+            }) {
+                SixGhz::Unavailable
+            } else if let Some(details) = line.strip_prefix("6G Support (domain:") {
+                let (domain, reason) = details.split_once(')')?;
+                let domain = domain.trim();
+                if domain.len() != 2 || !domain.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    return None;
+                }
+                SixGhz::Available {
+                    domain: u8::from_str_radix(domain, 16).ok()?,
+                    manual: reason
+                        .trim()
+                        .strip_prefix(", due to ")
+                        .and_then(|reason| reason.split_ascii_whitespace().next())
+                        == Some("REGU_RSN_MANUAL"),
+                }
+            } else {
+                continue;
+            };
+            if state.replace(parsed).is_some() {
+                return None;
+            }
+        }
+        state
+    }
+
     pub fn manual_us_supported(&self) -> bool {
         self.country == "US"
-            && self.info.lines().any(|l| {
-                let l = l.trim();
-                l.starts_with("6G Support (domain:")
-                    && !l.contains("domain:00")
-                    && l.contains("REGU_RSN_MANUAL")
-            })
+            && matches!(self.six_ghz(), Some(SixGhz::Available { domain, manual: true }) if domain != 0)
     }
 }
 
@@ -180,47 +217,73 @@ pub fn status(t: &mut impl Transport) -> Result<Status> {
 fn read_status(t: &mut impl Transport, delay: Duration) -> Result<Status> {
     let country = country(t)?;
     let info = diagnostic(t, Command::Info, delay)?;
-    if !info.contains("6G Info") {
-        return Err(format!("不是预期的 6 GHz 状态输出：{info}"));
+    let status = Status { country, info };
+    if !status.info.contains("6G Info") || status.six_ghz().is_none() {
+        return Err(format!("无法识别驱动返回的 6 GHz 状态。\n{}", status.info));
     }
-    Ok(Status { country, info })
+    Ok(status)
 }
 
-pub struct TestResult {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingOutcome {
+    Applied,
+    Rejected,
+    NotApplied,
+    Uncertain,
+}
+
+pub struct Setting {
     pub reply: Result<String>,
     pub after: Result<Status>,
-    pub uncertain: bool,
-    pub verified_rejection: bool,
+    pub outcome: SettingOutcome,
 }
-pub fn set_us_once(t: &mut impl Transport) -> TestResult {
-    set_and_check(t, Duration::from_millis(100))
+
+pub fn set_us_if_needed(t: &mut impl Transport, before: &Status) -> Option<Setting> {
+    set_and_check(t, before, Duration::from_millis(100))
 }
-fn set_and_check(t: &mut impl Transport, delay: Duration) -> TestResult {
+
+fn set_and_check(t: &mut impl Transport, before: &Status, delay: Duration) -> Option<Setting> {
+    if before.manual_us_supported() {
+        return None;
+    }
     let reply = diagnostic(t, Command::ManualUs, delay);
-    let rejected = reply.as_ref().is_ok_and(|s| s.contains("Invalid country code!"));
-    let accepted = reply.as_ref().is_ok_and(|s| s.contains("Country code has changed to US"));
-    if rejected || accepted {
-        // Recheck even after an explicit rejection. Never infer success from US alone.
-        let after = read_status(t, delay);
-        let uncertain = !after.as_ref().is_ok_and(Status::country_known);
-        TestResult {
-            reply,
-            after,
-            uncertain,
-            verified_rejection: rejected && !uncertain,
-        }
-    } else {
+    let rejected = reply
+        .as_ref()
+        .is_ok_and(|s| s.contains("Invalid country code!"));
+    let accepted = reply
+        .as_ref()
+        .is_ok_and(|s| s.contains("Country code has changed to US"));
+    if accepted == rejected {
         // Do not overwrite a possibly still-running diagnostic with another submit.
         let observed = country(t);
-        TestResult {
+        return Some(Setting {
             reply,
             after: Err(format!(
                 "结果不确定；只复查国家码：{observed:?}。未覆盖诊断缓冲，未重发。"
             )),
-            uncertain: true,
-            verified_rejection: false,
-        }
+            outcome: SettingOutcome::Uncertain,
+        });
     }
+
+    let after = read_status(t, delay);
+    let outcome = match &after {
+        Ok(state) if accepted && state.manual_us_supported() => SettingOutcome::Applied,
+        Ok(state) if accepted && state.country_known() => SettingOutcome::NotApplied,
+        Ok(state)
+            if rejected
+                && state.country_known()
+                && state.country == before.country
+                && state.six_ghz() == before.six_ghz() =>
+        {
+            SettingOutcome::Rejected
+        }
+        _ => SettingOutcome::Uncertain,
+    };
+    Some(Setting {
+        reply,
+        after,
+        outcome,
+    })
 }
 
 #[cfg(test)]
@@ -248,6 +311,7 @@ mod tests {
             (vec![0, b'S'], "[00, 53]"),
             (b"US\0".to_vec(), "[55, 53, 00]"),
             (vec![0xFF, 0x80], "[FF, 80]"),
+            (b"?!".to_vec(), "[3F, 21]"),
         ] {
             let len = bytes.len();
             let error = country(&mut CountryReply(bytes)).unwrap_err();
@@ -255,6 +319,7 @@ mod tests {
             assert!(error.contains(&format!("payload_hex={hex}")));
         }
         assert_eq!(country(&mut CountryReply(b"US".to_vec())).unwrap(), "US");
+        assert_eq!(country(&mut CountryReply(b"00".to_vec())).unwrap(), "00");
         assert_eq!(
             country(&mut CountryReply(vec![0, 0])).unwrap(),
             UNKNOWN_COUNTRY
@@ -262,33 +327,20 @@ mod tests {
     }
     #[test]
     fn unknown_country_still_reads_info_and_never_means_success() {
-        struct UnknownCountry(Mock);
-        impl Transport for UnknownCountry {
-            fn exchange(&mut self, command: Command) -> Result<Vec<u8>> {
-                if command == Command::Country {
-                    self.0.commands.push(command);
-                    Ok(vec![0, 0])
-                } else {
-                    self.0.exchange(command)
-                }
-            }
-        }
-        let mut t = UnknownCountry(Mock {
-            commands: vec![],
-            fail: false,
-            reject: false,
-            fail_recheck: false,
-            current: Command::Info,
-        });
+        let mut t = Mock {
+            country: [0, 0],
+            ..Mock::new()
+        };
         let status = read_status(&mut t, Duration::ZERO).unwrap();
         assert_eq!(status.country, UNKNOWN_COUNTRY);
         assert!(status.info.contains("6G Info"));
         assert!(!status.country_known());
         assert!(!status.manual_us_supported());
-        assert!(t.0.commands.contains(&Command::Info));
-        assert!(!t.0.commands.contains(&Command::ManualUs));
-        let result = set_and_check(&mut t, Duration::ZERO);
-        assert!(result.uncertain);
+        assert!(t.commands.contains(&Command::Info));
+        assert_eq!(t.writes(), 0);
+        let result = set_and_check(&mut t, &status, Duration::ZERO).unwrap();
+        assert_eq!(t.writes(), 1);
+        assert_eq!(result.outcome, SettingOutcome::Uncertain);
         assert!(!result.after.unwrap().manual_us_supported());
     }
     #[test]
@@ -324,15 +376,39 @@ mod tests {
     struct Mock {
         commands: Vec<Command>,
         fail: bool,
-        reject: bool,
         fail_recheck: bool,
+        country: [u8; 2],
+        info: &'static str,
+        reply: &'static str,
         current: Command,
     }
+
+    impl Mock {
+        fn new() -> Self {
+            Self {
+                commands: Vec::new(),
+                fail: false,
+                fail_recheck: false,
+                country: *b"US",
+                info: "6G Info\n6G Support (domain:05), due to REGU_RSN_MANUAL",
+                reply: "Country code has changed to US",
+                current: Command::Info,
+            }
+        }
+
+        fn writes(&self) -> usize {
+            self.commands
+                .iter()
+                .filter(|&&command| command == Command::ManualUs)
+                .count()
+        }
+    }
+
     impl Transport for Mock {
         fn exchange(&mut self, c: Command) -> Result<Vec<u8>> {
             self.commands.push(c);
             match c {
-                Command::Country => Ok(b"US".to_vec()),
+                Command::Country => Ok(self.country.to_vec()),
                 Command::Done => Ok(1u32.to_le_bytes().to_vec()),
                 Command::ManualUs if self.fail => Err("transport failed".into()),
                 Command::Info if self.fail_recheck => Err("readback failed".into()),
@@ -342,11 +418,9 @@ mod tests {
                 }
                 Command::Output => Ok(block(
                     if self.current == Command::Info {
-                        "6G Info\n6G Support (domain:05), due to REGU_RSN_MANUAL"
-                    } else if self.reject {
-                        "Invalid country code!"
+                        self.info
                     } else {
-                        "Country code has changed to US"
+                        self.reply
                     },
                     1,
                 )),
@@ -355,41 +429,99 @@ mod tests {
     }
     #[test]
     fn one_write_and_recheck_including_rejection() {
-        for (fail, reject, fail_recheck) in [
-            (false, false, false),
-            (true, false, false),
-            (false, true, false),
-            (false, true, true),
+        let before = Status {
+            country: "CN".into(),
+            info: "6G Info\n6G NOT Support".into(),
+        };
+        for (mock, outcome, full_recheck) in [
+            (Mock::new(), SettingOutcome::Applied, true),
+            (
+                Mock {
+                    fail: true,
+                    ..Mock::new()
+                },
+                SettingOutcome::Uncertain,
+                false,
+            ),
+            (
+                Mock {
+                    reply: "Acknowledged",
+                    ..Mock::new()
+                },
+                SettingOutcome::Uncertain,
+                false,
+            ),
+            (
+                Mock {
+                    fail_recheck: true,
+                    ..Mock::new()
+                },
+                SettingOutcome::Uncertain,
+                true,
+            ),
+            (
+                Mock {
+                    country: *b"CN",
+                    ..Mock::new()
+                },
+                SettingOutcome::NotApplied,
+                true,
+            ),
+            (
+                Mock {
+                    country: *b"CN",
+                    info: "6G Info\n6G NOT Support",
+                    reply: "Invalid country code!",
+                    ..Mock::new()
+                },
+                SettingOutcome::Rejected,
+                true,
+            ),
+            (
+                Mock {
+                    reply: "Invalid country code!",
+                    ..Mock::new()
+                },
+                SettingOutcome::Uncertain,
+                true,
+            ),
         ] {
-            let mut t = Mock {
-                commands: vec![],
-                fail,
-                reject,
-                fail_recheck,
-                current: Command::Info,
-            };
-            let result = set_and_check(&mut t, Duration::ZERO);
-            assert_eq!(
-                t.commands
-                    .iter()
-                    .filter(|c| **c == Command::ManualUs)
-                    .count(),
-                1
-            );
-            assert_eq!(t.commands.contains(&Command::Info), !fail);
-            assert_eq!(result.uncertain, fail || fail_recheck);
-            assert_eq!(result.verified_rejection, reject && !fail_recheck);
-            if !result.uncertain {
-                assert!(result.after.unwrap().manual_us_supported());
-            }
+            let mut t = mock;
+            let result = set_and_check(&mut t, &before, Duration::ZERO).unwrap();
+            assert_eq!(t.writes(), 1);
+            assert_eq!(t.commands.contains(&Command::Info), full_recheck);
+            assert_eq!(result.outcome, outcome);
         }
     }
+
+    #[test]
+    fn already_applied_or_unusable_status_requires_no_write() {
+        let mut t = Mock::new();
+        let before = read_status(&mut t, Duration::ZERO).unwrap();
+        assert!(set_and_check(&mut t, &before, Duration::ZERO).is_none());
+        assert_eq!(t.writes(), 0);
+
+        for info in [
+            "6G Info",
+            "6G Info\n6G Support (domain:??), due to REGU_RSN_MANUAL",
+            "6G Info\n6G NOT Support\n6G Support (domain:05), due to REGU_RSN_MANUAL",
+        ] {
+            let mut t = Mock {
+                info,
+                ..Mock::new()
+            };
+            assert!(read_status(&mut t, Duration::ZERO).is_err());
+            assert_eq!(t.writes(), 0);
+        }
+    }
+
     #[test]
     fn no_false_success() {
         for info in [
             "6G NOT Support",
             "6G Support (domain:00), due to REGU_RSN_MANUAL",
             "6G Support (domain:05), due to REGU_RSN_11D",
+            "6G Support (domain:05), due to REGU_RSN_MANUAL_OTHER",
         ] {
             assert!(
                 !Status {

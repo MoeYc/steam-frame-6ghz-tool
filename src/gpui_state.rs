@@ -243,8 +243,13 @@ impl App {
             }
         }
     }
+    fn can_set_us(&self) -> bool {
+        self.receiver.is_none()
+            && self.selected.is_some()
+            && self.device_status.as_ref().is_some_and(|status| !status.manual_us_supported())
+    }
     fn start(&mut self, adapter: Adapter, set_us: bool) {
-        if self.receiver.is_some() {
+        if self.receiver.is_some() || (set_us && !self.can_set_us()) {
             return;
         }
         self.confirm = None;
@@ -274,7 +279,7 @@ impl App {
                         else { "[6G Info]\n6G NOT Support\n[Hint] domain (00), country (CN), wwsku rsn REGU_RSN_11D" }.into() }),
                     logs: vec!["演示数据：未调用设备 API。".into()],
                     uncertain: false,
-                    verified_rejection: false,
+                    confirmed_failure: false,
                 }
             } else {
                 backend::operate(&adapter, set_us)
@@ -291,14 +296,11 @@ impl App {
         self.confirm = None;
         self.busy_status("请选择适配器。");
         if let Some(adapter) = selected.and_then(|i| self.adapters.get(i)).cloned() {
-            if adapter.supported() {
-                self.start(adapter, false);
-            } else {
-                self.failure(
-                    "驱动不受支持，无法读取。",
-                    adapter.compatibility.unwrap_err(),
-                    false,
-                );
+            match adapter.compatibility.as_ref() {
+                Ok(_) => self.start(adapter, false),
+                Err(reason) => {
+                    self.failure(&format!("当前无法设置。{reason}"), reason.clone(), false);
+                }
             }
         }
     }
@@ -454,15 +456,13 @@ impl App {
                             }
                             Err(e) => {
                                 self.device_status = None;
-                                self.failure(
-                                    if self.uncertain {
-                                        "设备结果待确认，请刷新设备复查。"
-                                    } else {
-                                        "设备操作未成功，请查看日志。"
-                                    },
-                                    e,
-                                    false,
-                                );
+                                let summary = if self.uncertain {
+                                    "设置结果待确认，请刷新设备复查。".into()
+                                } else {
+                                    e.lines().next().unwrap_or("设备操作未完成，请查看日志。")
+                                        .chars().take(160).collect::<String>()
+                                };
+                                self.failure(&summary, e, false);
                             }
                         }
                     }
@@ -592,20 +592,10 @@ fn adapter_label(adapter: &Adapter, all: &[Adapter]) -> String {
     }
 }
 fn six_status(status: &protocol::Status) -> &'static str {
-    if status
-        .info
-        .lines()
-        .any(|l| l.trim().starts_with("6G NOT Support"))
-    {
-        "不可用"
-    } else if status
-        .info
-        .lines()
-        .any(|l| l.trim().starts_with("6G Support (domain:"))
-    {
-        "可用"
-    } else {
-        "未知（见日志）"
+    match status.six_ghz() {
+        Some(protocol::SixGhz::Unavailable) => "不可用",
+        Some(protocol::SixGhz::Available { .. }) => "可用",
+        None => "未知（见日志）",
     }
 }
 fn status_summary(status: &protocol::Status) -> String {
@@ -618,7 +608,6 @@ fn demo_adapter() -> Adapter {
         pnp: "DEMO — 不访问硬件".into(),
         service: "模拟".into(),
         compatibility: Ok("演示设备；非真实兼容性检查".into()),
-        unverified_driver: false,
     }
 }
 
@@ -681,6 +670,26 @@ mod state_tests {
         assert!(app.poll_background(), "new logs need a redraw even without a state change");
         assert!(app.logs_dirty);
         assert!(!app.poll_background(), "the redraw is already scheduled");
+    }
+
+    #[test]
+    fn setting_button_requires_a_readable_state_that_needs_a_change() {
+        let mut app = App::empty(true);
+        app.adapters.push(demo_adapter());
+        app.selected = Some(0);
+        assert!(!app.can_set_us());
+
+        app.device_status = Some(crate::protocol::Status {
+            country: "CN".into(),
+            info: "[6G Info]\n6G NOT Support".into(),
+        });
+        assert!(app.can_set_us());
+
+        app.device_status = Some(crate::protocol::Status {
+            country: "US".into(),
+            info: "[6G Info]\n6G Support (domain:05), due to REGU_RSN_MANUAL".into(),
+        });
+        assert!(!app.can_set_us());
     }
 
     #[test]

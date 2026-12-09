@@ -90,9 +90,12 @@ impl Dashboard {
         }
     }
     fn confirmation_blocked(&self, modal: MainModal) -> bool {
-        self.data.receiver.is_some()
-            && matches!(modal, MainModal::SetUs | MainModal::EnableAuto | MainModal::DisableAuto
-                | MainModal::CleanupAuto | MainModal::UpdateService)
+        match modal {
+            MainModal::SetUs => !self.data.can_set_us(),
+            MainModal::EnableAuto | MainModal::DisableAuto | MainModal::CleanupAuto
+            | MainModal::UpdateService => self.data.receiver.is_some(),
+            MainModal::ExitDuringExport => false,
+        }
     }
 
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -259,7 +262,12 @@ impl Dashboard {
             .child(Self::card().w(px(470.)).gap_4()
                 .child(Self::label(title).text_xl())
                 .child(Self::muted(detail))
-                .when(blocked, |card| card.child(Self::muted("当前操作尚未完成，请稍候再确认。").id("confirm-wait")))
+            .when(blocked, |card| card.child(Self::muted(if matches!(modal, MainModal::SetUs)
+                && self.data.receiver.is_none() {
+                "当前设备状态无法设置，请关闭对话框并刷新设备。"
+            } else {
+                "当前操作尚未完成，请稍候再确认。"
+            }).id("confirm-wait")))
                 .child(div().flex().gap_2().justify_end()
                     .child(Button::new("cancel-confirm").label("取消")
                         .on_click(cx.listener(|this, _, _, cx| { this.modal = None; cx.notify(); })))
@@ -285,9 +293,6 @@ impl Render for Dashboard {
             .unwrap_or_else(|| "请选择 USB 适配器".into());
         let state = self.data.device_status.as_ref().map(status_summary)
             .unwrap_or_else(|| "国家：—　6 GHz：未读取".into());
-        let driver_notice = self.data.selected.and_then(|i| self.data.adapters.get(i))
-            .filter(|adapter| adapter.unverified_driver)
-            .map(|_| "驱动版本未验证，结果可能不适用。");
         let refresh_angle = if self.data.refreshing {
             (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default().as_millis() % 840) as f32 * std::f32::consts::TAU / 840.0
@@ -363,11 +368,10 @@ impl Render for Dashboard {
             .child(div().flex().items_center().justify_between().gap_3()
                 .child(Self::label(state))
                 .child(Button::new("set-us").label("设置 US").primary()
-                    .disabled(self.data.selected.is_none() || worker_busy)
+                    .disabled(!self.data.can_set_us())
                     .on_click(cx.listener(|this, _, _, cx| {
-                        if this.data.selected.is_some() && this.data.receiver.is_none() { this.modal = Some(MainModal::SetUs); cx.notify(); }
-                    }))))
-            .when_some(driver_notice, |card, notice| card.child(Self::muted(notice)));
+                        if this.data.can_set_us() { this.modal = Some(MainModal::SetUs); cx.notify(); }
+                    }))));
         let automation = Self::card()
             .child(div().flex().items_center().gap_3()
                 .child(Self::label("自动应用").text_lg())
