@@ -1256,16 +1256,16 @@ fn initialize_run(state_dir: PathBuf, log_dir: &Path, report_ready: impl FnOnce(
     report_ready()?;
     // StartServiceW only acknowledges the request. Leave the marker intact
     // until the service has initialized its logs and reported readiness.
-    let pending = run.state_dir.join(UPDATE_START_PENDING);
-    if check_install_file(&pending)?
-        && let Err(error) = fs::remove_file(&pending)
-        && error.kind() != io::ErrorKind::NotFound
-    {
-        let message = describe_error("清除待启动状态", error);
-        log(&run, &message)?;
-        return Err(message);
-    }
+    clear_pending_start(&run, &run.state_dir);
     Ok(run)
+}
+
+fn clear_pending_start(run: &Run, dir: &Path) {
+    // A device trigger can start the new copy while the updater still denies
+    // deletion. Retry briefly, then leave the marker for a later start.
+    if let Err(error) = remove_install_file(&dir.join(UPDATE_START_PENDING)) {
+        let _ = log(run, &format!("暂未清除待启动状态：{error}"));
+    }
 }
 
 fn report_startup_failure(error: &str) {
@@ -1329,7 +1329,7 @@ unsafe extern "system" fn service_main(_: u32, _: *mut windows_sys::core::PWSTR)
             report_status(handle, SERVICE_RUNNING, NO_ERROR, 0)
         })?;
         // Old pending state survives a failed update until the new copy is ready.
-        remove_install_file(&installed.join(UPDATE_START_PENDING))?;
+        clear_pending_start(&run, &installed);
         Ok(run)
     }).unwrap_or_else(|_| Err("初始化时发生内部错误".into()));
     let (exit, startup_error) = match started {
@@ -1405,6 +1405,27 @@ mod tests {
         }).unwrap();
         assert!(!marker.exists());
         drop(run);
+    }
+
+    #[test]
+    fn a_locked_update_marker_does_not_prevent_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join(UPDATE_START_PENDING);
+        let update_handle = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&marker)
+            .unwrap();
+
+        let run = initialize_run(dir.path().into(), &dir.path().join("logs"), || Ok(())).unwrap();
+        assert!(marker.exists(), "the updater still holds the marker open");
+        assert!(logs::read(&run.logs.dir).unwrap().contains("暂未清除待启动状态"));
+
+        drop(update_handle);
+        clear_pending_start(&run, dir.path());
+        assert!(!marker.exists());
     }
 
     #[test]
