@@ -420,9 +420,6 @@ impl App {
         self.poll_export();
         self.poll_service();
         self.poll_update();
-        if let Some(line) = self.settings.poll() {
-            self.record(&line);
-        }
         if let Some(line) = self.settings.poll_multilink() {
             self.record(&line);
         }

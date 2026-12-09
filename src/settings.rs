@@ -1,33 +1,22 @@
-//! Current-user shortcuts and the selected adapter's Device Manager power setting.
-use crate::{backend::Adapter, windows_process};
+//! SteamVR multilink settings.
 use std::{fs, io::Write, os::windows::ffi::OsStrExt, path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver}, thread, time::{Duration, Instant}};
+    sync::mpsc::{self, Receiver}, thread};
 use windows_sys::Win32::{Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
     Storage::FileSystem::ReplaceFileW,
     System::{Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS},
         Registry::{RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ}}};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Action { Desktop, StartMenu, RemoveStartMenu, ReadPower, DisablePower }
-
-struct Output { message: String, power: Option<(String, bool)> }
 type MultiLinkEvent = (Option<bool>, Result<bool, String>);
 
 #[derive(Default)]
 pub struct Settings {
-    receiver: Option<Receiver<(Action, Result<Output, String>)>>,
     pub notice: Option<Result<String, String>>,
-    pub power: Option<(String, bool)>,
-    pub power_error: Option<String>,
-    pub target: Option<Adapter>,
     multilink_receiver: Option<Receiver<MultiLinkEvent>>,
     pub multilink: Option<bool>,
     pub multilink_error: Option<String>,
 }
 
 impl Settings {
-    pub fn busy(&self) -> bool { self.receiver.is_some() }
-
     pub fn multilink_busy(&self) -> bool { self.multilink_receiver.is_some() }
 
     pub fn start_multilink(&mut self, target: Option<bool>, demo: bool) {
@@ -68,76 +57,6 @@ impl Settings {
             }
         }
     }
-
-    pub fn start(&mut self, action: Action, adapter: Option<Adapter>, demo: bool) {
-        if self.busy() { return; }
-        if action == Action::ReadPower {
-            self.power = None;
-            self.power_error = None;
-        }
-        self.notice = None;
-        let (tx, rx) = mpsc::channel();
-        self.receiver = Some(rx);
-        thread::spawn(move || {
-            let result = if demo {
-                Ok(Output { message: "演示模式：未修改系统。".into(), power: None })
-            } else { perform(action, adapter.as_ref()) };
-            let _ = tx.send((action, result));
-        });
-    }
-
-    pub fn poll(&mut self) -> Option<String> {
-        let event = match self.receiver.as_ref()?.try_recv() {
-            Ok(event) => event,
-            Err(mpsc::TryRecvError::Empty) => return None,
-            Err(mpsc::TryRecvError::Disconnected) => (Action::DisablePower,
-                Err("操作线程意外结束，请重新检查状态。".into())),
-        };
-        self.receiver = None;
-        let (action, result) = event;
-        let message = match result {
-            Ok(output) => {
-                if let Some(power) = output.power { self.power = Some(power); self.power_error = None; }
-                Ok(output.message)
-            }
-            Err(error) => {
-                if matches!(action, Action::ReadPower | Action::DisablePower) {
-                    self.power = None;
-                    self.power_error = Some(error.clone());
-                }
-                Err(error)
-            }
-        };
-        let log = match &message { Ok(text) => text.clone(), Err(text) => format!("[ERROR] {text}") };
-        if action != Action::ReadPower { self.notice = Some(message); }
-        Some(log)
-    }
-}
-
-fn perform(action: Action, adapter: Option<&Adapter>) -> Result<Output, String> {
-    if matches!(action, Action::ReadPower | Action::DisablePower) {
-        let adapter = adapter.ok_or_else(|| "请先在本机设置中选择 Steam Frame 网卡。".to_string())?;
-        let output = run(POWER, &[("SF_ADAPTER_ID", adapter.id.clone()), ("SF_ADAPTER_PNP", adapter.pnp.clone()),
-            ("SF_DISABLE_POWER", (action == Action::DisablePower).to_string())])
-            .map_err(|e| format!("无法读取或修改网卡节能设置。请确认设备已连接、驱动支持此设置，并以管理员身份运行。\n{e}"))?;
-        let enabled = match output.trim() {
-            "ENABLED" => true, "DISABLED" => false,
-            _ => return Err("无法确认节能设置的最终状态。".into()),
-        };
-        if action == Action::DisablePower && enabled {
-            return Err("节能设置仍然开启，未能确认修改成功。".into());
-        }
-        return Ok(Output { message: if enabled {
-            "网卡节能已开启。"
-        } else { "网卡节能已关闭。" }.into(), power: Some((adapter.id.clone(), enabled)) });
-    }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let output = run(SHORTCUT, &[("SF_EXE", exe.to_string_lossy().into_owned()),
-        ("SF_SHORTCUT_FOLDER", if action == Action::Desktop { "DesktopDirectory" } else { "Programs" }.into()),
-        ("SF_SHORTCUT_REMOVE", (action == Action::RemoveStartMenu).to_string())])?;
-    Ok(Output { message: format!("{}\n{}", if action == Action::RemoveStartMenu {
-        "开始菜单快捷方式已移除（若原本不存在则无需处理）。"
-    } else { "快捷方式已创建。请不要移动或删除当前程序文件。" }, output.trim()), power: None })
 }
 
 fn registry_string(root: HKEY, key: &str, name: &str) -> Option<String> {
@@ -267,83 +186,9 @@ fn set_multilink(enabled: bool) -> Result<bool, String> {
     Ok(enabled)
 }
 
-// User paths/identifiers are environment data, never interpolated into PowerShell source.
-fn run(script: &str, env: &[(&str, String)]) -> Result<String, String> {
-    let script = format!("$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); try {{ {script} }} catch {{ [Console]::Error.WriteLine($_.InvocationInfo.PositionMessage + ' ' + $_.Exception.Message); exit 1 }}");
-    let output = windows_process::powershell(
-        &script, env, Instant::now() + Duration::from_secs(25), (65_536, 65_536),
-    ).map_err(|e| format!("操作超时或中断；结果未确认，请检查系统状态后再试。\n{e}"))?;
-    if output.code != 0 {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-const SHORTCUT: &str = r#"
-$folder = [Environment]::GetFolderPath($env:SF_SHORTCUT_FOLDER)
-if ([string]::IsNullOrWhiteSpace($folder) -or !(Test-Path -LiteralPath $folder -PathType Container)) { throw 'The user shortcut folder is unavailable.' }
-$path = Join-Path $folder 'Steam Frame 6GHz Tool.lnk'
-$shell = New-Object -ComObject WScript.Shell
-$marker = 'Steam Frame 6GHz Tool shortcut'
-if (Test-Path -LiteralPath $path) {
-    $item = Get-Item -LiteralPath $path -Force
-    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'The shortcut path is not a regular file.' }
-    $existing = $shell.CreateShortcut($path)
-    if ($existing.Description -ne $marker) { throw 'A shortcut with this name already exists and was not created by this tool. It has not been changed.' }
-}
-if ($env:SF_SHORTCUT_REMOVE -eq 'true') {
-    if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
-    if (Test-Path -LiteralPath $path) { throw 'Shortcut removal could not be verified.' }
-} else {
-    $shortcut = $shell.CreateShortcut($path)
-    $shortcut.TargetPath = $env:SF_EXE
-    $shortcut.Arguments = ''
-    $shortcut.WorkingDirectory = Split-Path -LiteralPath $env:SF_EXE
-$shortcut.IconLocation = $env:SF_EXE + ',0'
-    $shortcut.Description = $marker
-    $shortcut.Save()
-    $saved = $shell.CreateShortcut($path)
-    if (!(Test-Path -LiteralPath $path -PathType Leaf) -or $saved.TargetPath -ne $env:SF_EXE -or $saved.Arguments -ne '') { throw 'Shortcut verification failed.' }
-}
-[Console]::WriteLine($path)
-"#;
-
-// Device Manager's power-management checkbox; never touches advanced driver
-// properties, wake permissions, other adapters, or global USB/power policies.
-const POWER: &str = r#"
-$id = [guid]::Parse($env:SF_ADAPTER_ID)
-$devices = @(Get-CimInstance -ClassName Win32_NetworkAdapter | Where-Object { $_.GUID -and ([guid]$_.GUID) -eq $id })
-if ($devices.Count -ne 1) { throw 'The selected network adapter is missing or ambiguous.' }
-$pnp = $devices[0].PNPDeviceID
-if ($pnp -ine $env:SF_ADAPTER_PNP -or $pnp -notmatch '^USB\\VID_28DE&PID_2432(?:&[^\\]+)?\\') { throw 'The selected device is not the expected Steam Frame USB adapter.' }
-$pattern = '^' + [regex]::Escape($pnp) + '_[0-9]+$'
-$items = @(Get-CimInstance -Namespace root/wmi -ClassName MSPower_DeviceEnable | Where-Object { $_.InstanceName -ieq $pnp -or $_.InstanceName -imatch $pattern })
-if ($items.Count -ne 1) { throw 'The driver does not expose one unambiguous Device Manager power setting. No changes were made.' }
-$power = $items[0]
-if ($env:SF_DISABLE_POWER -eq 'true' -and $power.Enable) {
-    $power | Set-CimInstance -Property @{ Enable = $false } -ErrorAction Stop | Out-Null
-}
-$verified = @($power | Get-CimInstance -ErrorAction Stop)
-if ($verified.Count -ne 1 -or $null -eq $verified[0].Enable) { throw 'Could not read back the power setting.' }
-if ($verified[0].Enable) { [Console]::WriteLine('ENABLED') } else { [Console]::WriteLine('DISABLED') }
-"#;
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn operations_report_failure_and_prevent_duplicates() {
-        let mut state = Settings::default();
-        let (tx, rx) = mpsc::channel();
-        state.receiver = Some(rx);
-        state.start(Action::Desktop, None, false);
-        tx.send((Action::DisablePower, Err("access denied".into()))).unwrap();
-        assert_eq!(state.poll().as_deref(), Some("[ERROR] access denied"));
-        assert!(!state.busy());
-        assert!(state.notice.as_ref().unwrap().is_err());
-        assert!(state.power.is_none());
-    }
 
     #[test]
     fn multilink_edit_preserves_other_steamvr_settings() {
@@ -382,51 +227,5 @@ mod tests {
         fs::remove_file(old).unwrap();
         fs::remove_file(backup).unwrap();
         fs::remove_dir(dir).unwrap();
-    }
-
-    #[test]
-    fn powershell_scripts_parse_without_running_them() {
-        for source in [SHORTCUT, POWER] {
-            run("$tokens=$null; $errors=$null; [void][Management.Automation.Language.Parser]::ParseInput($env:SF_SCRIPT, [ref]$tokens, [ref]$errors); if ($errors.Count) { throw ($errors | Out-String) }", &[("SF_SCRIPT", source.into())]).unwrap();
-        }
-    }
-
-    #[test]
-    fn power_script_targets_one_device_and_verifies_the_write() {
-        // Mock CIM commands; this test must never access or change actual hardware.
-        let mock = r#"
-$script:selected = [pscustomobject]@{InstanceName=$env:SF_ADAPTER_PNP+'_0'; Enable=$true}
-$script:other = [pscustomobject]@{InstanceName='USB\VID_1234&PID_5678\other_0'; Enable=$true}
-$script:writes=0
-function Get-CimInstance {
-    param([Parameter(ValueFromPipeline=$true)]$InputObject, $ClassName, $Namespace)
-    process {
-        if ($InputObject) { $InputObject }
-        elseif ($ClassName -eq 'Win32_NetworkAdapter') { [pscustomobject]@{GUID=$env:SF_ADAPTER_ID; PNPDeviceID=$env:SF_ADAPTER_PNP} }
-        else { $script:selected; $script:other; if ($env:SF_DUPLICATE -eq 'true') { $script:selected } }
-    }
-}
-function Set-CimInstance {
-    param([Parameter(ValueFromPipeline=$true)]$InputObject, $Property)
-    process {
-        if ($InputObject -ne $script:selected) { throw 'Wrong target' }
-        $script:writes++
-        if ($env:SF_REFUSE -ne 'true') { $InputObject.Enable=$Property.Enable }
-    }
-}
-"#;
-        let mut env = vec![("SF_ADAPTER_ID", "a7acc371-e53d-4a63-88bc-088d01bb4603".into()),
-            ("SF_ADAPTER_PNP", "USB\\VID_28DE&PID_2432\\test".into()), ("SF_DISABLE_POWER", "false".into()),
-            ("SF_DUPLICATE", "false".into()), ("SF_REFUSE", "false".into())];
-        let script = format!("{mock}\n{POWER}\nif (!$script:other.Enable) {{ throw 'Other adapter changed' }}");
-        assert_eq!(run(&script, &env).unwrap().trim(), "ENABLED");
-        env[2].1 = "true".into();
-        assert_eq!(run(&script, &env).unwrap().trim(), "DISABLED");
-        env[4].1 = "true".into();
-        assert_eq!(run(&script, &env).unwrap().trim(), "ENABLED"); // Rust refuses to call this success.
-        env[3].1 = "true".into();
-        assert!(run(&script, &env).is_err());
-        env[1].1 = "USB\\VID_1234&PID_5678\\wrong".into();
-        assert!(run(&script, &env).is_err());
     }
 }

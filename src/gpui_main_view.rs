@@ -19,7 +19,7 @@ pub(crate) struct Dashboard {
 }
 
 #[derive(Clone, Copy)]
-enum MainModal { SetUs, EnableAuto, DisableAuto, CleanupAuto, UpdateService, UpdateApp, DisablePower, ExitDuringExport }
+enum MainModal { SetUs, EnableAuto, DisableAuto, CleanupAuto, UpdateService, UpdateApp, ExitDuringExport }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page { Local, Headset, Settings }
 
@@ -62,7 +62,6 @@ impl Dashboard {
     }
     fn operations_pending(&self, cx: &Context<Self>) -> bool {
         self.data.receiver.is_some()
-            || self.data.settings.busy()
             || self.data.settings.multilink_busy()
             || self.frame.as_ref().is_some_and(|frame| frame.read(cx).operation_pending())
     }
@@ -114,10 +113,6 @@ impl Dashboard {
             MainModal::UpdateService => self.data.update_service(),
             MainModal::UpdateApp => {
                 if let Some(release) = &self.data.available_update { cx.open_url(&release.page); }
-            }
-            MainModal::DisablePower => {
-                let target = self.data.settings.target.take();
-                self.data.settings.start(crate::settings::Action::DisablePower, target, self.data.demo);
             }
             MainModal::ExitDuringExport => {
                 if self.operations_pending(cx) {
@@ -175,89 +170,20 @@ impl Dashboard {
         div().text_color(rgb(MUTED)).text_sm().child(text.into())
     }
     fn settings_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        use crate::settings::Action;
-        let busy = self.data.settings.busy();
         let multilink_busy = self.data.settings.multilink_busy();
-        let adapter = self.data.selected.and_then(|i| self.data.adapters.get(i));
-        let power = adapter.and_then(|a| self.data.settings.power.as_ref().filter(|(id, _)| *id == a.id)).map(|(_, enabled)| *enabled);
-        let power_label = if busy { "正在处理…" } else { match power {
-            Some(true) => "节能已开启",
-            Some(false) => "节能已关闭",
-            None => "状态未读取或不可用",
-        }};
-        let selected_adapter = adapter.map(|a| adapter_label(a, &self.data.adapters))
-            .unwrap_or_else(|| "请选择 USB 适配器".into());
-        let mut adapters = div().flex().flex_col().gap_1();
-        for (index, item) in self.data.adapters.iter().enumerate() {
-            let selected = self.data.selected == Some(index);
-            let label = format!("{}{}", if selected { "● " } else { "○ " }, adapter_label(item, &self.data.adapters));
-            adapters = adapters.child(Button::new(format!("settings-adapter-{index}"))
-                .label(label).w_full().disabled(busy || self.data.receiver.is_some())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let adapter = this.data.adapters.get(index).cloned();
-                    this.adapter_menu = false;
-                    this.data.select(Some(index));
-                    this.data.settings.start(Action::ReadPower, adapter, this.data.demo);
-                    cx.notify();
-                })));
-        }
-        if self.data.adapters.is_empty() {
-            adapters = adapters.child(Self::muted("未发现适配器，请在本机设置中刷新设备。"));
-        }
         div().size_full().p_4().flex().flex_col().gap_3()
             .overflow_y_scrollbar().id("settings-content")
-            .child(Self::card().flex_shrink_0()
-                .child(Self::label("快捷方式").text_lg())
-                .child(Self::muted("为当前用户创建快捷方式，指向当前程序。创建后请保持程序位置不变。"))
-                .child(div().flex().items_center().justify_between()
-                    .child(Self::label("桌面图标"))
-                    .child(Button::new("create-desktop").label("创建").disabled(busy)
-                        .on_click(cx.listener(|this, _, _, cx| { this.data.settings.start(Action::Desktop, None, this.data.demo); cx.notify(); }))))
-                .child(div().flex().items_center().justify_between()
-                    .child(Self::label("开始菜单快捷方式"))
-                    .child(div().flex().gap_2()
-                        .child(Button::new("create-start-menu").label("创建").disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| { this.data.settings.start(Action::StartMenu, None, this.data.demo); cx.notify(); })))
-                        .child(Button::new("remove-start-menu").label("卸载").disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| { this.data.settings.start(Action::RemoveStartMenu, None, this.data.demo); cx.notify(); }))))))
             .child(Self::card().flex_shrink_0()
                 .child(div().flex().items_center().justify_between()
                     .child(Self::label("程序更新").text_lg())
                     .child(Button::new("check-updates").label(if self.data.update_receiver.is_some() { "检查中…" } else { "检查更新" })
-                        .disabled(self.data.update_receiver.is_some() || busy)
+                        .disabled(self.data.update_receiver.is_some())
                         .on_click(cx.listener(|this, _, _, cx| { this.data.check_updates(true); cx.notify(); }))))
                 .child(Self::muted(format!("当前版本 v{}", env!("CARGO_PKG_VERSION"))))
                 .when(!self.data.update_status.is_empty(), |card| card.child(Self::muted(self.data.update_status.clone())))
                 .child(Self::muted("发现更新后，打开 Release 页面自行下载替换；不会自动覆盖程序。"))
                 .when(self.data.available_update.is_some(), |card| card.child(Button::new("settings-release").label("打开 Release 页面 ↗").primary()
                     .on_click(cx.listener(|this, _, _, cx| { if let Some(release) = &this.data.available_update { cx.open_url(&release.page); } })))))
-            .child(Self::card().flex_shrink_0()
-                .child(Self::label("网卡节能").text_lg())
-                .child(div().w_full().relative()
-                    .child(Button::new("settings-adapter-select").label(format!("{selected_adapter}  ▾")).w_full()
-                        .disabled(busy || self.data.receiver.is_some())
-                        .on_click(cx.listener(|this, _, _, cx| { this.adapter_menu = !this.adapter_menu; cx.notify(); })))
-                    .when(self.adapter_menu, |area| area.child(deferred(
-                        div().absolute().top_full().left_0().w_full().mt_1().rounded_md()
-                            .border_1().border_color(rgb(BORDER)).bg(rgb(0xffffff)).p_1().shadow_md()
-                            .occlude().child(adapters)))))
-                .child(Self::muted("对应设备管理器 → 网卡属性 → 电源管理中的“允许计算机关闭此设备以节约电源”。关闭后可能增加耗电，不会修改高级属性或全局电源计划。"))
-                .child(div().flex().items_center().justify_between().gap_2()
-                    .child(Self::label(power_label))
-                    .child(div().flex().gap_2()
-                        .child(Button::new("read-power").label("刷新状态").disabled(busy || adapter.is_none())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let adapter = this.data.selected.and_then(|i| this.data.adapters.get(i)).cloned();
-                                this.data.settings.start(Action::ReadPower, adapter, this.data.demo); cx.notify();
-                            })))
-                        .child(Button::new("disable-power").label("关闭节能").primary()
-                            .disabled(busy || power != Some(true) || self.data.receiver.is_some())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.data.settings.busy() || this.data.receiver.is_some() { return; }
-                                this.data.settings.target = this.data.selected.and_then(|i| this.data.adapters.get(i)).cloned();
-                                this.modal = Some(MainModal::DisablePower); cx.notify();
-                            })))))
-                .when_some(self.data.settings.power_error.as_ref(), |card, error| card.child(Self::muted(error.clone()).text_color(rgb(ERROR)))))
             .child(Self::card().flex_shrink_0()
                 .child(Self::label("多链路串流").text_lg())
                 .child(Self::muted("允许 SteamVR 同时使用 Frame USB 适配器和普通 Wi-Fi。请先关闭 SteamVR；修改前会备份配置，重新启动 SteamVR 后生效。"))
@@ -326,18 +252,15 @@ impl Dashboard {
             MainModal::UpdateService if self.data.auto_state.is_some_and(|s| s.needs_start) => ("重试启动服务？", "启动已更新的自动应用服务，处理当前连接的适配器。"),
             MainModal::UpdateService => ("更新服务副本？", "替换服务程序副本，保留现有配置和日志。"),
             MainModal::UpdateApp => ("发现新版本", "打开对应 Release 页面。下载后请自行替换程序。"),
-            MainModal::DisablePower => ("关闭网卡节能？", "仅取消此网卡的“允许计算机关闭此设备以节约电源”。可能增加耗电；需要管理员权限。不修改其他网卡或全局电源计划。"),
         };
         Some(div().absolute().inset_0().occlude().bg(rgba(0x1f3445b0)).flex().items_center().justify_center()
             .child(Self::card().w(px(470.)).gap_4()
                 .child(Self::label(title).text_xl())
                 .child(Self::muted(detail))
-                .when(matches!(modal, MainModal::DisablePower), |card| card.child(Self::muted(
-                    self.data.settings.target.as_ref().map(|a| format!("{} · {}", a.name, a.id)).unwrap_or_default())))
                 .when(blocked, |card| card.child(Self::muted("当前操作尚未完成，请稍候再确认。").id("confirm-wait")))
                 .child(div().flex().gap_2().justify_end()
                     .child(Button::new("cancel-confirm").label("取消")
-                        .on_click(cx.listener(|this, _, _, cx| { this.modal = None; this.data.settings.target = None; cx.notify(); })))
+                        .on_click(cx.listener(|this, _, _, cx| { this.modal = None; cx.notify(); })))
                     .child(Button::new("accept-confirm").label(if exiting { "仍然退出" } else { "确认" }).primary().disabled(blocked)
                         .on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx)))))))
     }
@@ -417,8 +340,6 @@ impl Render for Dashboard {
                         this.modal = None;
                         this.adapter_menu = false;
                         this.page = Page::Settings;
-                        let adapter = this.data.selected.and_then(|i| this.data.adapters.get(i)).cloned();
-                        this.data.settings.start(crate::settings::Action::ReadPower, adapter, this.data.demo);
                         this.data.settings.start_multilink(None, this.data.demo);
                         cx.notify();
                     }))))
@@ -554,62 +475,25 @@ mod interaction_tests {
     static UI_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[gpui_kit::test]
-    fn settings_fit_and_power_cancel_is_safe(cx: &mut TestAppContext) {
+    fn settings_shows_updates_and_multilink(cx: &mut TestAppContext) {
         let _lock = UI_TEST_LOCK.lock().unwrap();
         cx.update(gpui_kit::init);
         let handle = cx.open_window(size(px(720.), px(840.)), |_, _| {
-            let mut data = App::empty(true);
-            data.adapters.push(demo_adapter());
-            data.selected = Some(0);
-            data.settings.power = Some((demo_adapter().id, true));
+            let data = App::empty(true);
             Dashboard { data, modal: None, page: Page::Settings, frame: None, adapter_menu: false, close_blocked: false, log_scroll: ScrollHandle::new() }
         });
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            assert!(window.try_find("language").is_none());
-            for id in ["settings-tab", "guide-tab", "create-desktop", "remove-start-menu", "check-updates", "settings-adapter-select", "disable-power"] {
+            for id in ["language", "create-desktop", "create-start-menu", "remove-start-menu",
+                "settings-adapter-select", "read-power", "disable-power"] {
+                assert!(window.try_find(id).is_none(), "{id} must be absent");
+            }
+            for id in ["settings-tab", "guide-tab", "check-updates", "refresh-multilink", "toggle-multilink"] {
                 let element = window.find(id);
                 assert!(element.visible(), "{id} must be visible");
                 assert!(element.bounds().right() <= px(720.), "{id} extends past the window");
                 assert!(element.bounds().bottom() <= px(840.), "{id} extends below the window");
             }
-            window.click("disable-power", cx);
-            window.click("cancel-confirm", cx);
-        }).unwrap();
-        handle.update(cx, |view, _, _| {
-            assert!(view.modal.is_none());
-            assert!(view.data.settings.target.is_none());
-            assert!(!view.data.settings.busy());
-            assert_eq!(view.data.settings.power.as_ref().map(|p| p.1), Some(true));
-        }).unwrap();
-    }
-
-    #[gpui_kit::test]
-    fn settings_adapter_selector_changes_the_target_and_refreshes_power(cx: &mut TestAppContext) {
-        let _lock = UI_TEST_LOCK.lock().unwrap();
-        cx.update(gpui_kit::init);
-        let handle = cx.open_window(size(px(720.), px(840.)), |_, _| {
-            let mut data = App::empty(true);
-            let first = demo_adapter();
-            let mut second = demo_adapter();
-            second.id = "SECOND-DEMO-INTERFACE".into();
-            second.name = "Second Steam Frame adapter".into();
-            data.settings.power = Some((first.id.clone(), true));
-            data.adapters = vec![first, second];
-            data.selected = Some(0);
-            Dashboard { data, modal: None, page: Page::Settings, frame: None, adapter_menu: false, close_blocked: false, log_scroll: ScrollHandle::new() }
-        });
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
-            window.click("settings-adapter-select", cx);
-            window.render_frame(cx);
-            assert!(window.find("settings-adapter-1").visible());
-            window.click("settings-adapter-1", cx);
-        }).unwrap();
-        handle.update(cx, |view, _, _| {
-            assert_eq!(view.data.selected, Some(1));
-            assert!(!view.adapter_menu);
-            assert!(view.data.settings.power.is_none());
         }).unwrap();
     }
 
