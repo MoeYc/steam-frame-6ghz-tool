@@ -1,5 +1,5 @@
 //! Frame SSH operations. Config data is parsed locally and never evaluated as shell code.
-use crate::{i18n::{self, t}, windows_process::Process};
+use crate::windows_process::Process;
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -34,11 +34,8 @@ use windows_sys::Win32::{
 use zeroize::Zeroize;
 
 pub const SSH_HELP: &str = "https://github.com/toorux/steam-frame-6ghz-tool#frame-如何开启ssh";
-pub const SSH_HELP_EN: &str =
-    "https://github.com/toorux/steam-frame-6ghz-tool/blob/main/README.en.md#enabling-ssh-on-frame";
 pub const REPO: &str = "https://github.com/toorux/steam-frame-6ghz-tool";
 pub const IP_HELP: &str = "https://github.com/toorux/steam-frame-6ghz-tool#如何查看-frame-ip";
-pub const IP_HELP_EN: &str = "https://github.com/toorux/steam-frame-6ghz-tool/blob/main/README.en.md#finding-the-frame-ip";
 const GET_CONFIG: &str = "sudo -S -p '' cat /etc/conf.d/wireless-regdom";
 const WATCH_SCRIPT: &str = include_str!("../assets/frame-regdom-watch.sh");
 const WATCH_UNIT: &str = include_str!("../assets/frame-regdom-watch.service");
@@ -89,11 +86,7 @@ pub fn networks() -> Result<Vec<Network>, String> {
         };
     }
     if result != 0 {
-        return Err(if i18n::is_english() {
-            format!("Could not read local network: Windows error {result}")
-        } else {
-            format!("读取本机网段失败：Windows 错误 {result}")
-        });
+        return Err(format!("读取本机网段失败：Windows 错误 {result}"));
     }
     let mut found = vec![];
     let mut adapter = bytes.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
@@ -262,7 +255,7 @@ fn resolve(exe: &Path, target: &str, cancelled: impl Fn() -> bool, deadline: Ins
         return Ok(None);
     }
     let process = Process::spawn(exe, &["--frame-resolver", target], &[], false)
-        .map_err(|error| format!("{}: {error}", t("无法启动解析辅助进程", "Could not start the resolver helper")))?;
+        .map_err(|error| format!("无法启动解析辅助进程: {error}"))?;
     let output = match process.wait(deadline, (1024, 1024), cancelled, |_, _| Ok(())) {
         Ok(output) => output,
         Err(error) if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::TimedOut) => return Ok(None),
@@ -270,7 +263,7 @@ fn resolve(exe: &Path, target: &str, cancelled: impl Fn() -> bool, deadline: Ins
     };
     if output.code != 0 {
         let detail = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("{} {}\n{}", t("解析辅助进程退出码", "Resolver helper exit code"), output.code, detail.trim()));
+        return Err(format!("解析辅助进程退出码 {}\n{}", output.code, detail.trim()));
     }
     String::from_utf8(output.stdout).map(Some).map_err(|error| error.to_string())
 }
@@ -311,7 +304,7 @@ fn scan_addresses(nets: &[Network]) -> (Vec<Ipv4Addr>, bool) {
 
 pub fn start_scan(nets: Vec<Network>) -> Result<Scan, String> {
     SCAN_RUNNING.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .map_err(|_| t("上一轮扫描正在结束，请稍后重试。", "The previous scan is still finishing. Try again shortly.").to_string())?;
+        .map_err(|_| "上一轮扫描正在结束，请稍后重试。".to_string())?;
     let done = Arc::new(AtomicBool::new(false));
     let slot = ScanSlot(done.clone());
     let exe = crate::worker_executable().map_err(|e| e.to_string())?;
@@ -390,32 +383,23 @@ pub fn start_scan(nets: Vec<Network>) -> Result<Scan, String> {
 struct KnownHosts(BTreeMap<String, String>);
 fn known_hosts_path() -> Result<PathBuf, String> {
     let base = std::env::var_os("LOCALAPPDATA")
-        .ok_or(t("找不到 LOCALAPPDATA", "LOCALAPPDATA was not found"))?;
+        .ok_or("找不到 LOCALAPPDATA")?;
     Ok(PathBuf::from(base)
         .join("SteamFrame6GHzTool")
         .join("known-hosts.json"))
 }
 fn known_hosts(path: &Path) -> Result<KnownHosts, String> {
     match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
-            if i18n::is_english() {
-                format!("Saved host key record is invalid: {e}")
-            } else {
-                format!("已保存的主机密钥记录无效：{e}")
-            }
-        }),
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|e| format!("已保存的主机密钥记录无效：{e}")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(KnownHosts::default()),
-        Err(e) => Err(if i18n::is_english() {
-            format!("Could not read saved host keys: {e}")
-        } else {
-            format!("无法读取已保存的主机密钥：{e}")
-        }),
+        Err(e) => Err(format!("无法读取已保存的主机密钥：{e}")),
     }
 }
 fn save_host(path: &Path, ip: Ipv4Addr, fingerprint: &str, previous: Option<&str>) -> Result<(), String> {
     let dir = path.parent().unwrap();
     let save_error = |error: std::io::Error| {
-        format!("{}: {error}", t("无法保存 SSH 主机密钥", "Could not save SSH host key"))
+        format!("无法保存 SSH 主机密钥: {error}")
     };
     fs::create_dir_all(dir).map_err(save_error)?;
     // Keep the lock on a separate file so it remains held across the atomic replacement.
@@ -436,11 +420,7 @@ fn save_host(path: &Path, ip: Ipv4Addr, fingerprint: &str, previous: Option<&str
 }
 fn trust_record(hosts: &mut KnownHosts, ip: Ipv4Addr, fingerprint: &str, previous: Option<&str>) -> Result<bool, String> {
     if hosts.0.get(&ip.to_string()).map(String::as_str) != previous {
-        return Err(t(
-            "保存的 SSH 主机密钥在确认后发生变化；拒绝发送密码",
-            "Saved SSH host key changed after confirmation; password was not sent",
-        )
-        .into());
+        return Err("保存的 SSH 主机密钥在确认后发生变化；拒绝发送密码".into());
     }
     if previous == Some(fingerprint) { return Ok(false); }
     hosts.0.insert(ip.to_string(), fingerprint.into());
@@ -451,15 +431,8 @@ fn connect(ip: Ipv4Addr) -> Result<(Session, String), String> {
 }
 
 fn connect_ssh(address: SocketAddr) -> Result<(Session, String), String> {
-    let stream =
-        TcpStream::connect_timeout(&address, Duration::from_secs(3))
-            .map_err(|e| {
-                if i18n::is_english() {
-                    format!("SSH connection failed: {e}")
-                } else {
-                    format!("SSH 连接失败：{e}")
-                }
-            })?;
+    let stream = TcpStream::connect_timeout(&address, Duration::from_secs(3))
+        .map_err(|e| format!("SSH 连接失败：{e}"))?;
     stream
         .set_read_timeout(Some(Duration::from_secs(8)))
         .map_err(|e| e.to_string())?;
@@ -469,16 +442,10 @@ fn connect_ssh(address: SocketAddr) -> Result<(Session, String), String> {
     let mut session = Session::new().map_err(|e| e.to_string())?;
     session.set_tcp_stream(stream);
     session.set_timeout(8000);
-    session.handshake().map_err(|e| {
-        if i18n::is_english() {
-            format!("SSH handshake failed: {e}")
-        } else {
-            format!("SSH 握手失败：{e}")
-        }
-    })?;
+    session.handshake().map_err(|e| format!("SSH 握手失败：{e}"))?;
     let hash = session
         .host_key_hash(HashType::Sha256)
-        .ok_or(t("无法读取 SSH 主机密钥", "Could not read SSH host key"))?;
+        .ok_or("无法读取 SSH 主机密钥")?;
     let fingerprint = format!("SHA256:{}", STANDARD_NO_PAD.encode(hash));
     Ok((session, fingerprint))
 }
@@ -507,10 +474,10 @@ fn authenticate(session: &Session, credentials: &Credentials) -> Result<(), Stri
         session.userauth_keyboard_interactive(
             &credentials.username,
             &mut PasswordPrompt(&credentials.password),
-        ).map_err(|_| t("SSH 用户名或密码验证失败", "SSH username or password was rejected").to_string())?;
+        ).map_err(|_| "SSH 用户名或密码验证失败".to_string())?;
     }
     if !session.authenticated() {
-        return Err(t("SSH 验证未完成", "SSH authentication did not complete").into());
+        return Err("SSH 验证未完成".into());
     }
     Ok(())
 }
@@ -519,8 +486,8 @@ pub fn headset_service_log(ip: Ipv4Addr, credentials: Credentials) -> Result<Str
     let (session, fingerprint) = connect(ip)?;
     match known_hosts(&known_hosts_path()?)?.0.get(&ip.to_string()) {
         Some(saved) if saved == &fingerprint => {}
-        Some(_) => return Err(t("SSH 主机密钥已变化；拒绝发送密码", "SSH host key changed; password was not sent").into()),
-        None => return Err(t("请先通过“连接并设置”信任头显，再导出服务日志。", "Trust the headset with Connect and set up before exporting its service log.").into()),
+        Some(_) => return Err("SSH 主机密钥已变化；拒绝发送密码".into()),
+        None => return Err("请先通过“连接并设置”信任头显，再导出服务日志。".into()),
     }
     authenticate(&session, &credentials)?;
     let sudo = if credentials.sudo_password.is_empty() { &credentials.password } else { &credentials.sudo_password };
@@ -532,7 +499,7 @@ pub fn headset_service_log(ip: Ipv4Addr, credentials: Credentials) -> Result<Str
         if !secret.is_empty() { redacted = redacted.replace(secret, "[REDACTED]"); }
     }
     if status != 0 {
-        return Err(format!("{} (exit {status}): {}", t("无法读取头显服务日志", "Could not read the headset service log"),
+        return Err(format!("无法读取头显服务日志 (exit {status}): {}",
             redacted.trim()));
     }
     Ok(redacted)
@@ -555,11 +522,11 @@ pub enum SetupResult { AlreadySet, Success, NeedsRestart, Partial, Failed }
 impl SetupResult {
     pub fn message(self) -> &'static str {
         match self {
-            Self::AlreadySet => t("头显已是 US，自动维护也已开启。", "US is already active, and automatic maintenance is running."),
-            Self::Success => t("设置成功；自动维护已开启，请重启头显测试。", "Setup complete. Automatic maintenance is running; restart your headset to test it."),
-            Self::NeedsRestart => t("环境异常，本次设置不保证成功，请重启头显测试", "Unexpected configuration: setup cannot be guaranteed. Restart your headset and test it."),
-            Self::Partial => t("设置部分完成，请查看日志中的已完成步骤和错误。", "Setup only partially completed. Check the log for changes and errors."),
-            Self::Failed => t("设置失败，请查看日志。", "Setup failed. Check the log for details."),
+            Self::AlreadySet => "头显已是 US，自动维护也已开启。",
+            Self::Success => "设置成功；自动维护已开启，请重启头显测试。",
+            Self::NeedsRestart => "环境异常，本次设置不保证成功，请重启头显测试",
+            Self::Partial => "设置部分完成，请查看日志中的已完成步骤和错误。",
+            Self::Failed => "设置失败，请查看日志。",
         }
     }
 }
@@ -593,7 +560,7 @@ fn command(
     let mut truncated = false;
     let started = std::time::Instant::now();
     loop {
-        if started.elapsed() > Duration::from_secs(60) { return Err(t("远端命令超时，结果可能不完整。", "Remote command timed out; its result may be incomplete.").into()); }
+        if started.elapsed() > Duration::from_secs(60) { return Err("远端命令超时，结果可能不完整。".into()); }
         let count = channel.read(&mut buffer).map_err(|e| e.to_string())?;
         if count == 0 { break; }
         let keep = count.min((64 * 1024usize).saturating_sub(output.len()));
@@ -608,10 +575,10 @@ fn command(
     if !pending.is_empty() { log(String::from_utf8_lossy(&pending).into_owned()); }
     channel.wait_close().map_err(|e| e.to_string())?;
     let status = channel.exit_status().map_err(|e| e.to_string())?;
-    if truncated { log(t("[输出已截断]", "[Output truncated]").into()); }
+    if truncated { log("[输出已截断]".into()); }
     log(format!("[exit {status}]"));
-    if truncated { return Err(t("输出过长，停止处理以避免使用不完整配置。", "Output exceeded the limit; stopped to avoid using incomplete configuration.").into()); }
-    Ok((status, String::from_utf8(output).map_err(|_| t("输出不是有效 UTF-8；未继续处理", "Output is not valid UTF-8; stopped"))?))
+    if truncated { return Err("输出过长，停止处理以避免使用不完整配置。".into()); }
+    Ok((status, String::from_utf8(output).map_err(|_| "输出不是有效 UTF-8；未继续处理")?))
 }
 #[derive(Debug)]
 struct ConfigPlan { content: String, changed: bool, abnormal: bool }
@@ -628,17 +595,17 @@ fn config_plan(content: Option<&str>) -> Result<ConfigPlan, String> {
             continue;
         }
         let Some((key, value)) = text.split_once('=') else {
-            return Err(t("配置无法安全解析；未修改。", "Configuration cannot be safely parsed; unchanged.").into());
+            return Err("配置无法安全解析；未修改。".into());
         };
         if key.trim() != "WIRELESS_REGDOM" {
-            return Err(t("配置包含未知设置；未修改。", "Configuration contains unsupported settings; unchanged.").into());
+            return Err("配置包含未知设置；未修改。".into());
         }
         let value = value.trim();
         let value = if value.len() >= 2 && (value.starts_with('"') && value.ends_with('"') || value.starts_with('\'') && value.ends_with('\'')) {
             &value[1..value.len()-1]
         } else { value };
         if value.len() != 2 || !value.bytes().all(|b| b.is_ascii_uppercase()) || active.is_some() {
-            return Err(t("国家码配置无效或存在多条冲突；未修改。", "Invalid or conflicting country-code entries; unchanged.").into());
+            return Err("国家码配置无效或存在多条冲突；未修改。".into());
         }
         active = Some((index, value));
     }
@@ -810,7 +777,7 @@ fn ensure_watcher(run: &mut impl FnMut(&str) -> Result<String, String>, changed:
             run(&format!("sudo -S -p '' sh -c {}", shell_quote(&watcher_install())))?;
             Ok(())
         }
-        _ => Err(t("自动维护状态无法确认；未安装。", "Could not confirm automatic maintenance state; not installed.").into()),
+        _ => Err("自动维护状态无法确认；未安装。".into()),
     }
 }
 fn apply_settings(run: &mut impl FnMut(&str) -> Result<String, String>, changed: &mut bool, abnormal: &mut bool) -> Result<(), String> {
@@ -828,9 +795,9 @@ fn apply_settings(run: &mut impl FnMut(&str) -> Result<String, String>, changed:
             run(&format!("sudo -S -p '' sh -c {}", shell_quote(&write_script(before.as_deref(), &plan.content))))?;
         }
         let after = run(GET_CONFIG)?;
-        if after != plan.content { return Err(t("配置写入复查失败", "Configuration read-back did not match").into()); }
+        if after != plan.content { return Err("配置写入复查失败".into()); }
         let state = run("sudo -S -p '' sh -c 'iw reg get'")?;
-        if !reg_is_us(&state) { return Err(t("配置已写入，但未确认全局及 phy#0 都为 US", "Configuration saved, but global and phy#0 regions were not both confirmed as US").into()); }
+        if !reg_is_us(&state) { return Err("配置已写入，但未确认全局及 phy#0 都为 US".into()); }
         Ok(())
 }
 pub fn execute(ip: Ipv4Addr, expected: &str, previous: Option<&str>, credentials: Credentials, mut emit: impl FnMut(String)) -> Outcome {
@@ -846,20 +813,16 @@ pub fn execute(ip: Ipv4Addr, expected: &str, previous: Option<&str>, credentials
     let result = (|| -> Result<(), String> {
         let (session, fingerprint) = connect(ip)?;
         if fingerprint != expected {
-            return Err(t(
-                "SSH 主机密钥在确认后发生变化；拒绝发送密码",
-                "SSH host key changed after confirmation; password was not sent",
-            )
-            .into());
+            return Err("SSH 主机密钥在确认后发生变化；拒绝发送密码".into());
         }
         save_host(&known_hosts_path()?, ip, expected, previous)?;
         authenticate(&session, &credentials)?;
 
-        log(t("SSH 登录成功；检查环境…", "SSH login succeeded; checking environment…").into());
+        log("SSH 登录成功；检查环境…".into());
         let sudo = if credentials.sudo_password.is_empty() { &credentials.password } else { &credentials.sudo_password };
         let mut run = |code: &str| -> Result<String, String> {
             let (status, output) = command(&session, code, Some(sudo), &mut log)?;
-            if status != 0 { return Err(format!("{} (exit {status})", t("远端命令失败，请查看日志", "Remote command failed; see log"))); }
+            if status != 0 { return Err(format!("远端命令失败，请查看日志 (exit {status})")); }
             Ok(output)
         };
         apply_settings(&mut run, &mut changed, &mut abnormal)?;
@@ -885,7 +848,7 @@ mod tests {
         let exe = dir.path().join("missing-resolver.exe");
         let deadline = Instant::now() + Duration::from_secs(3);
         let error = resolve(&exe, "frame", || false, deadline).unwrap_err();
-        assert!(error.contains(t("无法启动解析辅助进程", "Could not start the resolver helper")));
+        assert!(error.contains("无法启动解析辅助进程"));
         assert_eq!(resolve(&exe, "frame", || true, deadline).unwrap(), None);
     }
 

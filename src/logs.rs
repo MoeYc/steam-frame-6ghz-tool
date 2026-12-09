@@ -1,5 +1,5 @@
 //! Per-run logs beside the original executable, never relative to the service CWD.
-use crate::{backend, i18n::t, protocol::Result};
+use crate::{backend, protocol::Result};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeSet, VecDeque},
@@ -371,7 +371,7 @@ fn stream_file(path: &Path, heading: Option<&str>, output: &mut impl Write) -> i
     let mut buffer = [0; 16 * 1024];
     while source.limit() > 0 {
         match source.read(&mut buffer) {
-            Ok(0) => return Ok(Err(t("读取时日志文件被截断", "Log file was truncated during export").into())),
+            Ok(0) => return Ok(Err("读取时日志文件被截断".into())),
             Ok(count) => output.write_all(&buffer[..count])?,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Ok(Err(error.to_string())),
@@ -381,7 +381,7 @@ fn stream_file(path: &Path, heading: Option<&str>, output: &mut impl Write) -> i
 }
 
 fn note_missing_service_log(output: &mut impl Write, error: &str) -> Result<bool> {
-    writeln!(output, "\n[{}] {error}", t("服务日志缺失或不完整", "Service log missing or incomplete"))
+    writeln!(output, "\n[服务日志缺失或不完整] {error}")
         .map_err(|e| e.to_string())?;
     Ok(false)
 }
@@ -475,9 +475,9 @@ pub type ExportResult = Result<Option<(PathBuf, bool)>>;
 
 pub fn export_message(path: &Path, complete: bool) -> String {
     let summary = if complete {
-        t("日志已导出至", "Log exported to")
+        "日志已导出至"
     } else {
-        t("已导出部分日志，缺失原因见导出文件", "Partial log exported. See the file for details")
+        "已导出部分日志，缺失原因见导出文件"
     };
     format!("{summary}: {}", path.display())
 }
@@ -562,16 +562,13 @@ impl GuiLog {
         let (run, warning) = match files {
             Ok(files) => {
                 let run = if headset { files.headset } else { files.program };
-                let warning = files.omitted.then(|| t(
-                    "日志写入异常，导出内容可能不完整。",
-                    "Some log entries may be missing because of a write error.",
-                ).into());
+                let warning = files.omitted.then(|| "日志写入异常，导出内容可能不完整。".into());
                 (run, warning)
             }
             Err(error) => (None, Some(error)),
         };
         if let Some(message) = &warning {
-            writeln!(output, "[{}] {message}", t("日志可能不完整", "Log may be incomplete"))
+            writeln!(output, "[日志可能不完整] {message}")
                 .map_err(|e| e.to_string())?;
         }
         if let Some(run) = run {
@@ -604,7 +601,7 @@ impl GuiLog {
         }
         worker.join().map_err(|_| log_wait_error(RecvTimeoutError::Disconnected))?;
         if self.omitted.load(Ordering::Relaxed) {
-            return Err(t("部分日志未能写入磁盘。", "Some log entries could not be written to disk.").into());
+            return Err("部分日志未能写入磁盘。".into());
         }
         Ok(())
     }
@@ -621,8 +618,8 @@ fn wait_until(deadline: Instant) -> Result<()> {
 
 fn log_wait_error(error: RecvTimeoutError) -> String {
     match error {
-        RecvTimeoutError::Timeout => t("等待日志写入超时。", "Timed out waiting for the log writer."),
-        RecvTimeoutError::Disconnected => t("日志写入线程不可用。", "The log writer is unavailable."),
+        RecvTimeoutError::Timeout => "等待日志写入超时。",
+        RecvTimeoutError::Disconnected => "日志写入线程不可用。",
     }.into()
 }
 

@@ -95,20 +95,15 @@ impl FrameView {
         self.clear_passwords(window, cx);
         cx.notify();
     }
-    pub(crate) fn language_changed(&mut self, cx: &mut Context<Self>) {
-        self.workflow.relocalize_status();
-        cx.notify();
-    }
     fn export_log(&mut self) {
         if self.export_receiver.is_some() { return; }
-        let filter = t("日志", "Log").to_owned();
         let log = self.workflow.log.clone();
         let preview = self.workflow.lines.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         self.export_receiver = Some(rx);
         std::thread::spawn(move || {
             let result = std::panic::catch_unwind(|| {
-                if let Some(path) = rfd::FileDialog::new().add_filter(filter.as_str(), &["txt"])
+                if let Some(path) = rfd::FileDialog::new().add_filter("日志", &["txt"])
                     .set_file_name("steam-frame-headset-log.txt").save_file() {
                     let complete = logs::write_export(&path, |output| {
                         output.write_all("\u{feff}".as_bytes()).map_err(|e| e.to_string())?;
@@ -124,12 +119,11 @@ impl FrameView {
         if self.workflow.busy() || self.workflow.demo || self.service_export_receiver.is_some() { return; }
         self.sync_fields(cx);
         self.clear_passwords(window, cx);
-        let filter = t("日志", "Log").to_owned();
         let (tx, rx) = std::sync::mpsc::channel();
         self.service_export_receiver = Some(rx);
         std::thread::spawn(move || {
             let result = std::panic::catch_unwind(|| Ok(rfd::FileDialog::new()
-                .add_filter(filter.as_str(), &["txt"])
+                .add_filter("日志", &["txt"])
                 .set_file_name("steam-frame-headset-service-log.txt").save_file()))
                 .unwrap_or_else(|_| Err("保存对话框意外终止".into()));
             let _ = tx.send(result);
@@ -150,9 +144,7 @@ impl FrameView {
                     self.workflow.service_export_dialog = Some(logs::export_message(&path, complete));
                 }
                 Ok(None) => {}
-                Err(error) => self.workflow.service_export_error(format!("{} {error}", t(
-                    "日志导出失败。", "Could not export the log.",
-                ))),
+                Err(error) => self.workflow.service_export_error(format!("日志导出失败。 {error}")),
             }
         }
         let service_export = self.service_export_receiver.as_ref().and_then(|rx| match rx.try_recv() {
@@ -167,7 +159,7 @@ impl FrameView {
                 Ok(Some(path)) => {
                     if self.workflow.busy() {
                         self.workflow.password.zeroize();
-                        self.workflow.service_export_error(t("当前操作尚未完成，请稍后重试导出。", "An operation is still running; retry the export later.").into());
+                        self.workflow.service_export_error("当前操作尚未完成，请稍后重试导出。".into());
                     } else {
                         self.workflow.export_service_log(path);
                     }
@@ -175,7 +167,7 @@ impl FrameView {
                 Ok(None) => self.workflow.password.zeroize(),
                 Err(error) => {
                     self.workflow.password.zeroize();
-                    self.workflow.service_export_error(format!("{} {error}", t("日志导出失败。", "Could not export the log.")));
+                    self.workflow.service_export_error(format!("日志导出失败。 {error}"));
                 }
             }
         }
@@ -199,16 +191,14 @@ impl Render for FrameView {
         let mut candidates = div().flex().flex_col().gap_1();
         for candidate in &self.workflow.candidates {
             let ip = candidate.ip.to_string();
-            let label = format!("frame · {} · {}", ip, if candidate.ssh_open { t("SSH 可连接", "SSH ready") } else { t("SSH 未连接", "SSH not available") });
+            let label = format!("frame · {} · {}", ip, if candidate.ssh_open { "SSH 可连接" } else { "SSH 未连接" });
             candidates = candidates.child(Button::new(format!("candidate-{ip}")).label(label).h(px(32.)).disabled(busy)
                 .on_click(cx.listener(move |this, _, window, cx| this.choose_ip(ip.clone(), window, cx))));
         }
         if let Some(error) = &self.workflow.scan_error {
-            candidates = candidates.child(Self::label(format!("{}\n{error}", t(
-                "扫描失败，可手动输入 IP。", "Scan failed. Enter an IP manually.",
-            ))).text_color(rgb(ERROR)));
+            candidates = candidates.child(Self::label(format!("扫描失败，可手动输入 IP。\n{error}")).text_color(rgb(ERROR)));
         } else if self.workflow.candidates.is_empty() {
-            candidates = candidates.child(Self::muted(t("未发现 Frame；可直接填写 IP。", "No Frame found; enter its IP directly.")));
+            candidates = candidates.child(Self::muted("未发现 Frame；可直接填写 IP。"));
         }
         let workflow_status = self.workflow.status.clone();
         let preview = self.workflow.preview.as_ref().map(|(ip, user, probe)| (ip.to_string(), user.clone(), probe.fingerprint.clone(), probe.previous.clone()));
@@ -218,20 +208,20 @@ impl Render for FrameView {
         } else { 0.0 };
         let scan_header = div().flex().items_center().justify_between()
             .child(div().flex().items_center().gap_2()
-                .child(Self::label(t("连接 Frame", "Connect to Frame")).text_lg())
+                .child(Self::label("连接 Frame").text_lg())
                 .when(scan_running, |row| row
-                    .child(Self::muted(format!("{} {scan_progress}", t("扫描中", "Scanning"))))
-                    .child(Self::help_link(Button::new("cancel-scan").label(t("取消", "Cancel")))
+                    .child(Self::muted(format!("扫描中 {scan_progress}")))
+                    .child(Self::help_link(Button::new("cancel-scan").label("取消"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.workflow.cancel_scan();
                             cx.notify();
                         }))))
                 .when(self.workflow.large_scan && !self.workflow.demo, |row| row
-                    .child(Self::help_link(Button::new("large-scan").label(t("继续扫描", "Scan anyway")))
+                    .child(Self::help_link(Button::new("large-scan").label("继续扫描"))
                         .on_click(cx.listener(|this, _, _, cx| { this.workflow.start_scan(); cx.notify(); })))))
             .child(Button::new("scan").disabled(busy || self.workflow.demo).icon(Icon::default().data(include_bytes!("../assets/refresh.svg")).rotate(radians(refresh_angle))).ghost()
-                .accessibility_label(t("重新扫描", "Rescan"))
-                .tooltip(t("重新扫描", "Rescan"))
+                .accessibility_label("重新扫描")
+                .tooltip("重新扫描")
                 .on_click(cx.listener(|this, _, _, cx| { this.workflow.scan(); cx.notify(); })));
         let body = div().id("frame-content").flex_shrink_0().max_h(px(570.)).min_w(px(0.)).overflow_y_scroll()
             .text_color(rgb(INK)).flex().flex_col().items_center().px_4().pt_4().pb_3().gap_3()
@@ -240,23 +230,23 @@ impl Render for FrameView {
                 .child(div().h(px(122.)).flex_shrink_0().w_full().rounded_md().border_1().border_color(rgb(0xd8e4ea))
                     .bg(rgb(0xf7fafc)).p_2().overflow_y_scrollbar().child(candidates)))
             .child(Self::card().max_w(px(760.)).flex_shrink_0().gap_1()
-                .child(Self::label(t("Frame IP 地址", "Frame IP address")))
+                .child(Self::label("Frame IP 地址"))
                 .child(Input::new(&self.ip).id("frame-ip").w_full().disabled(busy))
-                .child(div().flex().child(Self::help_link(Button::new("ip-help").label(t("如何查看 Frame IP", "Find your Frame's IP address")))
-                    .on_click(cx.listener(|_, _, _, cx| cx.open_url(t(frame::IP_HELP, frame::IP_HELP_EN))))))
+                .child(div().flex().child(Self::help_link(Button::new("ip-help").label("如何查看 Frame IP"))
+                    .on_click(cx.listener(|_, _, _, cx| cx.open_url(frame::IP_HELP)))))
                 .child(div().flex().gap_3()
-                    .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap_1().child(Self::label(t("用户名", "Username"))).child(Input::new(&self.username).id("username").w_full().disabled(busy)))
-                    .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap_1().child(Self::label(t("SSH 密码", "SSH password"))).child(Input::new(&self.password).id("ssh-password").w_full().disabled(busy))))
-                .child(Self::muted(t("程序不会收集、保存或上传你的密码；仅在本机内存用于本次 SSH / sudo 验证，不写入日志。", "Your password is not collected, saved, or uploaded; it is only used in memory for this SSH / sudo session and is never logged.")))
-                .child(Self::muted(t("将在头显安装自动维护：开机或区域变化时按需恢复 US。", "Installs headset auto-maintenance to restore US after startup or regulatory changes.")))
+                    .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap_1().child(Self::label("用户名")).child(Input::new(&self.username).id("username").w_full().disabled(busy)))
+                    .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap_1().child(Self::label("SSH 密码")).child(Input::new(&self.password).id("ssh-password").w_full().disabled(busy))))
+                .child(Self::muted("程序不会收集、保存或上传你的密码；仅在本机内存用于本次 SSH / sudo 验证，不写入日志。"))
+                .child(Self::muted("将在头显安装自动维护：开机或区域变化时按需恢复 US。"))
                 .child(div().flex().justify_between()
-                    .child(Self::help_link(Button::new("ssh-help").label(t("如何开启 SSH", "How to enable SSH")))
-                        .on_click(cx.listener(|_, _, _, cx| cx.open_url(t(frame::SSH_HELP, frame::SSH_HELP_EN)))))
+                    .child(Self::help_link(Button::new("ssh-help").label("如何开启 SSH"))
+                        .on_click(cx.listener(|_, _, _, cx| cx.open_url(frame::SSH_HELP))))
                     .child(div().flex().items_center().gap_2()
-                        .child(Button::new("export-service-log").label(t("导出头显服务日志", "Export service log"))
+                        .child(Button::new("export-service-log").label("导出头显服务日志")
                             .ghost().small().text_color(rgb(MUTED)).disabled(busy || self.workflow.demo)
                             .on_click(cx.listener(|this, _, window, cx| this.export_service_log(window, cx))))
-                        .child(Button::new("probe").label(t("连接并设置", "Connect and set up")).primary().disabled(busy)
+                        .child(Button::new("probe").label("连接并设置").primary().disabled(busy)
                             .on_click(cx.listener(|this, _, window, cx| { if !this.workflow.busy() && !this.workflow.demo { this.run_probe(window, cx); } }))))));
         let lines = crate::gpui_log::text("headset-log-text", self.workflow.lines.iter()
             .map(|line| (line.as_str(), crate::ui_log::level(line) == crate::ui_log::Level::Error)));
@@ -265,8 +255,8 @@ impl Render for FrameView {
             .child(div().flex_1().min_h(px(0.)).px_4().pb_4().flex()
                 .child(Self::card().flex_1().min_h(px(0.))
                     .child(div().flex().items_center().justify_between()
-                        .child(Self::label(t("执行日志", "Execution log")).text_lg())
-                        .child(Button::new("export-headset-log").label(t("导出日志", "Export log")).ghost().small().text_color(rgb(MUTED))
+                        .child(Self::label("执行日志").text_lg())
+                        .child(Button::new("export-headset-log").label("导出日志").ghost().small().text_color(rgb(MUTED))
                             .on_click(cx.listener(|this, _, _, cx| { this.export_log(); cx.notify(); }))))
                     .when(!self.workflow.status_error && !workflow_status.is_empty(), |card| card.child(Self::muted(workflow_status)))
                     .child(crate::gpui_log::pane("frame-results", &self.result_scroll, lines))));
@@ -274,44 +264,44 @@ impl Render for FrameView {
             let changed = previous.as_ref().is_some_and(|old| old != &fingerprint);
             let needs_trust = previous.is_none() || changed;
             let confirmation = Self::card().w(px(670.)).p_6().gap_5()
-                .child(Self::label(if changed { t("SSH 主机指纹已更改", "SSH host key changed") } else { t("信任此头显？", "Trust this headset?") }).text_xl())
-                .child(Self::label(format!("{}: {user}@{ip}", t("目标", "Target"))))
-                .when(changed, |card| card.child(Self::muted(format!("{}: {}", t("原指纹", "Previous fingerprint"), previous.as_deref().unwrap_or_default()))))
-                .child(Self::label(format!("{}: {fingerprint}", t("当前指纹", "Current fingerprint"))))
+                .child(Self::label(if changed { "SSH 主机指纹已更改" } else { "信任此头显？" }).text_xl())
+                .child(Self::label(format!("目标: {user}@{ip}")))
+                .when(changed, |card| card.child(Self::muted(format!("原指纹: {}", previous.as_deref().unwrap_or_default()))))
+                .child(Self::label(format!("当前指纹: {fingerprint}")))
                 .when(needs_trust, |card| card.child(Checkbox::new("trust-fingerprint")
-                    .label(if changed { t("我已通过可信渠道核对新指纹，确认重新信任此头显", "I verified the new fingerprint through a trusted source and trust this headset again") } else { t("首次连接：我已核对并信任此指纹", "First connection: I verified and trust this fingerprint") })
+                    .label(if changed { "我已通过可信渠道核对新指纹，确认重新信任此头显" } else { "首次连接：我已核对并信任此指纹" })
                     .checked(self.workflow.trust_new)
                     .on_change(cx.listener(|this, value, _, cx| { this.workflow.trust_new = *value; cx.notify(); }))))
-                .child(Self::muted(if changed { t("指纹变化可能是重装系统，也可能是连接到了其他设备。核对前不会发送密码。", "A changed key may mean the headset was reinstalled—or that this is another device. No password will be sent before you confirm.") } else { t("请通过可信渠道核对指纹。继续后将设置 US 并安装自动维护服务；不会自动重启。", "Verify this fingerprint through a trusted source. Continuing will set US and install automatic maintenance without restarting your headset.") }))
+                .child(Self::muted(if changed { "指纹变化可能是重装系统，也可能是连接到了其他设备。核对前不会发送密码。" } else { "请通过可信渠道核对指纹。继续后将设置 US 并安装自动维护服务；不会自动重启。" }))
                 .child(div().flex().justify_end().gap_2()
-                    .child(Button::new("cancel-preview").label(t("取消", "Cancel"))
+                    .child(Button::new("cancel-preview").label("取消")
                         .on_click(cx.listener(|this, _, window, cx| this.cancel_preview(window, cx))))
-                    .child(Button::new("execute").label(if changed { t("重新信任并继续", "Trust new key and continue") } else { t("信任并继续", "Trust and continue") }).primary()
+                    .child(Button::new("execute").label(if changed { "重新信任并继续" } else { "信任并继续" }).primary()
                         .disabled(!self.workflow.trust_new)
                         .on_click(cx.listener(|this, _, window, cx| this.run_execute(window, cx)))));
             page = page.child(div().absolute().inset_0().occlude().bg(rgba(0x1f3445b0)).flex().items_center().justify_center().child(confirmation));
         }
         if let Some(error) = self.workflow.error_dialog.clone() {
             let (title, color) = match self.workflow.result {
-                Some(frame::SetupResult::AlreadySet) => (t("已经是 US", "Already set to US"), INK),
-                Some(frame::SetupResult::Success) => (t("设置成功", "Setup complete"), INK),
-                Some(frame::SetupResult::NeedsRestart) => (t("请重启头显测试", "Restart and test your headset"), 0x8a4b08),
-                Some(frame::SetupResult::Partial) => (t("设置部分完成", "Setup partially completed"), ERROR),
-                _ => (t("操作未完成", "Unable to complete setup"), ERROR),
+                Some(frame::SetupResult::AlreadySet) => ("已经是 US", INK),
+                Some(frame::SetupResult::Success) => ("设置成功", INK),
+                Some(frame::SetupResult::NeedsRestart) => ("请重启头显测试", 0x8a4b08),
+                Some(frame::SetupResult::Partial) => ("设置部分完成", ERROR),
+                _ => ("操作未完成", ERROR),
             };
             page = page.child(div().absolute().inset_0().occlude().bg(rgba(0x1f3445b0)).flex().items_center().justify_center()
                 .child(Self::card().w(px(520.)).p_6().gap_5()
                     .child(Self::label(title).text_xl().text_color(rgb(color)))
                     .child(Self::label(error))
-                    .child(div().flex().justify_end().child(Button::new("dismiss-frame-error").label(t("知道了", "OK")).primary()
+                    .child(div().flex().justify_end().child(Button::new("dismiss-frame-error").label("知道了").primary()
                         .on_click(cx.listener(|this, _, _, cx| { this.workflow.error_dialog = None; cx.notify(); }))))));
         }
         if let Some(message) = self.workflow.service_export_dialog.clone() {
             page = page.child(div().absolute().inset_0().occlude().bg(rgba(0x1f3445b0)).flex().items_center().justify_center()
                 .child(Self::card().w(px(520.)).p_6().gap_5()
-                    .child(Self::label(t("日志导出", "Log export")).text_xl())
+                    .child(Self::label("日志导出").text_xl())
                     .child(Self::label(message))
-                    .child(div().flex().justify_end().child(Button::new("dismiss-service-export").label(t("知道了", "OK")).primary()
+                    .child(div().flex().justify_end().child(Button::new("dismiss-service-export").label("知道了").primary()
                         .on_click(cx.listener(|this, _, _, cx| { this.workflow.service_export_dialog = None; cx.notify(); }))))));
         }
         page

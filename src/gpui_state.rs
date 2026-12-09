@@ -1,4 +1,4 @@
-use crate::{backend::{self, Adapter, Report}, i18n::{self, t}, logs, protocol, service, ui_log::{self, Filter, Level}, updater};
+use crate::{backend::{self, Adapter, Report}, logs, protocol, service, ui_log::{self, Filter, Level}, updater};
 use std::{io::Write, path::PathBuf, sync::mpsc::{self, Receiver}, thread, time::{Duration, Instant}};
 
 enum AutoAction {
@@ -66,7 +66,7 @@ impl App {
             receiver: None,
             refreshing: false,
             device_status: None,
-            status: t("请选择适配器。", "Select an adapter.").into(),
+            status: "请选择适配器。".into(),
             status_level: Level::Info,
             log: logs::RecentLines::default(),
             program_log: None,
@@ -104,7 +104,7 @@ impl App {
         app.program_log = program_log;
         app.record(&format!(
             "{} {}",
-            t("Steam Frame 6 GHz 设置工具", "Steam Frame 6 GHz Tool"),
+            "Steam Frame 6 GHz 设置工具",
             env!("CARGO_PKG_VERSION")
         ));
         if demo {
@@ -135,7 +135,7 @@ impl App {
     }
     fn poll_log_writer(&mut self) {
         if let Some(error) = self.program_log.as_ref().and_then(logs::GuiLog::take_error) {
-            self.status = format!("{}: {error}", t("程序日志写入异常", "Program log write error"));
+            self.status = format!("程序日志写入异常: {error}");
             self.status_level = Level::Warning;
             self.preview_record(&format!("[WARN] {}", self.status));
         }
@@ -160,10 +160,7 @@ impl App {
         self.adapters.clear();
         self.device_status = None;
         self.confirm = None;
-        self.busy_status(t(
-            "正在查找 Steam Frame 适配器…",
-            "Searching for Steam Frame adapters…",
-        ));
+        self.busy_status("正在查找 Steam Frame 适配器…");
         self.next_service_refresh = Instant::now();
         let (tx, rx) = mpsc::channel();
         self.receiver = Some(rx);
@@ -196,9 +193,9 @@ impl App {
         self.confirm_auto = None;
         self.reset_service_snapshot();
         self.busy_status(match action {
-            AutoAction::Install => t("正在安装自动应用服务…", "Installing the auto-apply service…"),
-            AutoAction::Uninstall => t("正在停止并卸载服务，请稍候…", "Stopping and removing the service…"),
-            AutoAction::Cleanup => t("正在清理服务残留…", "Removing leftover service files…"),
+            AutoAction::Install => "正在安装自动应用服务…",
+            AutoAction::Uninstall => "正在停止并卸载服务，请稍候…",
+            AutoAction::Cleanup => "正在清理服务残留…",
         });
         self.record(&self.status.clone());
         let (tx, rx) = mpsc::channel();
@@ -208,7 +205,7 @@ impl App {
             if demo {
                 let install = matches!(action, AutoAction::Install);
                 let _ = tx.send(Event::AutoApply(
-                    Ok(t("演示模式：未修改系统。", "Demo mode: no system changes.").into()),
+                    Ok("演示模式：未修改系统。".into()),
                     Ok(service::State {
                         installed: install,
                         enabled: install,
@@ -232,9 +229,9 @@ impl App {
         self.confirm_service_update = false;
         let retry_start = self.auto_state.is_some_and(|s| s.needs_start);
         let (status, log) = if retry_start {
-            (t("正在重试启动自动应用服务…", "Retrying the auto-apply service start…"), "用户确认重试启动自动应用服务")
+            ("正在重试启动自动应用服务…", "用户确认重试启动自动应用服务")
         } else {
-            (t("正在更新自动应用服务…", "Updating the auto-apply service…"), "用户确认更新自动应用服务副本")
+            ("正在更新自动应用服务…", "用户确认更新自动应用服务副本")
         };
         self.busy_status(status);
         self.record(log);
@@ -247,7 +244,7 @@ impl App {
     fn check_updates(&mut self, manual: bool) {
         if self.update_receiver.is_some() { return; }
         self.manual_update = manual;
-        self.update_status = t("正在检查更新…", "Checking for updates…").into();
+        self.update_status = "正在检查更新…".into();
         let (tx, rx) = mpsc::channel();
         self.update_receiver = Some(rx);
         let demo = self.demo;
@@ -256,13 +253,13 @@ impl App {
     fn finish_update(&mut self, result: Result<Option<updater::Release>, String>) {
         let notice = match result {
             Ok(release) => {
-                self.update_status = release.as_ref().map(|r| format!("{} {}", t("发现新版本", "New version available:"), r.version))
-                    .unwrap_or_else(|| t("当前已是最新版本。", "You're up to date.").into());
+                self.update_status = release.as_ref().map(|r| format!("发现新版本 {}", r.version))
+                    .unwrap_or_else(|| "当前已是最新版本。".into());
                 self.available_update = release;
                 Ok(self.update_status.clone())
             }
             Err(error) => {
-                self.update_status = format!("{}\n{error}", t("检查更新失败，请稍后重试。", "Could not check for updates. Please try again later."));
+                self.update_status = format!("检查更新失败，请稍后重试。\n{error}");
                 Err(self.update_status.clone())
             }
         };
@@ -278,7 +275,7 @@ impl App {
             }
             Some(Err(mpsc::TryRecvError::Disconnected)) => {
                 self.update_receiver = None;
-                self.finish_update(Err(t("检查更新线程意外结束。", "The update check stopped unexpectedly.").into()));
+                self.finish_update(Err("检查更新线程意外结束。".into()));
             }
             _ => {}
         }
@@ -306,17 +303,17 @@ impl App {
         self.record(&format!(
             "{}：{} [{}]",
             if set_us {
-                t("用户确认设置 US", "User confirmed setting US")
+                "用户确认设置 US"
             } else {
-                t("查询状态", "Query status")
+                "查询状态"
             },
             adapter.name,
             adapter.id
         ));
         self.busy_status(if set_us {
-            t("正在设置 US 并复查…", "Setting US and verifying…")
+            "正在设置 US 并复查…"
         } else {
-            t("正在读取设备状态…", "Reading adapter status…")
+            "正在读取设备状态…"
         });
         let (tx, rx) = mpsc::channel();
         self.receiver = Some(rx);
@@ -344,16 +341,13 @@ impl App {
         self.selected = selected;
         self.device_status = None;
         self.confirm = None;
-        self.busy_status(t("请选择适配器。", "Select an adapter."));
+        self.busy_status("请选择适配器。");
         if let Some(adapter) = selected.and_then(|i| self.adapters.get(i)).cloned() {
             if adapter.supported() {
                 self.start(adapter, false);
             } else {
                 self.failure(
-                    t(
-                        "驱动不受支持，无法读取。",
-                        "Unsupported driver; unable to read status.",
-                    ),
+                    "驱动不受支持，无法读取。",
                     adapter.compatibility.unwrap_err(),
                     false,
                 );
@@ -367,24 +361,22 @@ impl App {
         let service_preview = self.service_log.clone();
         let demo = self.demo;
         let dir = self.log_dir.clone();
-        let filter = t("日志", "Log").to_owned();
         let (tx, rx) = mpsc::channel();
         self.export_receiver = Some(rx);
         thread::spawn(move || {
             let result = std::panic::catch_unwind(|| {
                 let mut dialog = rfd::FileDialog::new()
-                    .add_filter(filter.as_str(), &["txt"])
+                    .add_filter("日志", &["txt"])
                     .set_file_name("steam-frame-log.txt");
                 if let Some(dir) = &dir { dialog = dialog.set_directory(dir); }
                 let Some(path) = dialog.save_file() else { return Ok(None) };
                 let complete = logs::write_export(&path, |output| {
-                    writeln!(output, "\u{feff}{}", t(
-                        "Steam Frame 6 GHz 日志（UTC）", "Steam Frame 6 GHz Log (UTC)",
-                    )).map_err(|e| e.to_string())?;
-                    writeln!(output, "{}", t("程序日志", "Program log"))
+                    writeln!(output, "\u{feff}Steam Frame 6 GHz 日志（UTC）")
+                        .map_err(|e| e.to_string())?;
+                    writeln!(output, "程序日志")
                         .map_err(|e| e.to_string())?;
                     let program_complete = logs::GuiLog::export(program.as_ref(), false, &program_preview, output)?;
-                    writeln!(output, "\n{}", t("服务日志", "Service log"))
+                    writeln!(output, "\n服务日志")
                         .map_err(|e| e.to_string())?;
                     let service_complete = if demo {
                         service_preview.write_to(output).map_err(|e| e.to_string())?;
@@ -411,11 +403,11 @@ impl App {
             Some(Ok(Ok(None))) => { self.export_receiver = None; }
             Some(Ok(Err(error))) => {
                 self.export_receiver = None;
-                self.failure(t("日志导出失败。", "Could not export the log."), error, true);
+                self.failure("日志导出失败。", error, true);
             }
             Some(Err(mpsc::TryRecvError::Disconnected)) => {
                 self.export_receiver = None;
-                self.failure(t("日志导出失败。", "Could not export the log."),
+                self.failure("日志导出失败。",
                     "保存对话框线程意外结束".into(), true);
             }
             _ => {}
@@ -457,15 +449,9 @@ impl App {
                         match result {
                             Ok(items) => {
                                 self.busy_status(if items.is_empty() {
-                                    t(
-                                        "未发现适配器。请插入设备，然后刷新。",
-                                        "No adapter found. Plug it in and refresh.",
-                                    )
+                                    "未发现适配器。请插入设备，然后刷新。"
                                 } else {
-                                    t(
-                                        "请选择适配器，选中后自动读取状态。",
-                                        "Select an adapter to read its status.",
-                                    )
+                                    "请选择适配器，选中后自动读取状态。"
                                 });
                                 for a in &items {
                                     self.record(&format!(
@@ -479,10 +465,7 @@ impl App {
                                 }
                             }
                             Err(e) => self.failure(
-                                t(
-                                    "无法读取适配器，请查看日志。",
-                                    "Could not read the adapter. See the log.",
-                                ),
+                                "无法读取适配器，请查看日志。",
                                 e,
                                 false,
                             ),
@@ -495,25 +478,16 @@ impl App {
                             Ok(message) => {
                                 self.record(&message);
                                 self.busy_status(if self.auto_state.is_some_and(|s| s.installed) {
-                                    t(
-                                        "自动应用已安装，执行结果见下方服务日志。",
-                                        "Auto-apply is installed. See the service log below.",
-                                    )
+                                    "自动应用已安装，执行结果见下方服务日志。"
                                 } else {
-                                    t(
-                                        "自动应用已关闭，日志已保留。",
-                                        "Auto-apply is off. Logs were kept.",
-                                    )
+                                    "自动应用已关闭，日志已保留。"
                                 });
                             }
                             Err(e) => {
                                 let summary = if e.starts_with("权限不足") {
-                                    t(
-                                        "权限不足，请以管理员身份重新运行。",
-                                        "Access denied. Run as administrator.",
-                                    )
+                                    "权限不足，请以管理员身份重新运行。"
                                 } else {
-                                    t("自动应用配置失败。", "Auto-apply configuration failed.")
+                                    "自动应用配置失败。"
                                 };
                                 self.failure(summary, e, true);
                             }
@@ -532,15 +506,15 @@ impl App {
                                     status.info
                                 ));
                                 self.device_status = Some(status);
-                                self.busy_status(t("设备状态已更新。", "Adapter status updated."));
+                                self.busy_status("设备状态已更新。");
                             }
                             Err(e) => {
                                 self.device_status = None;
                                 self.failure(
                                     if self.uncertain {
-                                        t("设备结果待确认，请刷新设备复查。", "Adapter result unconfirmed. Refresh devices to verify.")
+                                        "设备结果待确认，请刷新设备复查。"
                                     } else {
-                                        t("设备操作未成功，请查看日志。", "Adapter operation failed. See the log.")
+                                        "设备操作未成功，请查看日志。"
                                     },
                                     e,
                                     false,
@@ -556,10 +530,7 @@ impl App {
                 self.refreshing = false;
                 self.uncertain = true;
                 self.failure(
-                    t(
-                        "操作中断，设备状态未知。",
-                        "Operation interrupted; adapter status unknown.",
-                    ),
+                    "操作中断，设备状态未知。",
                     "工作线程意外终止；不自动重试。".into(),
                     true,
                 );
@@ -664,12 +635,9 @@ impl App {
 
 fn adapter_label(adapter: &Adapter, all: &[Adapter]) -> String {
     let name = if !adapter.name.contains("模拟") {
-        t("Steam Frame USB 适配器", "Steam Frame USB adapter")
+        "Steam Frame USB 适配器"
     } else {
-        t(
-            "Steam Frame USB 适配器（演示）",
-            "Steam Frame USB adapter (demo)",
-        )
+        "Steam Frame USB 适配器（演示）"
     };
     if all.len() > 1 {
         format!(
@@ -686,27 +654,19 @@ fn six_status(status: &protocol::Status) -> &'static str {
         .lines()
         .any(|l| l.trim().starts_with("6G NOT Support"))
     {
-        t("不可用", "Unavailable")
+        "不可用"
     } else if status
         .info
         .lines()
         .any(|l| l.trim().starts_with("6G Support (domain:"))
     {
-        t("可用", "Available")
+        "可用"
     } else {
-        t("未知（见日志）", "Unknown (see log)")
+        "未知（见日志）"
     }
 }
 fn status_summary(status: &protocol::Status) -> String {
-    if i18n::is_english() {
-        format!(
-            "Country: {}     6 GHz: {}",
-            status.country,
-            six_status(status)
-        )
-    } else {
-        format!("国家：{}     6 GHz：{}", status.country, six_status(status))
-    }
+    format!("国家：{}     6 GHz：{}", status.country, six_status(status))
 }
 fn demo_adapter() -> Adapter {
     Adapter {

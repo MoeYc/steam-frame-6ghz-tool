@@ -1,5 +1,5 @@
 //! Current-user shortcuts and the selected adapter's Device Manager power setting.
-use crate::{backend::Adapter, i18n::t, windows_process};
+use crate::{backend::Adapter, windows_process};
 use std::{fs, io::Write, os::windows::ffi::OsStrExt, path::{Path, PathBuf},
     sync::mpsc::{self, Receiver}, thread, time::{Duration, Instant}};
 use windows_sys::Win32::{Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
@@ -48,15 +48,15 @@ impl Settings {
         let event = match self.multilink_receiver.as_ref()?.try_recv() {
             Ok(event) => event,
             Err(mpsc::TryRecvError::Empty) => return None,
-            Err(mpsc::TryRecvError::Disconnected) => (None, Err(t("多链路操作意外中断。", "Multi-link operation stopped unexpectedly.").into())),
+            Err(mpsc::TryRecvError::Disconnected) => (None, Err("多链路操作意外中断。".into())),
         };
         self.multilink_receiver = None;
         let (target, result) = event;
         match result {
             Ok(enabled) => {
                 self.multilink = Some(enabled);
-                let message = if enabled { t("多链路串流已开启。", "Multi-link streaming is on.") }
-                    else { t("多链路串流已关闭。", "Multi-link streaming is off.") }.to_string();
+                let message = if enabled { "多链路串流已开启。" }
+                    else { "多链路串流已关闭。" }.to_string();
                 if target.is_some() { self.notice = Some(Ok(message.clone())); }
                 Some(message)
             }
@@ -80,7 +80,7 @@ impl Settings {
         self.receiver = Some(rx);
         thread::spawn(move || {
             let result = if demo {
-                Ok(Output { message: t("演示模式：未修改系统。", "Demo mode: no system changes.").into(), power: None })
+                Ok(Output { message: "演示模式：未修改系统。".into(), power: None })
             } else { perform(action, adapter.as_ref()) };
             let _ = tx.send((action, result));
         });
@@ -91,7 +91,7 @@ impl Settings {
             Ok(event) => event,
             Err(mpsc::TryRecvError::Empty) => return None,
             Err(mpsc::TryRecvError::Disconnected) => (Action::DisablePower,
-                Err(t("操作线程意外结束，请重新检查状态。", "The operation stopped unexpectedly. Check the status again.").into())),
+                Err("操作线程意外结束，请重新检查状态。".into())),
         };
         self.receiver = None;
         let (action, result) = event;
@@ -116,28 +116,28 @@ impl Settings {
 
 fn perform(action: Action, adapter: Option<&Adapter>) -> Result<Output, String> {
     if matches!(action, Action::ReadPower | Action::DisablePower) {
-        let adapter = adapter.ok_or_else(|| t("请先在本机设置中选择 Steam Frame 网卡。", "Select a Steam Frame adapter on the This PC tab first.").to_string())?;
+        let adapter = adapter.ok_or_else(|| "请先在本机设置中选择 Steam Frame 网卡。".to_string())?;
         let output = run(POWER, &[("SF_ADAPTER_ID", adapter.id.clone()), ("SF_ADAPTER_PNP", adapter.pnp.clone()),
             ("SF_DISABLE_POWER", (action == Action::DisablePower).to_string())])
-            .map_err(|e| format!("{}\n{e}", t("无法读取或修改网卡节能设置。请确认设备已连接、驱动支持此设置，并以管理员身份运行。", "Could not access adapter power management. Check that the adapter is connected, the driver supports this setting, and the app is running as administrator.")))?;
+            .map_err(|e| format!("无法读取或修改网卡节能设置。请确认设备已连接、驱动支持此设置，并以管理员身份运行。\n{e}"))?;
         let enabled = match output.trim() {
             "ENABLED" => true, "DISABLED" => false,
-            _ => return Err(t("无法确认节能设置的最终状态。", "Could not verify the final power-saving setting.").into()),
+            _ => return Err("无法确认节能设置的最终状态。".into()),
         };
         if action == Action::DisablePower && enabled {
-            return Err(t("节能设置仍然开启，未能确认修改成功。", "Power saving is still enabled; the change could not be verified.").into());
+            return Err("节能设置仍然开启，未能确认修改成功。".into());
         }
         return Ok(Output { message: if enabled {
-            t("网卡节能已开启。", "Adapter power saving is enabled.")
-        } else { t("网卡节能已关闭。", "Adapter power saving is disabled.") }.into(), power: Some((adapter.id.clone(), enabled)) });
+            "网卡节能已开启。"
+        } else { "网卡节能已关闭。" }.into(), power: Some((adapter.id.clone(), enabled)) });
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let output = run(SHORTCUT, &[("SF_EXE", exe.to_string_lossy().into_owned()),
         ("SF_SHORTCUT_FOLDER", if action == Action::Desktop { "DesktopDirectory" } else { "Programs" }.into()),
         ("SF_SHORTCUT_REMOVE", (action == Action::RemoveStartMenu).to_string())])?;
     Ok(Output { message: format!("{}\n{}", if action == Action::RemoveStartMenu {
-        t("开始菜单快捷方式已移除（若原本不存在则无需处理）。", "The Start menu shortcut has been removed, or was already absent.")
-    } else { t("快捷方式已创建。请不要移动或删除当前程序文件。", "Shortcut created. Keep the app in its current location.") }, output.trim()), power: None })
+        "开始菜单快捷方式已移除（若原本不存在则无需处理）。"
+    } else { "快捷方式已创建。请不要移动或删除当前程序文件。" }, output.trim()), power: None })
 }
 
 fn registry_string(root: HKEY, key: &str, name: &str) -> Option<String> {
@@ -158,32 +158,32 @@ fn registry_string(root: HKEY, key: &str, name: &str) -> Option<String> {
 fn steamvr_paths() -> Result<(PathBuf, PathBuf), String> {
     let root = registry_string(HKEY_LOCAL_MACHINE, "SOFTWARE\\WOW6432Node\\Valve\\Steam", "InstallPath")
         .or_else(|| registry_string(HKEY_CURRENT_USER, "Software\\Valve\\Steam", "SteamPath"))
-        .ok_or_else(|| t("找不到 Steam 安装位置。", "Steam installation was not found.").to_string())?;
+        .ok_or_else(|| "找不到 Steam 安装位置。".to_string())?;
     let root = PathBuf::from(root);
     let user = root.join("config/steamvr.vrsettings");
     let default = root.join("steamapps/common/SteamVR/drivers/vrlink/resources/settings/default.vrsettings");
     if !default.is_file() {
-        return Err(t("找不到 SteamVR 的多链路设置定义；请确认 SteamVR 已安装在 Steam 默认库。", "SteamVR's multi-link setting was not found. Check that SteamVR is installed in the default Steam library.").into());
+        return Err("找不到 SteamVR 的多链路设置定义；请确认 SteamVR 已安装在 Steam 默认库。".into());
     }
     Ok((user, default))
 }
 
 fn multilink_value(bytes: &[u8]) -> Result<Option<bool>, String> {
-    let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| format!("{}: {e}", t("SteamVR 设置文件不是有效 JSON", "SteamVR settings are not valid JSON")))?;
+    let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| format!("SteamVR 设置文件不是有效 JSON: {e}"))?;
     let Some(section) = value.get("driver_vrlink") else { return Ok(None); };
     let Some(section) = section.as_object() else {
-        return Err(t("SteamVR 的 driver_vrlink 设置格式异常。", "SteamVR's driver_vrlink settings have an invalid format.").into());
+        return Err("SteamVR 的 driver_vrlink 设置格式异常。".into());
     };
     match section.get("allowMultipleLinks") {
         None => Ok(None),
-        Some(value) => value.as_bool().map(Some).ok_or_else(|| t("多链路设置不是布尔值；未修改。", "Multi-link setting is not a boolean; no changes made.").into()),
+        Some(value) => value.as_bool().map(Some).ok_or_else(|| "多链路设置不是布尔值；未修改。".into()),
     }
 }
 
 fn read_multilink() -> Result<bool, String> {
     let (user, default) = steamvr_paths()?;
     let fallback = fs::read(&default).map_err(|e| e.to_string())?;
-    let fallback = multilink_value(&fallback)?.ok_or_else(|| t("SteamVR 未定义多链路默认值。", "SteamVR does not define a multi-link default.").to_string())?;
+    let fallback = multilink_value(&fallback)?.ok_or_else(|| "SteamVR 未定义多链路默认值。".to_string())?;
     match fs::read(&user) {
         Ok(bytes) => Ok(multilink_value(&bytes)?.unwrap_or(fallback)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(fallback),
@@ -213,11 +213,11 @@ fn updated_multilink(bytes: Option<&[u8]>, enabled: bool) -> Result<Vec<u8>, Str
         Some(bytes) => serde_json::from_slice(bytes).map_err(|e| e.to_string())?,
         None => serde_json::json!({}),
     };
-    let object = value.as_object_mut().ok_or_else(|| t("SteamVR 设置文件格式异常；未修改。", "SteamVR settings have an invalid format; no changes made.").to_string())?;
+    let object = value.as_object_mut().ok_or_else(|| "SteamVR 设置文件格式异常；未修改。".to_string())?;
     let section = object.entry("driver_vrlink").or_insert_with(|| serde_json::json!({}));
-    let section = section.as_object_mut().ok_or_else(|| t("driver_vrlink 设置格式异常；未修改。", "driver_vrlink settings have an invalid format; no changes made.").to_string())?;
+    let section = section.as_object_mut().ok_or_else(|| "driver_vrlink 设置格式异常；未修改。".to_string())?;
     if section.get("allowMultipleLinks").is_some_and(|v| !v.is_boolean()) {
-        return Err(t("多链路设置不是布尔值；未修改。", "Multi-link setting is not a boolean; no changes made.").into());
+        return Err("多链路设置不是布尔值；未修改。".into());
     }
     section.insert("allowMultipleLinks".into(), enabled.into());
     let mut encoded = serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?;
@@ -228,7 +228,7 @@ fn updated_multilink(bytes: Option<&[u8]>, enabled: bool) -> Result<Vec<u8>, Str
 fn set_multilink(enabled: bool) -> Result<bool, String> {
     let (path, _) = steamvr_paths()?;
     if steamvr_running()? {
-        return Err(t("请先关闭 SteamVR，再修改多链路串流。", "Close SteamVR before changing multi-link streaming.").into());
+        return Err("请先关闭 SteamVR，再修改多链路串流。".into());
     }
     let old = match fs::read(&path) {
         Ok(bytes) => Some(bytes),
@@ -237,7 +237,7 @@ fn set_multilink(enabled: bool) -> Result<bool, String> {
     };
     if let Some(bytes) = &old {
         if fs::symlink_metadata(&path).map_err(|e| e.to_string())?.file_type().is_symlink() {
-            return Err(t("SteamVR 设置文件是符号链接；未修改。", "SteamVR settings are a symlink; no changes made.").into());
+            return Err("SteamVR 设置文件是符号链接；未修改。".into());
         }
         if multilink_value(bytes)? == Some(enabled) { return Ok(enabled); }
     }
@@ -251,7 +251,7 @@ fn set_multilink(enabled: bool) -> Result<bool, String> {
         file.write_all(&updated).and_then(|_| file.sync_all()).map_err(|e| e.to_string())?;
         drop(file);
         if steamvr_running()? || fs::read(&path).ok() != old {
-            return Err(t("SteamVR 已启动或配置在写入期间发生变化；未修改。", "SteamVR started or its settings changed during the write; no changes made.").into());
+            return Err("SteamVR 已启动或配置在写入期间发生变化；未修改。".into());
         }
         if old.is_some() {
             let wide = |path: &Path| path.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
@@ -263,7 +263,7 @@ fn set_multilink(enabled: bool) -> Result<bool, String> {
     })();
     if result.is_err() { let _ = fs::remove_file(&temp); }
     result?;
-    if read_multilink()? != enabled { return Err(t("写入后复查失败；请检查 SteamVR 设置。", "Read-back failed; check SteamVR settings.").into()); }
+    if read_multilink()? != enabled { return Err("写入后复查失败；请检查 SteamVR 设置。".into()); }
     Ok(enabled)
 }
 
@@ -272,10 +272,7 @@ fn run(script: &str, env: &[(&str, String)]) -> Result<String, String> {
     let script = format!("$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); try {{ {script} }} catch {{ [Console]::Error.WriteLine($_.InvocationInfo.PositionMessage + ' ' + $_.Exception.Message); exit 1 }}");
     let output = windows_process::powershell(
         &script, env, Instant::now() + Duration::from_secs(25), (65_536, 65_536),
-    ).map_err(|e| format!("{}\n{e}", t(
-        "操作超时或中断；结果未确认，请检查系统状态后再试。",
-        "The operation timed out or was interrupted. Its result is unconfirmed; check the system before retrying.",
-    )))?;
+    ).map_err(|e| format!("操作超时或中断；结果未确认，请检查系统状态后再试。\n{e}"))?;
     if output.code != 0 {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
     }

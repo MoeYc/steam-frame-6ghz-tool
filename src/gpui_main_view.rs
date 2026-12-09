@@ -133,45 +133,33 @@ impl Dashboard {
     fn automation_status(auto: service::State) -> (&'static str, &'static str) {
         if auto.needs_cleanup {
             return (
-                t("待清理", "Cleanup needed"),
-                t(
-                    "自动应用已关闭，安装目录仍需清理。",
-                    "Automatic restore is off. Its installation directory still needs cleanup.",
-                ),
+                "待清理",
+                "自动应用已关闭，安装目录仍需清理。",
             );
         }
         if auto.installed && !auto.enabled {
             return (
-                t("已禁用", "Disabled"),
-                t(
-                    "已安装但未启用，可继续卸载服务。",
-                    "Installed but disabled. You can continue removing the service.",
-                ),
+                "已禁用",
+                "已安装但未启用，可继续卸载服务。",
             );
         }
         if auto.needs_repair {
             return (
-                t("需要修复", "Needs repair"),
-                t(
-                    "服务程序副本缺失，自动应用不可用。",
-                    "The service executable is missing; automatic restore is unavailable.",
-                ),
+                "需要修复",
+                "服务程序副本缺失，自动应用不可用。",
             );
         }
         let label = if auto.needs_start {
-            t("待启动", "Start pending")
+            "待启动"
         } else if auto.installed {
-            t("已开启", "Enabled")
+            "已开启"
         } else {
-            t("未开启", "Off")
+            "未开启"
         };
         let detail = if auto.installed && auto.running {
-            t("正在处理设备", "Processing an adapter")
+            "正在处理设备"
         } else {
-            t(
-                "开启后，程序将会在必要时自动重设国家码，避免重启等情况导致国家码恢复",
-                "When enabled, the service restores US when needed, including after a restart or reconnect.",
-            )
+            "开启后，程序将会在必要时自动重设国家码，避免重启等情况导致国家码恢复"
         };
         (label, detail)
     }
@@ -192,13 +180,13 @@ impl Dashboard {
         let multilink_busy = self.data.settings.multilink_busy();
         let adapter = self.data.selected.and_then(|i| self.data.adapters.get(i));
         let power = adapter.and_then(|a| self.data.settings.power.as_ref().filter(|(id, _)| *id == a.id)).map(|(_, enabled)| *enabled);
-        let power_label = if busy { t("正在处理…", "Working…") } else { match power {
-            Some(true) => t("节能已开启", "Power saving is on"),
-            Some(false) => t("节能已关闭", "Power saving is off"),
-            None => t("状态未读取或不可用", "Status unavailable"),
+        let power_label = if busy { "正在处理…" } else { match power {
+            Some(true) => "节能已开启",
+            Some(false) => "节能已关闭",
+            None => "状态未读取或不可用",
         }};
         let selected_adapter = adapter.map(|a| adapter_label(a, &self.data.adapters))
-            .unwrap_or_else(|| t("请选择 USB 适配器", "Choose a USB adapter").into());
+            .unwrap_or_else(|| "请选择 USB 适配器".into());
         let mut adapters = div().flex().flex_col().gap_1();
         for (index, item) in self.data.adapters.iter().enumerate() {
             let selected = self.data.selected == Some(index);
@@ -214,36 +202,36 @@ impl Dashboard {
                 })));
         }
         if self.data.adapters.is_empty() {
-            adapters = adapters.child(Self::muted(t("未发现适配器，请在本机设置中刷新设备。", "No adapter found. Refresh devices on the This PC tab.")));
+            adapters = adapters.child(Self::muted("未发现适配器，请在本机设置中刷新设备。"));
         }
         div().id("settings-content").size_full().overflow_y_scroll().p_4().flex().flex_col().gap_3()
             .child(Self::card().flex_shrink_0()
-                .child(Self::label(t("快捷方式", "Shortcuts")).text_lg())
-                .child(Self::muted(t("为当前用户创建快捷方式，指向当前程序。创建后请保持程序位置不变。", "Create shortcuts for your Windows account, linked to this copy of the app. Keep the app in its current location.")))
+                .child(Self::label("快捷方式").text_lg())
+                .child(Self::muted("为当前用户创建快捷方式，指向当前程序。创建后请保持程序位置不变。"))
                 .child(div().flex().items_center().justify_between()
-                    .child(Self::label(t("桌面图标", "Desktop shortcut")))
-                    .child(Button::new("create-desktop").label(t("创建", "Create")).disabled(busy)
+                    .child(Self::label("桌面图标"))
+                    .child(Button::new("create-desktop").label("创建").disabled(busy)
                         .on_click(cx.listener(|this, _, _, cx| { this.data.settings.start(Action::Desktop, None, this.data.demo); cx.notify(); }))))
                 .child(div().flex().items_center().justify_between()
-                    .child(Self::label(t("开始菜单快捷方式", "Start menu shortcut")))
+                    .child(Self::label("开始菜单快捷方式"))
                     .child(div().flex().gap_2()
-                        .child(Button::new("create-start-menu").label(t("创建", "Create")).disabled(busy)
+                        .child(Button::new("create-start-menu").label("创建").disabled(busy)
                             .on_click(cx.listener(|this, _, _, cx| { this.data.settings.start(Action::StartMenu, None, this.data.demo); cx.notify(); })))
-                        .child(Button::new("remove-start-menu").label(t("卸载", "Remove")).disabled(busy)
+                        .child(Button::new("remove-start-menu").label("卸载").disabled(busy)
                             .on_click(cx.listener(|this, _, _, cx| { this.data.settings.start(Action::RemoveStartMenu, None, this.data.demo); cx.notify(); }))))))
             .child(Self::card().flex_shrink_0()
                 .child(div().flex().items_center().justify_between()
-                    .child(Self::label(t("程序更新", "App updates")).text_lg())
-                    .child(Button::new("check-updates").label(if self.data.update_receiver.is_some() { t("检查中…", "Checking…") } else { t("检查更新", "Check for updates") })
+                    .child(Self::label("程序更新").text_lg())
+                    .child(Button::new("check-updates").label(if self.data.update_receiver.is_some() { "检查中…" } else { "检查更新" })
                         .disabled(self.data.update_receiver.is_some() || busy)
                         .on_click(cx.listener(|this, _, _, cx| { this.data.check_updates(true); cx.notify(); }))))
-                .child(Self::muted(format!("{} v{}", t("当前版本", "Current version:"), env!("CARGO_PKG_VERSION"))))
+                .child(Self::muted(format!("当前版本 v{}", env!("CARGO_PKG_VERSION"))))
                 .when(!self.data.update_status.is_empty(), |card| card.child(Self::muted(self.data.update_status.clone())))
-                .child(Self::muted(t("发现更新后，打开 Release 页面自行下载替换；不会自动覆盖程序。", "When an update is available, download it from the release page and replace the app manually.")))
-                .when(self.data.available_update.is_some(), |card| card.child(Button::new("settings-release").label(t("打开 Release 页面 ↗", "Open release page ↗")).primary()
+                .child(Self::muted("发现更新后，打开 Release 页面自行下载替换；不会自动覆盖程序。"))
+                .when(self.data.available_update.is_some(), |card| card.child(Button::new("settings-release").label("打开 Release 页面 ↗").primary()
                     .on_click(cx.listener(|this, _, _, cx| { if let Some(release) = &this.data.available_update { cx.open_url(&release.page); } })))))
             .child(Self::card().flex_shrink_0()
-                .child(Self::label(t("网卡节能", "Adapter power saving")).text_lg())
+                .child(Self::label("网卡节能").text_lg())
                 .child(div().w_full().relative()
                     .child(Button::new("settings-adapter-select").label(format!("{selected_adapter}  ▾")).w_full()
                         .disabled(busy || self.data.receiver.is_some())
@@ -252,16 +240,16 @@ impl Dashboard {
                         div().absolute().top_full().left_0().w_full().mt_1().rounded_md()
                             .border_1().border_color(rgb(BORDER)).bg(rgb(0xffffff)).p_1().shadow_md()
                             .occlude().child(adapters)))))
-                .child(Self::muted(t("对应设备管理器 → 网卡属性 → 电源管理中的“允许计算机关闭此设备以节约电源”。关闭后可能增加耗电，不会修改高级属性或全局电源计划。", "Controls ‘Allow the computer to turn off this device to save power’ in Device Manager → adapter Properties → Power Management. Turning it off may increase power usage; advanced properties and the power plan are unchanged.")))
+                .child(Self::muted("对应设备管理器 → 网卡属性 → 电源管理中的“允许计算机关闭此设备以节约电源”。关闭后可能增加耗电，不会修改高级属性或全局电源计划。"))
                 .child(div().flex().items_center().justify_between().gap_2()
                     .child(Self::label(power_label))
                     .child(div().flex().gap_2()
-                        .child(Button::new("read-power").label(t("刷新状态", "Refresh status")).disabled(busy || adapter.is_none())
+                        .child(Button::new("read-power").label("刷新状态").disabled(busy || adapter.is_none())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let adapter = this.data.selected.and_then(|i| this.data.adapters.get(i)).cloned();
                                 this.data.settings.start(Action::ReadPower, adapter, this.data.demo); cx.notify();
                             })))
-                        .child(Button::new("disable-power").label(t("关闭节能", "Turn off")).primary()
+                        .child(Button::new("disable-power").label("关闭节能").primary()
                             .disabled(busy || power != Some(true) || self.data.receiver.is_some())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if this.data.settings.busy() || this.data.receiver.is_some() { return; }
@@ -270,16 +258,16 @@ impl Dashboard {
                             })))))
                 .when_some(self.data.settings.power_error.as_ref(), |card, error| card.child(Self::muted(error.clone()).text_color(rgb(ERROR)))))
             .child(Self::card().flex_shrink_0()
-                .child(Self::label(t("多链路串流", "Multi-link streaming")).text_lg())
-                .child(Self::muted(t("允许 SteamVR 同时使用 Frame USB 适配器和普通 Wi-Fi。请先关闭 SteamVR；修改前会备份配置，重新启动 SteamVR 后生效。", "Allows SteamVR to stream over both the Frame USB adapter and regular Wi-Fi. Close SteamVR before changing it; the previous config is backed up. Restart SteamVR to apply.")))
+                .child(Self::label("多链路串流").text_lg())
+                .child(Self::muted("允许 SteamVR 同时使用 Frame USB 适配器和普通 Wi-Fi。请先关闭 SteamVR；修改前会备份配置，重新启动 SteamVR 后生效。"))
                 .child(div().flex().items_center().justify_between().gap_2()
-                    .child(Self::label(if multilink_busy { t("正在读取或设置…", "Working…") } else { match self.data.settings.multilink {
-                        Some(true) => t("已保存：开启", "Saved: On"), Some(false) => t("已保存：关闭", "Saved: Off"), None => t("状态未读取或不可用", "Status unavailable"),
+                    .child(Self::label(if multilink_busy { "正在读取或设置…" } else { match self.data.settings.multilink {
+                        Some(true) => "已保存：开启", Some(false) => "已保存：关闭", None => "状态未读取或不可用",
                     }}))
                     .child(div().flex().gap_2()
-                        .child(Button::new("refresh-multilink").label(t("刷新状态", "Refresh status")).disabled(multilink_busy)
+                        .child(Button::new("refresh-multilink").label("刷新状态").disabled(multilink_busy)
                             .on_click(cx.listener(|this, _, _, cx| { this.data.settings.start_multilink(None, this.data.demo); cx.notify(); })))
-                        .child(Button::new("toggle-multilink").label(if self.data.settings.multilink == Some(true) { t("关闭", "Turn off") } else { t("开启", "Turn on") })
+                        .child(Button::new("toggle-multilink").label(if self.data.settings.multilink == Some(true) { "关闭" } else { "开启" })
                             .primary().disabled(multilink_busy || self.data.settings.multilink.is_none())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(enabled) = this.data.settings.multilink {
@@ -291,27 +279,25 @@ impl Dashboard {
     fn log_panel(&self, cx: &mut Context<Self>) -> Div {
         let log_rows = self.data.visible_rows.iter().map(|&index| {
             let row = &self.data.rows[index];
-            let source = if i18n::is_english() {
-                if row.source == ui_log::Source::Service { "Service" } else { "App" }
-            } else { row.source.label() };
+            let source = row.source.label();
             (format!("{}  {}  {}", ui_log::local_time(&row.time), source, row.text), row.level == Level::Error)
         });
         let filter = |active| div().rounded_md().bg(rgb(if active { 0xffffff } else { 0xf0f4f7 }));
         Self::card().min_h(px(0.))
-            .child(Self::label(t("运行记录", "Activity")).text_lg())
+            .child(Self::label("运行记录").text_lg())
             .child(div().flex().items_center().gap_3()
                 .child(div().rounded_md().bg(rgb(0xf0f4f7)).p_1().flex().gap_1()
-                    .child(filter(self.data.filter == Filter::All).child(Button::new("all-logs").label(t("全部", "All")).ghost()
+                    .child(filter(self.data.filter == Filter::All).child(Button::new("all-logs").label("全部").ghost()
                         .on_click(cx.listener(|this, _, _, cx| { this.data.filter = Filter::All; this.data.logs_dirty = true; cx.notify(); }))))
-                    .child(filter(self.data.filter == Filter::Program).child(Button::new("app-logs").label(t("程序", "App")).ghost()
+                    .child(filter(self.data.filter == Filter::Program).child(Button::new("app-logs").label("程序").ghost()
                         .on_click(cx.listener(|this, _, _, cx| { this.data.filter = Filter::Program; this.data.logs_dirty = true; cx.notify(); }))))
-                    .child(filter(self.data.filter == Filter::Service).child(Button::new("service-logs").label(t("服务", "Service")).ghost()
+                    .child(filter(self.data.filter == Filter::Service).child(Button::new("service-logs").label("服务").ghost()
                         .on_click(cx.listener(|this, _, _, cx| { this.data.filter = Filter::Service; this.data.logs_dirty = true; cx.notify(); })))))
                 .child(div().flex_1())
-                .child(Checkbox::new("errors-only").label(t("仅错误", "Errors only")).small().text_color(rgb(MUTED))
+                .child(Checkbox::new("errors-only").label("仅错误").small().text_color(rgb(MUTED))
                     .checked(self.data.errors_only)
                     .on_change(cx.listener(|this, checked, _, cx| { this.data.errors_only = *checked; this.data.logs_dirty = true; cx.notify(); })))
-                .child(Button::new("export-log").label(t("导出日志", "Export log")).ghost().small().text_color(rgb(MUTED))
+                .child(Button::new("export-log").label("导出日志").ghost().small().text_color(rgb(MUTED))
                     .on_click(cx.listener(|this, _, _, cx| { this.data.save(); cx.notify(); }))))
             .child(crate::gpui_log::pane("log-scroll", &self.log_scroll,
                 crate::gpui_log::text("activity-text", log_rows)))
@@ -322,24 +308,24 @@ impl Dashboard {
             let (message, failed) = match notice { Ok(message) => (message, false), Err(message) => (message, true) };
             return Some(div().absolute().inset_0().occlude().bg(rgba(0x1f3445b0)).flex().items_center().justify_center()
                 .child(Self::card().w(px(500.)).gap_4()
-                    .child(Self::label(if failed { t("操作未完成", "Unable to complete") } else { t("提示", "Done") }).text_xl())
+                    .child(Self::label(if failed { "操作未完成" } else { "提示" }).text_xl())
                     .child(Self::label(message.clone()).text_color(rgb(if failed { ERROR } else { INK })))
-                    .child(div().flex().justify_end().child(Button::new("dismiss-settings-notice").label(t("知道了", "OK")).primary()
+                    .child(div().flex().justify_end().child(Button::new("dismiss-settings-notice").label("知道了").primary()
                         .on_click(cx.listener(|this, _, _, cx| { this.data.settings.notice = None; cx.notify(); }))))));
         }
         let modal = self.modal?;
         let blocked = self.confirmation_blocked(modal);
         let (title, detail) = match modal {
-            MainModal::ExitDuringExport => (t("日志正在导出", "Log export in progress"), t("退出可能中断日志导出。", "Quitting may interrupt the log export.")),
-            MainModal::SetUs => (t("设置 US？", "Set this adapter to US?"), t("只向当前适配器提交一次设置，然后复查状态。", "Send the setting once, then check the adapter again.")),
-            MainModal::EnableAuto => (t("开启自动应用？", "Turn on automatic restore?"), t("安装 Windows 服务；需要管理员权限。", "This installs a Windows service and requires administrator access.")),
-            MainModal::DisableAuto => (t("关闭自动应用？", "Turn off automatic restore?"), t("卸载服务，保留日志。", "The service will be removed; logs will be kept.")),
-            MainModal::CleanupAuto => (t("继续清理服务残留？", "Continue service cleanup?"), t("清理上次留下的安装文件，保留原程序旁的日志。", "Remove leftover installation files and keep the logs beside the app.")),
-            MainModal::UpdateService if self.data.auto_state.is_some_and(|s| s.needs_repair) => (t("修复自动应用服务？", "Repair automatic restore?"), t("服务程序副本缺失。核对服务和安装目录归属后补齐副本，保留现有配置和日志。", "The service executable is missing. Restore the copy after verifying the service and its directory, keeping its configuration and logs.")),
-            MainModal::UpdateService if self.data.auto_state.is_some_and(|s| s.needs_start) => (t("重试启动服务？", "Retry starting the service?"), t("启动已更新的自动应用服务，处理当前连接的适配器。", "Start the updated service to process connected adapters.")),
-            MainModal::UpdateService => (t("更新服务副本？", "Update the background service?"), t("替换服务程序副本，保留现有配置和日志。", "Replace the service executable while keeping its configuration and logs.")),
-            MainModal::UpdateApp => (t("发现新版本", "New version available"), t("打开对应 Release 页面。下载后请自行替换程序。", "Open the Release page. Download and replace the app manually.")),
-            MainModal::DisablePower => (t("关闭网卡节能？", "Disable adapter power saving?"), t("仅取消此网卡的“允许计算机关闭此设备以节约电源”。可能增加耗电；需要管理员权限。不修改其他网卡或全局电源计划。", "Turn off ‘Allow the computer to turn off this device to save power’ for this adapter only. This may increase power usage and requires administrator access. Other adapters and the power plan are unchanged.")),
+            MainModal::ExitDuringExport => ("日志正在导出", "退出可能中断日志导出。"),
+            MainModal::SetUs => ("设置 US？", "只向当前适配器提交一次设置，然后复查状态。"),
+            MainModal::EnableAuto => ("开启自动应用？", "安装 Windows 服务；需要管理员权限。"),
+            MainModal::DisableAuto => ("关闭自动应用？", "卸载服务，保留日志。"),
+            MainModal::CleanupAuto => ("继续清理服务残留？", "清理上次留下的安装文件，保留原程序旁的日志。"),
+            MainModal::UpdateService if self.data.auto_state.is_some_and(|s| s.needs_repair) => ("修复自动应用服务？", "服务程序副本缺失。核对服务和安装目录归属后补齐副本，保留现有配置和日志。"),
+            MainModal::UpdateService if self.data.auto_state.is_some_and(|s| s.needs_start) => ("重试启动服务？", "启动已更新的自动应用服务，处理当前连接的适配器。"),
+            MainModal::UpdateService => ("更新服务副本？", "替换服务程序副本，保留现有配置和日志。"),
+            MainModal::UpdateApp => ("发现新版本", "打开对应 Release 页面。下载后请自行替换程序。"),
+            MainModal::DisablePower => ("关闭网卡节能？", "仅取消此网卡的“允许计算机关闭此设备以节约电源”。可能增加耗电；需要管理员权限。不修改其他网卡或全局电源计划。"),
         };
         Some(div().absolute().inset_0().occlude().bg(rgba(0x1f3445b0)).flex().items_center().justify_center()
             .child(Self::card().w(px(470.)).gap_4()
@@ -347,14 +333,11 @@ impl Dashboard {
                 .child(Self::muted(detail))
                 .when(matches!(modal, MainModal::DisablePower), |card| card.child(Self::muted(
                     self.data.settings.target.as_ref().map(|a| format!("{} · {}", a.name, a.id)).unwrap_or_default())))
-                .when(blocked, |card| card.child(Self::muted(t(
-                    "当前操作尚未完成，请稍候再确认。",
-                    "Wait for the current operation to finish, then confirm.",
-                )).id("confirm-wait")))
+                .when(blocked, |card| card.child(Self::muted("当前操作尚未完成，请稍候再确认。").id("confirm-wait")))
                 .child(div().flex().gap_2().justify_end()
-                    .child(Button::new("cancel-confirm").label(t("取消", "Cancel"))
+                    .child(Button::new("cancel-confirm").label("取消")
                         .on_click(cx.listener(|this, _, _, cx| { this.modal = None; this.data.settings.target = None; cx.notify(); })))
-                    .child(Button::new("accept-confirm").label(if exiting { t("仍然退出", "Quit anyway") } else { t("确认", "Confirm") }).primary().disabled(blocked)
+                    .child(Button::new("accept-confirm").label(if exiting { "仍然退出" } else { "确认" }).primary().disabled(blocked)
                         .on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx)))))))
     }
 }
@@ -370,15 +353,15 @@ impl Render for Dashboard {
             adapters = adapters.child(Button::new(format!("adapter-{index}")).label(text).w_full()
                 .on_click(cx.listener(move |this, _, _, cx| { this.data.select(Some(index)); this.adapter_menu = false; cx.notify(); })));
         }
-        if self.data.adapters.is_empty() { adapters = adapters.child(Self::muted(t("未发现适配器。", "No adapter found."))); }
+        if self.data.adapters.is_empty() { adapters = adapters.child(Self::muted("未发现适配器。")); }
         let selected_adapter = self.data.selected.and_then(|i| self.data.adapters.get(i))
             .map(|adapter| adapter_label(adapter, &self.data.adapters))
-            .unwrap_or_else(|| t("请选择 USB 适配器", "Choose a USB adapter").into());
+            .unwrap_or_else(|| "请选择 USB 适配器".into());
         let state = self.data.device_status.as_ref().map(status_summary)
-            .unwrap_or_else(|| t("国家：—　6 GHz：未读取", "Country: —   6 GHz: not read").into());
+            .unwrap_or_else(|| "国家：—　6 GHz：未读取".into());
         let driver_notice = self.data.selected.and_then(|i| self.data.adapters.get(i))
             .filter(|adapter| adapter.unverified_driver)
-            .map(|_| t("驱动版本未验证，结果可能不适用。", "Driver version is unverified; results may differ."));
+            .map(|_| "驱动版本未验证，结果可能不适用。");
         let refresh_angle = if self.data.refreshing {
             (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default().as_millis() % 840) as f32 * std::f32::consts::TAU / 840.0
@@ -387,15 +370,15 @@ impl Render for Dashboard {
         let (auto_label, service_detail) = Self::automation_status(auto);
         let worker_busy = self.data.receiver.is_some();
         let (auto_button, auto_modal) = if auto.needs_cleanup {
-            (t("清理残留", "Clean up"), MainModal::CleanupAuto)
+            ("清理残留", MainModal::CleanupAuto)
         } else if auto.installed {
-            (t("关闭并卸载", "Turn off"), MainModal::DisableAuto)
+            ("关闭并卸载", MainModal::DisableAuto)
         } else {
-            (t("开启自动应用", "Turn on"), MainModal::EnableAuto)
+            ("开启自动应用", MainModal::EnableAuto)
         };
-        let service_update_label = if auto.needs_repair { t("修复服务", "Repair service") }
-            else if auto.needs_start { t("重试启动", "Retry start") }
-            else { t("更新服务", "Update service") };
+        let service_update_label = if auto.needs_repair { "修复服务" }
+            else if auto.needs_start { "重试启动" }
+            else { "更新服务" };
         let titlebar = div().w_full().h(px(58.)).flex_shrink_0().bg(rgb(0xffffff))
             .flex().items_center()
             .child(div().id("chrome-drag").h_full().flex_1().flex().items_center().gap_3().pl_5()
@@ -403,16 +386,6 @@ impl Render for Dashboard {
                 .child(Self::label(crate::window_title(self.data.demo)).text_lg())
                 .child(Self::muted(format!("v{}", env!("CARGO_PKG_VERSION"))))
                 .window_control_area(WindowControlArea::Drag))
-            .child(Button::new("language").icon(Icon::default().data(include_bytes!("../assets/languages.svg"))).ghost()
-                .accessibility_label(t("切换语言", "Switch language"))
-                .tooltip(t("切换语言", "Switch language"))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if let Err(error) = i18n::toggle() {
-                        this.data.record(&format!("[ERROR] 无法保存语言设置：{error}"));
-                    }
-                    if let Some(frame) = &this.frame { frame.update(cx, |view, cx| view.language_changed(cx)); }
-                    cx.notify();
-                })))
             .child(Button::new("github").icon(Icon::default().data(include_bytes!("../assets/github.svg"))).ghost()
                 .accessibility_label("GitHub").tooltip("GitHub")
                 .on_click(cx.listener(|_, _, _, cx| cx.open_url(crate::frame::REPO))))
@@ -431,13 +404,13 @@ impl Render for Dashboard {
         let tabs = div().w_full().h(px(48.)).flex_shrink_0().bg(rgb(0xffffff))
             .border_b_1().border_color(rgb(0xd8e4ea)).px_5().flex().gap_2()
             .child(tab(self.page == Page::Local)
-                .child(Button::new("local-tab").label(t("本机设置", "This PC")).ghost()
+                .child(Button::new("local-tab").label("本机设置").ghost()
                     .on_click(cx.listener(|this, _, window, cx| this.show_local(window, cx)))))
             .child(tab(self.page == Page::Headset)
-                .child(Button::new("headset-tab").label(t("头显设置", "Frame headset")).ghost()
+                .child(Button::new("headset-tab").label("头显设置").ghost()
                     .on_click(cx.listener(|this, _, window, cx| this.show_headset(window, cx)))))
             .child(tab(self.page == Page::Settings)
-                .child(Button::new("settings-tab").label(t("其他设置", "More settings")).ghost()
+                .child(Button::new("settings-tab").label("其他设置").ghost()
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.clear_headset_secrets(window, cx);
                         this.modal = None;
@@ -449,20 +422,16 @@ impl Render for Dashboard {
                         cx.notify();
                     }))))
             .child(div().h_full().px_2().flex().items_center()
-                .child(Button::new("guide-tab").label(t("使用教程 ↗", "User guide ↗")).ghost()
+                .child(Button::new("guide-tab").label("使用教程 ↗").ghost()
                     .on_click(cx.listener(|_, _, _, cx| {
-                        cx.open_url(if i18n::is_english() {
-                            "https://github.com/toorux/steam-frame-6ghz-tool/blob/main/README.en.md"
-                        } else {
-                            "https://github.com/toorux/steam-frame-6ghz-tool/blob/main/README.md"
-                        });
+                        cx.open_url("https://github.com/toorux/steam-frame-6ghz-tool/blob/main/README.md");
                     }))));
         let device = Self::card()
             .child(div().flex().justify_between().items_center()
-                .child(Self::label(t("USB 适配器", "USB adapter")).text_lg())
+                .child(Self::label("USB 适配器").text_lg())
                 .child(Button::new("refresh").icon(Icon::default().data(include_bytes!("../assets/refresh.svg")).rotate(radians(refresh_angle))).ghost()
-                    .accessibility_label(t("刷新设备", "Refresh devices"))
-                    .tooltip(t("刷新设备", "Refresh devices"))
+                    .accessibility_label("刷新设备")
+                    .tooltip("刷新设备")
                     .on_click(cx.listener(|this, _, _, cx| { this.adapter_menu = false; this.data.refresh(); cx.notify(); }))))
             .child(div().w_full().relative()
                 .child(Button::new("adapter-select").label(format!("{selected_adapter}  ▾")).w_full()
@@ -473,7 +442,7 @@ impl Render for Dashboard {
                         .occlude().child(adapters)))))
             .child(div().flex().items_center().justify_between().gap_3()
                 .child(Self::label(state))
-                .child(Button::new("set-us").label(t("设置 US", "Set US")).primary()
+                .child(Button::new("set-us").label("设置 US").primary()
                     .disabled(self.data.selected.is_none() || worker_busy)
                     .on_click(cx.listener(|this, _, _, cx| {
                         if this.data.selected.is_some() && this.data.receiver.is_none() { this.modal = Some(MainModal::SetUs); cx.notify(); }
@@ -481,7 +450,7 @@ impl Render for Dashboard {
             .when_some(driver_notice, |card, notice| card.child(Self::muted(notice)));
         let automation = Self::card()
             .child(div().flex().items_center().gap_3()
-                .child(Self::label(t("自动应用", "Automatic restore")).text_lg())
+                .child(Self::label("自动应用").text_lg())
                 .child(Self::label(auto_label).text_color(rgb(if auto.paused || auto.needs_repair || auto.needs_start || auto.needs_cleanup { ERROR } else { INK })))
                 .child(div().flex_1())
                 .child(Button::new("toggle-auto").label(auto_button).disabled(worker_busy)
@@ -489,8 +458,8 @@ impl Render for Dashboard {
                 .when(auto.needs_update || auto.needs_repair || auto.needs_start, |row| row.child(Button::new("update-service").label(service_update_label).primary().disabled(worker_busy)
                     .on_click(cx.listener(|this, _, _, cx| { this.modal = Some(MainModal::UpdateService); cx.notify(); })))))
             .child(Self::muted(service_detail))
-            .when(auto.exit_code != 0, |card| card.child(Self::muted(format!("{}: {}", t("服务退出码", "Service exit code"), auto.exit_code))))
-            .when(auto.paused, |card| card.child(div().text_color(rgb(ERROR)).child(t("已暂停，请查看日志。", "Paused; check the log."))));
+            .when(auto.exit_code != 0, |card| card.child(Self::muted(format!("服务退出码: {}", auto.exit_code))))
+            .when(auto.paused, |card| card.child(div().text_color(rgb(ERROR)).child("已暂停，请查看日志。")));
         let mut content = div().id("local-content").w_full().flex_1().min_h(px(0.)).overflow_y_scroll().p_4().flex().flex_col().gap_3()
             .child(device)
             .child(automation)
@@ -498,7 +467,7 @@ impl Render for Dashboard {
             .when(self.page == Page::Local, |content| content
                 .child(self.log_panel(cx).h(px(390.)).flex_shrink_0()));
         if let Some(release) = &self.data.available_update {
-            content = content.child(Button::new("new-version").label(format!("{} {}", t("发现新版本", "New version"), release.version))
+            content = content.child(Button::new("new-version").label(format!("发现新版本 {}", release.version))
                 .on_click(cx.listener(|this, _, _, cx| { this.modal = Some(MainModal::UpdateApp); cx.notify(); })));
         }
         let page = match self.page {
@@ -512,10 +481,7 @@ impl Render for Dashboard {
             .flex().flex_col()
             .child(titlebar)
             .when(self.close_blocked, |view| view.child(
-                div().id("close-wait").px_5().py_2().bg(rgb(0xe7f4fb)).child(Self::muted(t(
-                    "操作正在进行。请等待结果，再关闭窗口。",
-                    "An operation is in progress. Wait for the result, then close the window.",
-                )))
+                div().id("close-wait").px_5().py_2().bg(rgb(0xe7f4fb)).child(Self::muted("操作正在进行。请等待结果，再关闭窗口。"))
             ))
             .child(tabs)
             .child(div().flex_1().min_h(px(0.)).child(page));
@@ -555,8 +521,7 @@ pub(crate) fn open(demo: bool) {
             let view = cx.new(|cx| {
                 let mut view = Dashboard::new(demo, logger, cx);
                 if let Some(error) = startup_error {
-                    view.data.error_popup = Some(format!("{}: {error}",
-                        t("无法启动日志写入", "Could not start the log writer")));
+                    view.data.error_popup = Some(format!("无法启动日志写入: {error}"));
                 }
                 view
             });
@@ -573,7 +538,7 @@ pub(crate) fn open(demo: bool) {
         && let Err(error) = log.finish(worker)
     {
         rfd::MessageDialog::new()
-            .set_title(t("退出时日志可能未保存完整", "Logs may be incomplete"))
+            .set_title("退出时日志可能未保存完整")
             .set_description(error)
             .set_level(rfd::MessageLevel::Warning)
             .show();
@@ -588,7 +553,7 @@ mod interaction_tests {
     static UI_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[gpui_kit::test]
-    fn settings_fit_both_languages_and_power_cancel_is_safe(cx: &mut TestAppContext) {
+    fn settings_fit_and_power_cancel_is_safe(cx: &mut TestAppContext) {
         let _lock = UI_TEST_LOCK.lock().unwrap();
         cx.update(gpui_kit::init);
         let handle = cx.open_window(size(px(720.), px(840.)), |_, _| {
@@ -599,15 +564,13 @@ mod interaction_tests {
             Dashboard { data, modal: None, page: Page::Settings, frame: None, adapter_menu: false, close_blocked: false, log_scroll: ScrollHandle::new() }
         });
         cx.update_window(handle.into(), |_, window, cx| {
-            for _ in 0..2 {
-                window.render_frame(cx);
-                for id in ["settings-tab", "guide-tab", "create-desktop", "remove-start-menu", "check-updates", "settings-adapter-select", "disable-power"] {
-                    let element = window.find(id);
-                    assert!(element.visible(), "{id} must be visible");
-                    assert!(element.bounds().right() <= px(720.), "{id} extends past the window");
-                    assert!(element.bounds().bottom() <= px(840.), "{id} extends below the window");
-                }
-                window.click("language", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("language").is_none());
+            for id in ["settings-tab", "guide-tab", "create-desktop", "remove-start-menu", "check-updates", "settings-adapter-select", "disable-power"] {
+                let element = window.find(id);
+                assert!(element.visible(), "{id} must be visible");
+                assert!(element.bounds().right() <= px(720.), "{id} extends past the window");
+                assert!(element.bounds().bottom() <= px(840.), "{id} extends below the window");
             }
             window.click("disable-power", cx);
             window.click("cancel-confirm", cx);
@@ -697,14 +660,8 @@ mod interaction_tests {
             ..Default::default()
         });
 
-        assert_eq!(label, crate::i18n::t("已禁用", "Disabled"));
-        assert_eq!(
-            detail,
-            crate::i18n::t(
-                "已安装但未启用，可继续卸载服务。",
-                "Installed but disabled. You can continue removing the service.",
-            )
-        );
+        assert_eq!(label, "已禁用");
+        assert_eq!(detail, "已安装但未启用，可继续卸载服务。");
     }
 
     #[gpui_kit::test]

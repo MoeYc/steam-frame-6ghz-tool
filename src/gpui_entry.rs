@@ -5,7 +5,6 @@ mod frame;
 mod gpui_frame;
 mod gpui_log;
 mod gpui_state;
-mod i18n;
 mod logs;
 mod protocol;
 mod service;
@@ -14,7 +13,6 @@ mod ui_log;
 mod updater;
 mod windows_process;
 
-use i18n::t;
 use std::{os::windows::ffi::OsStrExt, ptr::{null, null_mut}, thread, time::{Duration, Instant}};
 use windows_sys::core::w;
 use windows_sys::Win32::{
@@ -128,7 +126,6 @@ fn main() {
             return;
         }
     }
-    i18n::initialize();
     if args == ["--service"] {
         if service::dispatch().is_err() { std::process::exit(1); }
         return;
@@ -144,8 +141,8 @@ fn main() {
     }
     let demo = args == ["--demo"];
     if !args.is_empty() && !demo {
-        rfd::MessageDialog::new().set_title(t("参数错误", "Invalid arguments"))
-            .set_description(t("支持无参数启动、--demo 演示、--list 只读枚举；--service 仅由 Windows 服务管理器调用。", "Start without arguments, or use --demo / --list. --service is reserved for Windows Service Manager."))
+        rfd::MessageDialog::new().set_title("参数错误")
+            .set_description("支持无参数启动、--demo 演示、--list 只读枚举；--service 仅由 Windows 服务管理器调用。")
             .show();
         return;
     }
@@ -154,7 +151,7 @@ fn main() {
         if activate_existing(title, false) { return; }
         if let Err(error) = request_administrator(demo) {
             rfd::MessageDialog::new().set_title(title)
-                .set_description(format!("{}: {error}", t("无法申请管理员权限", "Could not request administrator access")))
+                .set_description(format!("无法申请管理员权限: {error}"))
                 .show();
         }
         return;
@@ -164,14 +161,14 @@ fn main() {
         Ok(None) => {
             if !activate_existing(title, true) {
                 rfd::MessageDialog::new().set_title(title)
-                    .set_description(t("程序已在运行，但未找到它的窗口。", "The app is already running, but its window could not be found."))
+                    .set_description("程序已在运行，但未找到它的窗口。")
                     .show();
             }
             return;
         }
         Err(error) => {
             rfd::MessageDialog::new().set_title(title)
-                .set_description(format!("{}: {error}", t("无法检查程序是否已在运行", "Could not check whether the app is already running")))
+                .set_description(format!("无法检查程序是否已在运行: {error}"))
                 .show();
             return;
         }

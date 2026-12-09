@@ -1,5 +1,4 @@
 use crate::frame::{self, Candidate, Credentials, Network, Outcome, Probe, Scan};
-use crate::i18n::{self, t};
 use crate::logs::{self, RecentLines};
 use std::{net::Ipv4Addr, path::PathBuf, sync::atomic::Ordering, sync::mpsc::{self, Receiver}, thread};
 use zeroize::Zeroize;
@@ -79,11 +78,7 @@ impl FrameUi {
             result: None,
         };
         if demo {
-            this.status = t(
-                "演示模式：不会连接网络或修改头显。",
-                "Demo mode: no network connection or headset changes.",
-            )
-            .into();
+            this.status = "演示模式：不会连接网络或修改头显。".into();
         } else {
             this.scan();
         }
@@ -104,11 +99,7 @@ impl FrameUi {
         self.status_error = false;
         match frame::networks() {
             Ok(nets) if nets.is_empty() => {
-                self.status = t(
-                    "未找到活动的局域网 IPv4 网段，请手动输入 Frame IP。",
-                    "No active local IPv4 subnet found. Enter the Frame IP manually.",
-                )
-                .into()
+                self.status = "未找到活动的局域网 IPv4 网段，请手动输入 Frame IP。".into()
             }
             Ok(nets) => {
                 let count: u64 = nets.iter().map(|n| n.host_count()).sum();
@@ -125,11 +116,7 @@ impl FrameUi {
     }
     fn set_large_scan_status(&mut self) {
         let limit = frame::MAX_SCAN_HOSTS;
-        self.status = if i18n::is_english() {
-            format!("Large network. The scan checks up to {limit} addresses, starting near your local IP. You can also enter the Frame IP manually.")
-        } else {
-            format!("网段较大。扫描从本机 IP 附近开始，最多探测 {limit} 个地址。也可手动输入 Frame IP。")
-        };
+        self.status = format!("网段较大。扫描从本机 IP 附近开始，最多探测 {limit} 个地址。也可手动输入 Frame IP。");
     }
     fn start_scan(&mut self) {
         if self.demo || self.scan.is_some() {
@@ -147,7 +134,7 @@ impl FrameUi {
         }
     }
     fn scan_failed(&mut self, error: String) {
-        self.record(format!("[ERROR] {} {error}", t("扫描失败。", "Scan failed.")));
+        self.record(format!("[ERROR] 扫描失败。 {error}"));
         self.scan_error = Some(error);
     }
     fn cancel_scan(&mut self) {
@@ -155,22 +142,6 @@ impl FrameUi {
         if let Some(scan) = &self.scan {
             scan.cancel.store(true, Ordering::Relaxed);
         }
-    }
-    fn relocalize_status(&mut self) {
-        self.status = if self.demo {
-            t("演示模式：不会连接网络或修改头显。", "Demo mode: no network connection or headset changes.").into()
-        } else if self.scan.is_some() {
-            String::new()
-        } else if self.large_scan {
-            self.set_large_scan_status();
-            return;
-        } else if self.preview.is_some() {
-            t("请核对并信任主机指纹。", "Verify and trust the host fingerprint.").into()
-        } else if self.receiver.is_some() {
-            t("正在连接或执行，请稍候…", "Connecting or applying settings…").into()
-        } else if let Some(result) = self.result {
-            result.message().into()
-        } else { String::new() };
     }
     fn poll(&mut self) -> bool {
         let mut changed = self.scan.is_some();
@@ -187,11 +158,11 @@ impl FrameUi {
                 let cancelled = scan.cancel.load(Ordering::Relaxed);
                 let error = scan.error.get().filter(|_| !cancelled).cloned();
                 let summary = if cancelled {
-                    t("扫描已取消，可手动输入 IP。", "Scan cancelled. Enter an IP manually.")
+                    "扫描已取消，可手动输入 IP。"
                 } else if scan.timed_out.load(Ordering::Relaxed) {
-                    t("扫描已达到时间上限，可手动输入 IP。", "Scan time limit reached. Enter an IP manually.")
+                    "扫描已达到时间上限，可手动输入 IP。"
                 } else if scan.truncated {
-                    t("扫描已达到地址上限，可手动输入 IP。", "Scan address limit reached. Enter an IP manually.")
+                    "扫描已达到地址上限，可手动输入 IP。"
                 } else {
                     ""
                 };
@@ -217,20 +188,10 @@ impl FrameUi {
                             self.trust_new = probe.previous.as_deref() == Some(probe.fingerprint.as_str());
                             self.preview = Some((ip, username, probe));
                             self.status_error = false;
-                            self.status = t(
-                                "请核对并信任主机指纹。",
-                                "Verify and trust the host fingerprint.",
-                            )
-                            .into();
+                            self.status = "请核对并信任主机指纹。".into();
                             if self.trust_new { self.execute(); }
                         }
-                        Ok(_) => self.error(
-                            t(
-                                "连接信息已变化，请重新确认。",
-                                "Connection details changed. Please confirm again.",
-                            )
-                            .into(),
-                        ),
+                        Ok(_) => self.error("连接信息已变化，请重新确认。".into()),
                         Err(e) => self.error(e),
                     }
                 }
@@ -250,13 +211,7 @@ impl FrameUi {
                 }
                 Some(Err(mpsc::TryRecvError::Disconnected)) => {
                     self.receiver = None;
-                    self.error(
-                        t(
-                            "连接线程意外结束；结果未知，请在头显上检查。",
-                            "Connection thread ended unexpectedly. Result unknown; check the headset.",
-                        )
-                        .into(),
-                    );
+                    self.error("连接线程意外结束；结果未知，请在头显上检查。".into());
                 }
                 _ => break,
             }
@@ -264,9 +219,7 @@ impl FrameUi {
         }
         let exported = self.service_log_export.as_ref().and_then(|rx| match rx.try_recv() {
             Ok(result) => Some(result),
-            Err(mpsc::TryRecvError::Disconnected) => Some(Err(t(
-                "日志导出线程意外结束。", "The log export thread ended unexpectedly.",
-            ).into())),
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err("日志导出线程意外结束。".into())),
             Err(mpsc::TryRecvError::Empty) => None,
         });
         if let Some(result) = exported {
@@ -274,9 +227,7 @@ impl FrameUi {
             self.password.zeroize();
             match result {
                 Ok(path) => self.service_export_dialog = Some(logs::export_message(&path, true)),
-                Err(error) => self.service_export_error(format!("{}: {error}", t(
-                    "导出头显服务日志失败", "Could not export headset service log",
-                ))),
+                Err(error) => self.service_export_error(format!("导出头显服务日志失败: {error}")),
             }
             changed = true;
         }
@@ -287,11 +238,7 @@ impl FrameUi {
         self.password.zeroize();
         self.result = Some(frame::SetupResult::Failed);
         self.error_dialog = Some(error.clone());
-        self.status = if i18n::is_english() {
-            "Headset operation failed. See the diagnostic log below.".into()
-        } else {
-            error.clone()
-        };
+        self.status = error.clone();
         self.status_error = true;
         self.record(format!("[ERROR] {error}"));
     }
@@ -300,24 +247,14 @@ impl FrameUi {
         self.result = None;
         self.error_dialog = None;
         let Ok(ip) = self.ip.trim().parse::<Ipv4Addr>() else {
-            self.error(t("请输入有效的 IPv4 地址。", "Enter a valid IPv4 address.").into());
+            self.error("请输入有效的 IPv4 地址。".into());
             return;
         };
         if self.username.trim().is_empty() || self.password.is_empty() {
-            self.error(
-                t(
-                    "请填写用户名和 SSH 密码。",
-                    "Enter a username and SSH password.",
-                )
-                .into(),
-            );
+            self.error("请填写用户名和 SSH 密码。".into());
             return;
         }
-        self.status = t(
-            "正在读取 SSH 主机密钥；尚未发送密码…",
-            "Reading SSH host key; password not sent yet…",
-        )
-        .into();
+        self.status = "正在读取 SSH 主机密钥；尚未发送密码…".into();
         self.status_error = false;
         let username = self.username.trim().to_owned();
         let (tx, rx) = mpsc::channel();
@@ -331,13 +268,7 @@ impl FrameUi {
             return;
         };
         if self.ip.trim() != ip.to_string() || self.username.trim() != username {
-            self.error(
-                t(
-                    "连接信息已变化，请重新确认。",
-                    "Connection details changed. Please confirm again.",
-                )
-                .into(),
-            );
+            self.error("连接信息已变化，请重新确认。".into());
             return;
         }
         let credentials = Credentials {
@@ -345,11 +276,7 @@ impl FrameUi {
             password: std::mem::take(&mut self.password),
             sudo_password: String::new(),
         };
-        self.status = t(
-            "正在通过 SSH 设置并复查…",
-            "Applying settings over SSH and verifying…",
-        )
-        .into();
+        self.status = "正在通过 SSH 设置并复查…".into();
         self.status_error = false;
         let (tx, rx) = mpsc::sync_channel(256);
         self.receiver = Some(rx);
@@ -366,12 +293,12 @@ impl FrameUi {
     fn export_service_log(&mut self, path: PathBuf) {
         if self.busy() { return; }
         let Ok(ip) = self.ip.trim().parse::<Ipv4Addr>() else {
-            self.service_export_error(t("请输入有效的 IPv4 地址。", "Enter a valid IPv4 address.").into());
+            self.service_export_error("请输入有效的 IPv4 地址。".into());
             self.password.zeroize();
             return;
         };
         if self.username.trim().is_empty() || self.password.is_empty() {
-            self.service_export_error(t("请填写用户名和 SSH 密码。", "Enter a username and SSH password.").into());
+            self.service_export_error("请填写用户名和 SSH 密码。".into());
             self.password.zeroize();
             return;
         }
