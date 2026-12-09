@@ -8,11 +8,11 @@ use std::os::windows::ffi::OsStringExt;
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
-    io::{Read, Write},
+    io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -156,6 +156,7 @@ pub struct Scan {
     pub progress: Arc<AtomicU64>,
     pub done: Arc<AtomicBool>,
     pub timed_out: Arc<AtomicBool>,
+    pub error: Arc<OnceLock<String>>,
     pub truncated: bool,
     pub total: u64,
     pub results: mpsc::Receiver<Candidate>,
@@ -255,18 +256,23 @@ pub(crate) fn resolver_worker(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn resolve(exe: &std::path::Path, target: &str, stop: &AtomicBool, deadline: Instant) -> Option<String> {
+fn resolve(exe: &Path, target: &str, cancelled: impl Fn() -> bool, deadline: Instant) -> Result<Option<String>, String> {
     let deadline = deadline.min(Instant::now() + DNS_TIMEOUT);
-    let cancelled = || stop.load(Ordering::Relaxed);
     if cancelled() || Instant::now() >= deadline {
-        return None;
+        return Ok(None);
     }
-    let output = Process::spawn(exe, &["--frame-resolver", target], &[], false).ok()?
-        .wait(deadline, (1024, 1024), cancelled, |_, _| Ok(())).ok()?;
+    let process = Process::spawn(exe, &["--frame-resolver", target], &[], false)
+        .map_err(|error| format!("{}: {error}", t("无法启动解析辅助进程", "Could not start the resolver helper")))?;
+    let output = match process.wait(deadline, (1024, 1024), cancelled, |_, _| Ok(())) {
+        Ok(output) => output,
+        Err(error) if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::TimedOut) => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
     if output.code != 0 {
-        return None;
+        let detail = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("{} {}\n{}", t("解析辅助进程退出码", "Resolver helper exit code"), output.code, detail.trim()));
     }
-    String::from_utf8(output.stdout).ok()
+    String::from_utf8(output.stdout).map(Some).map_err(|error| error.to_string())
 }
 
 fn ping(ip: Ipv4Addr, handle: windows_sys::Win32::Foundation::HANDLE, timeout: Duration) -> bool {
@@ -315,11 +321,21 @@ pub fn start_scan(nets: Vec<Network>) -> Result<Scan, String> {
     let cancel = Arc::new(AtomicBool::new(false));
     let progress = Arc::new(AtomicU64::new(0));
     let timed_out = Arc::new(AtomicBool::new(false));
+    let error = Arc::new(OnceLock::new());
+    let scan_error = error.clone();
     let (stop, count, timeout) = (cancel.clone(), progress.clone(), timed_out.clone());
     thread::Builder::new().spawn(move || {
         let deadline = Instant::now() + SCAN_TIMEOUT;
+        let cancelled = || stop.load(Ordering::Relaxed) || scan_error.get().is_some();
+        let resolve_target = |target: &str| match resolve(&exe, target, cancelled, deadline) {
+            Ok(result) => result,
+            Err(error) => {
+                let _ = scan_error.set(error);
+                None
+            }
+        };
         let remaining = |max: Duration| {
-            if stop.load(Ordering::Relaxed) {
+            if cancelled() {
                 Duration::ZERO
             } else {
                 max.min(deadline.saturating_duration_since(Instant::now()))
@@ -330,7 +346,7 @@ pub fn start_scan(nets: Vec<Network>) -> Result<Scan, String> {
             scope.spawn(|| {
                 let mut known = HashSet::new();
                 for name in ["frame", "frame.local"] {
-                    if let Some(resolved) = resolve(&exe, name, &stop, deadline) {
+                    if let Some(resolved) = resolve_target(name) {
                         for ip in resolved.lines().filter_map(|line| line.parse::<Ipv4Addr>().ok()) {
                             let wait = remaining(Duration::from_millis(550));
                             if wait.is_zero() || known.len() == DIRECT_LIMIT { return; }
@@ -351,7 +367,7 @@ pub fn start_scan(nets: Vec<Network>) -> Result<Scan, String> {
                         let reachable = ping(ip, icmp, remaining(Duration::from_millis(180)));
                         let ssh = !reachable && ssh_open_with_timeout(ip, remaining(Duration::from_millis(180)));
                         if (reachable || ssh)
-                            && resolve(&exe, &ip.to_string(), &stop, deadline).is_some_and(|name| name.trim() == "frame")
+                            && resolve_target(&ip.to_string()).is_some_and(|name| name.trim() == "frame")
                         {
                             let ssh_open = ssh || ssh_open_with_timeout(ip, remaining(Duration::from_millis(550)));
                             let _ = tx.send(Candidate { ip, ssh_open });
@@ -367,7 +383,7 @@ pub fn start_scan(nets: Vec<Network>) -> Result<Scan, String> {
         timeout.store(Instant::now() >= deadline, Ordering::Relaxed);
         drop(slot);
     }).map_err(|e| e.to_string())?;
-    Ok(Scan { cancel, progress, done, timed_out, truncated, total, results })
+    Ok(Scan { cancel, progress, done, timed_out, error, truncated, total, results })
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -863,6 +879,16 @@ pub fn execute(ip: Ipv4Addr, expected: &str, previous: Option<&str>, credentials
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn missing_resolver_executable_is_a_scan_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("missing-resolver.exe");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let error = resolve(&exe, "frame", || false, deadline).unwrap_err();
+        assert!(error.contains(t("无法启动解析辅助进程", "Could not start the resolver helper")));
+        assert_eq!(resolve(&exe, "frame", || true, deadline).unwrap(), None);
+    }
+
     #[test]
     fn scan_caps_a_large_subnet_and_prioritizes_local_addresses() {
         let local = Ipv4Addr::new(10, 42, 17, 99);

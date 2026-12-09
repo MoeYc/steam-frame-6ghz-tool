@@ -22,18 +22,19 @@ enum Event {
     Probe(Ipv4Addr, String, Result<Probe, String>),
     Log(String),
     Execute(Outcome),
-    ServiceLog(Result<PathBuf, String>),
 }
 pub struct FrameUi {
     scan: Option<Scan>,
     rescan_pending: bool,
     networks: Vec<Network>,
     large_scan: bool,
+    scan_error: Option<String>,
     candidates: Vec<Candidate>,
     ip: String,
     username: String,
     password: String,
     receiver: Option<Receiver<Event>>,
+    service_log_export: Option<Receiver<Result<PathBuf, String>>>,
     preview: Option<(Ipv4Addr, String, Probe)>,
     trust_new: bool,
     status: String,
@@ -58,11 +59,13 @@ impl FrameUi {
             rescan_pending: false,
             networks: vec![],
             large_scan: false,
+            scan_error: None,
             candidates: vec![],
             ip: String::new(),
             username: "steamos".into(),
             password: String::new(),
             receiver: None,
+            service_log_export: None,
             preview: None,
             trust_new: false,
             status: String::new(),
@@ -97,6 +100,7 @@ impl FrameUi {
         }
         self.candidates.clear();
         self.large_scan = false;
+        self.scan_error = None;
         self.status_error = false;
         match frame::networks() {
             Ok(nets) if nets.is_empty() => {
@@ -116,13 +120,7 @@ impl FrameUi {
                     self.start_scan();
                 }
             }
-            Err(e) => {
-                self.error(if i18n::is_english() {
-                    format!("Scan unavailable: {e}. Enter the IP manually.")
-                } else {
-                    format!("扫描不可用：{e}。可手动输入 IP。")
-                });
-            }
+            Err(error) => self.scan_failed(error),
         }
     }
     fn set_large_scan_status(&mut self) {
@@ -138,14 +136,19 @@ impl FrameUi {
             return;
         }
         self.large_scan = false;
+        self.scan_error = None;
         self.status_error = false;
         match frame::start_scan(self.networks.clone()) {
             Ok(scan) => {
                 self.scan = Some(scan);
                 self.status.clear();
             }
-            Err(error) => self.error(error),
+            Err(error) => self.scan_failed(error),
         }
+    }
+    fn scan_failed(&mut self, error: String) {
+        self.record(format!("[ERROR] {} {error}", t("扫描失败。", "Scan failed.")));
+        self.scan_error = Some(error);
     }
     fn cancel_scan(&mut self) {
         self.rescan_pending = false;
@@ -181,7 +184,9 @@ impl FrameUi {
                 }
             }
             if done {
-                let summary = if scan.cancel.load(Ordering::Relaxed) {
+                let cancelled = scan.cancel.load(Ordering::Relaxed);
+                let error = scan.error.get().filter(|_| !cancelled).cloned();
+                let summary = if cancelled {
                     t("扫描已取消，可手动输入 IP。", "Scan cancelled. Enter an IP manually.")
                 } else if scan.timed_out.load(Ordering::Relaxed) {
                     t("扫描已达到时间上限，可手动输入 IP。", "Scan time limit reached. Enter an IP manually.")
@@ -190,7 +195,9 @@ impl FrameUi {
                 } else {
                     ""
                 };
-                if self.receiver.is_none() && self.lines.is_empty() {
+                if let Some(error) = error {
+                    self.scan_failed(error);
+                } else if self.receiver.is_none() && self.lines.is_empty() {
                     self.status = summary.into();
                 }
                 self.scan = None;
@@ -241,19 +248,6 @@ impl FrameUi {
                         None => self.status.clone(),
                     });
                 }
-                Some(Ok(Event::ServiceLog(result))) => {
-                    self.receiver = None;
-                    self.password.zeroize();
-                    let message = match result {
-                        Ok(path) => format!("{} {}", t("头显服务日志已导出至", "Headset service log saved to"), path.display()),
-                        Err(error) => {
-                            let message = format!("{}: {error}", t("导出头显服务日志失败", "Could not export headset service log"));
-                            self.service_export_error(message.clone());
-                            message
-                        }
-                    };
-                    self.service_export_dialog = Some(message);
-                }
                 Some(Err(mpsc::TryRecvError::Disconnected)) => {
                     self.receiver = None;
                     self.error(
@@ -265,6 +259,24 @@ impl FrameUi {
                     );
                 }
                 _ => break,
+            }
+            changed = true;
+        }
+        let exported = self.service_log_export.as_ref().and_then(|rx| match rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(t(
+                "日志导出线程意外结束。", "The log export thread ended unexpectedly.",
+            ).into())),
+            Err(mpsc::TryRecvError::Empty) => None,
+        });
+        if let Some(result) = exported {
+            self.service_log_export = None;
+            self.password.zeroize();
+            match result {
+                Ok(path) => self.service_export_dialog = Some(logs::export_message(&path, true)),
+                Err(error) => self.service_export_error(format!("{}: {error}", t(
+                    "导出头显服务日志失败", "Could not export headset service log",
+                ))),
             }
             changed = true;
         }
@@ -369,7 +381,7 @@ impl FrameUi {
             sudo_password: String::new(),
         };
         let (tx, rx) = mpsc::channel();
-        self.receiver = Some(rx);
+        self.service_log_export = Some(rx);
         thread::spawn(move || {
             let result = frame::headset_service_log(ip, credentials).and_then(|log| {
                 logs::write_export(&path, |output| {
@@ -378,7 +390,7 @@ impl FrameUi {
                         .map_err(|error| error.to_string())
                 }).map(|()| path)
             });
-            let _ = tx.send(Event::ServiceLog(result));
+            let _ = tx.send(result);
         });
     }
     fn service_export_error(&mut self, error: String) {
@@ -396,7 +408,7 @@ impl FrameUi {
         self.pending_logs.drain().collect()
     }
     pub fn busy(&self) -> bool {
-        self.receiver.is_some() || self.preview.is_some()
+        self.receiver.is_some() || self.preview.is_some() || self.service_log_export.is_some()
     }
 }
 
@@ -446,8 +458,8 @@ mod error_tests {
         ui.result = Some(frame::SetupResult::Success);
         ui.password = "secret".into();
         let (tx, rx) = mpsc::channel();
-        ui.receiver = Some(rx);
-        tx.send(Event::ServiceLog(Err("unavailable".into()))).unwrap();
+        ui.service_log_export = Some(rx);
+        tx.send(Err("unavailable".into())).unwrap();
         ui.poll();
         assert_eq!(ui.result, Some(frame::SetupResult::Success));
         assert!(ui.password.is_empty());

@@ -427,16 +427,26 @@ pub fn update() -> Result<String> {
             let config = serde_json::to_vec(&log_dir).map_err(|e| e.to_string())?;
             replace_install_file(&dir, LOG_CONFIG, config.as_slice(), || Ok(()))?;
         }
+        let mut pending_marker = None;
         replace_install_file(&dir, EXE, &mut current, || {
             ensure_service_idle(&service, &dir)?;
             // Record the pending start before replacing the executable so an interrupted update can resume.
-            if enabled && !start_pending {
-                File::create_new(&pending)
-                    .and_then(|file| file.sync_all())
-                    .map_err(|e| describe_error("记录待启动状态", e))?;
+            // Deny deletion during replacement in case a device trigger starts the old service.
+            if enabled {
+                let mut marker = OpenOptions::new();
+                marker.read(true).share_mode(FILE_SHARE_READ);
+                if !start_pending {
+                    marker.write(true).create_new(true);
+                }
+                let file = marker.open(&pending).map_err(|e| describe_error("记录待启动状态", e))?;
+                if !start_pending {
+                    file.sync_all().map_err(|e| describe_error("记录待启动状态", e))?;
+                }
+                pending_marker = Some(file);
             }
-            Ok(())
+            ensure_service_idle(&service, &dir)
         })?;
+        drop(pending_marker);
     } else {
         ensure_service_idle(&service, &dir)?;
     }
@@ -447,7 +457,6 @@ pub fn update() -> Result<String> {
         } else {
             "重试启动服务失败"
         })?;
-        fs::remove_file(&pending).map_err(|e| describe_error("清除待启动状态", e))?;
     }
     Ok(if replace_copy {
         "自动应用服务副本已更新，原有配置和日志已保留。"
@@ -1105,10 +1114,28 @@ fn report_status(handle: SERVICE_STATUS_HANDLE, state: u32, exit: u32) -> Result
         },
         dwWin32ExitCode: exit,
         dwServiceSpecificExitCode: 0,
-        dwCheckPoint: 0,
-        dwWaitHint: 0,
+        dwCheckPoint: u32::from(state == SERVICE_START_PENDING),
+        dwWaitHint: if state == SERVICE_START_PENDING { 15_000 } else { 0 },
     };
     check(unsafe { SetServiceStatus(handle, &status) }, "报告服务状态")
+}
+
+fn initialize_run(state_dir: PathBuf, log_dir: &Path, report_ready: impl FnOnce() -> Result<()>) -> Result<Run> {
+    let run = Run { state_dir, logs: logs::Session::new(log_dir)? };
+    log(&run, "设备触发服务启动")?;
+    report_ready()?;
+    // StartServiceW only acknowledges the request. Leave the marker intact
+    // until the service has initialized its logs and reported readiness.
+    let pending = run.state_dir.join(UPDATE_START_PENDING);
+    if check_install_file(&pending)?
+        && let Err(error) = fs::remove_file(&pending)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        let message = describe_error("清除待启动状态", error);
+        log(&run, &message)?;
+        return Err(message);
+    }
+    Ok(run)
 }
 
 unsafe extern "system" fn service_main(_: u32, _: *mut windows_sys::core::PWSTR) {
@@ -1116,15 +1143,11 @@ unsafe extern "system" fn service_main(_: u32, _: *mut windows_sys::core::PWSTR)
     if handle.is_null() {
         return;
     }
-    if report_status(handle, SERVICE_RUNNING, NO_ERROR).is_err() {
-        return;
-    }
     let result = std::panic::catch_unwind(|| -> Result<()> {
-        let dir = Run {
-            state_dir: directory()?,
-            logs: logs::Session::new(&configured_log_directory()?)?,
-        };
-        log(&dir, "设备触发服务启动")?;
+        report_status(handle, SERVICE_START_PENDING, NO_ERROR)?;
+        let dir = initialize_run(directory()?, &configured_log_directory()?, || {
+            report_status(handle, SERVICE_RUNNING, NO_ERROR)
+        })?;
         let mut failed = false;
         loop {
             if let Err(e) = apply_batch(&dir) {
@@ -1191,6 +1214,31 @@ pub fn dispatch() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pending_start_survives_failed_initialization_until_service_is_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join(UPDATE_START_PENDING);
+        fs::write(&marker, []).unwrap();
+
+        let bad_log_dir = dir.path().join("not-a-directory");
+        fs::write(&bad_log_dir, []).unwrap();
+        assert!(initialize_run(dir.path().into(), &bad_log_dir, || {
+            panic!("failed log initialization reported the service ready");
+        }).is_err());
+        assert!(marker.exists());
+
+        let log_dir = dir.path().join("logs");
+        assert!(initialize_run(dir.path().into(), &log_dir, || Err("SCM failure".into())).is_err());
+        assert!(marker.exists());
+
+        let run = initialize_run(dir.path().into(), &log_dir, || {
+            assert!(marker.exists());
+            Ok(())
+        }).unwrap();
+        assert!(!marker.exists());
+        drop(run);
+    }
+
     #[test]
     fn stop_during_baseline_denies_the_write_permit() {
         let mut control = Control::default();

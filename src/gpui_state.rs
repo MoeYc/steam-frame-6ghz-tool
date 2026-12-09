@@ -51,7 +51,7 @@ struct App {
     next_service_refresh: Instant,
     service_epoch: u64,
     log_dir: Option<PathBuf>,
-    export_receiver: Option<Receiver<Result<Option<PathBuf>, String>>>,
+    export_receiver: Option<Receiver<logs::ExportResult>>,
     update_receiver: Option<Receiver<Result<Option<updater::Release>, String>>>,
     available_update: Option<updater::Release>,
     manual_update: bool,
@@ -377,44 +377,36 @@ impl App {
                     .set_file_name("steam-frame-log.txt");
                 if let Some(dir) = &dir { dialog = dialog.set_directory(dir); }
                 let Some(path) = dialog.save_file() else { return Ok(None) };
-                let files = program.as_ref().map(logs::GuiLog::files).transpose()?;
-                let service_dir = if demo { None } else { Some(service::log_directory()?) };
-                logs::write_export(&path, |output| {
+                let complete = logs::write_export(&path, |output| {
                     writeln!(output, "\u{feff}{}", t(
                         "Steam Frame 6 GHz 日志（UTC）", "Steam Frame 6 GHz Log (UTC)",
                     )).map_err(|e| e.to_string())?;
-                    if files.as_ref().is_none_or(|files| files.omitted) {
-                        writeln!(output, "{}", t(
-                            "程序日志写入异常，导出内容可能不完整。",
-                            "Some program log entries may be missing because of a write error.",
-                        )).map_err(|e| e.to_string())?;
-                    }
                     writeln!(output, "{}", t("程序日志", "Program log"))
                         .map_err(|e| e.to_string())?;
-                    if let Some(run) = files.as_ref().and_then(|files| files.program.as_ref()) {
-                        run.stream(output)?;
-                    } else {
-                        program_preview.write_to(output).map_err(|e| e.to_string())?;
-                    }
+                    let program_complete = logs::GuiLog::export(program.as_ref(), false, &program_preview, output)?;
                     writeln!(output, "\n{}", t("服务日志", "Service log"))
                         .map_err(|e| e.to_string())?;
-                    if let Some(dir) = service_dir {
-                        logs::stream_service(&dir, output)?;
-                    } else {
+                    let service_complete = if demo {
                         service_preview.write_to(output).map_err(|e| e.to_string())?;
-                    }
-                    Ok(())
+                        true
+                    } else {
+                        logs::stream_service(service::log_directory(), output)?
+                    };
+                    Ok(program_complete && service_complete)
                 })?;
-                Ok(Some(path))
+                Ok(Some((path, complete)))
             }).unwrap_or_else(|_| Err("保存对话框意外终止".into()));
             let _ = tx.send(result);
         });
     }
     fn poll_export(&mut self) {
         match self.export_receiver.as_ref().map(|rx| rx.try_recv()) {
-            Some(Ok(Ok(Some(path)))) => {
+            Some(Ok(Ok(Some((path, complete))))) => {
                 self.export_receiver = None;
-                self.record(&format!("已导出全部来源日志：{}", path.display()));
+                let message = logs::export_message(&path, complete);
+                self.status_level = if complete { Level::Info } else { Level::Warning };
+                self.error_popup = Some(message.clone());
+                self.record(&message);
             }
             Some(Ok(Ok(None))) => { self.export_receiver = None; }
             Some(Ok(Err(error))) => {

@@ -14,7 +14,7 @@ pub(crate) struct FrameView {
     username: Entity<InputState>,
     password: Entity<InputState>,
     result_scroll: ScrollHandle,
-    export_receiver: Option<Receiver<Result<Option<std::path::PathBuf>, String>>>,
+    export_receiver: Option<Receiver<logs::ExportResult>>,
     service_export_receiver: Option<Receiver<Result<Option<std::path::PathBuf>, String>>>,
 }
 
@@ -78,8 +78,12 @@ impl FrameView {
     }
     pub(crate) fn operation_pending(&self) -> bool {
         self.workflow.receiver.is_some()
-            || self.export_receiver.is_some()
+    }
+
+    pub(crate) fn export_pending(&self) -> bool {
+        self.export_receiver.is_some()
             || self.service_export_receiver.is_some()
+            || self.workflow.service_log_export.is_some()
     }
 
     pub(crate) fn cancel_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -106,23 +110,11 @@ impl FrameView {
             let result = std::panic::catch_unwind(|| {
                 if let Some(path) = rfd::FileDialog::new().add_filter(filter.as_str(), &["txt"])
                     .set_file_name("steam-frame-headset-log.txt").save_file() {
-                    let files = log.as_ref().map(logs::GuiLog::files).transpose()?;
-                    logs::write_export(&path, |output| {
+                    let complete = logs::write_export(&path, |output| {
                         output.write_all("\u{feff}".as_bytes()).map_err(|e| e.to_string())?;
-                        if files.as_ref().is_none_or(|files| files.omitted) {
-                            writeln!(output, "{}", t(
-                                "日志写入异常，导出内容可能不完整。",
-                                "Some log entries may be missing because of a write error.",
-                            )).map_err(|e| e.to_string())?;
-                        }
-                        if let Some(run) = files.as_ref().and_then(|files| files.headset.as_ref()) {
-                            run.stream(output)?;
-                        } else {
-                            preview.write_to(output).map_err(|e| e.to_string())?;
-                        }
-                        Ok(())
+                        logs::GuiLog::export(log.as_ref(), true, &preview, output)
                     })?;
-                    Ok(Some(path))
+                    Ok(Some((path, complete)))
                 } else { Ok(None) }
             }).unwrap_or_else(|_| Err("保存对话框意外终止".into()));
             let _ = tx.send(result);
@@ -153,11 +145,14 @@ impl FrameView {
         if let Some(result) = export {
             finished = true;
             self.export_receiver = None;
-            if let Err(error) = result {
-                self.workflow.error_dialog = Some(format!("{} {error}", t("日志导出失败。", "Could not export the log.")));
-                self.workflow.result = Some(frame::SetupResult::Failed);
-                let line = format!("[ERROR] {} {error}", t("日志导出失败。", "Could not export the log."));
-                self.workflow.record(line);
+            match result {
+                Ok(Some((path, complete))) => {
+                    self.workflow.service_export_dialog = Some(logs::export_message(&path, complete));
+                }
+                Ok(None) => {}
+                Err(error) => self.workflow.service_export_error(format!("{} {error}", t(
+                    "日志导出失败。", "Could not export the log.",
+                ))),
             }
         }
         let service_export = self.service_export_receiver.as_ref().and_then(|rx| match rx.try_recv() {
@@ -208,7 +203,11 @@ impl Render for FrameView {
             candidates = candidates.child(Button::new(format!("candidate-{ip}")).label(label).h(px(32.)).disabled(busy)
                 .on_click(cx.listener(move |this, _, window, cx| this.choose_ip(ip.clone(), window, cx))));
         }
-        if self.workflow.candidates.is_empty() {
+        if let Some(error) = &self.workflow.scan_error {
+            candidates = candidates.child(Self::label(format!("{}\n{error}", t(
+                "扫描失败，可手动输入 IP。", "Scan failed. Enter an IP manually.",
+            ))).text_color(rgb(ERROR)));
+        } else if self.workflow.candidates.is_empty() {
             candidates = candidates.child(Self::muted(t("未发现 Frame；可直接填写 IP。", "No Frame found; enter its IP directly.")));
         }
         let workflow_status = self.workflow.status.clone();
@@ -310,7 +309,7 @@ impl Render for FrameView {
         if let Some(message) = self.workflow.service_export_dialog.clone() {
             page = page.child(div().absolute().inset_0().occlude().bg(rgba(0x1f3445b0)).flex().items_center().justify_center()
                 .child(Self::card().w(px(520.)).p_6().gap_5()
-                    .child(Self::label(t("头显服务日志", "Headset service log")).text_xl())
+                    .child(Self::label(t("日志导出", "Log export")).text_xl())
                     .child(Self::label(message))
                     .child(div().flex().justify_end().child(Button::new("dismiss-service-export").label(t("知道了", "OK")).primary()
                         .on_click(cx.listener(|this, _, _, cx| { this.workflow.service_export_dialog = None; cx.notify(); }))))));

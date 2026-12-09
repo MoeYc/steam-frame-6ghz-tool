@@ -1,5 +1,5 @@
 //! Per-run logs beside the original executable, never relative to the service CWD.
-use crate::{backend, protocol::Result};
+use crate::{backend, i18n::t, protocol::Result};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeSet, VecDeque},
@@ -28,6 +28,8 @@ const PREVIEW_BYTES: usize = 256 * 1024;
 const PREVIEW_LINES: usize = 1_000;
 const PREVIEW_FILES: usize = 32;
 const WRITE_INTERVAL: Duration = Duration::from_millis(250);
+const LOG_WAIT: Duration = Duration::from_secs(2);
+const QUEUE_RETRY: Duration = Duration::from_millis(10);
 const WRITE_QUEUE: usize = 512;
 const MAX_QUEUED_RECORD: usize = 64 * 1024;
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -161,14 +163,14 @@ fn file_stem(prefix: &str) -> String {
 }
 
 #[derive(Clone, Debug)]
-pub struct RunFiles {
+struct RunFiles {
     dir: PathBuf,
     prefix: String,
 }
 
 impl RunFiles {
     pub fn stream(&self, output: &mut impl Write) -> Result<()> {
-        stream_files(&self.dir, &self.prefix, false, output)
+        stream_files(&self.dir, &self.prefix, false, output).map(|_| ())
     }
 }
 
@@ -311,48 +313,103 @@ fn open_log(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-fn stream_files(dir: &Path, prefix: &str, headings: bool, output: &mut impl Write) -> Result<()> {
-    if !dir.try_exists().map_err(|e| e.to_string())? {
-        return Ok(());
-    }
-    let _directories = lock_directories(dir)?;
-    let mut paths = Vec::new();
-    for_each_file(dir, prefix, |path| paths.push(path))?;
-    paths.sort_unstable();
-    for path in paths {
-        let file = open_log(&path)?;
-        if headings {
-            writeln!(output, "--- {} ---", path.file_name().unwrap().to_string_lossy())
-                .map_err(|e| e.to_string())?;
+fn stream_files(dir: &Path, prefix: &str, best_effort: bool, output: &mut impl Write) -> Result<bool> {
+    let list = || {
+        if !local_absolute(dir) {
+            return Err("日志目录必须是本地绝对路径，不能含链接或上级路径".into());
         }
-        // Snapshot the length so an active writer cannot extend the export indefinitely.
-        let len = file.metadata().map_err(|e| e.to_string())?.len();
-        io::copy(&mut file.take(len), output).map_err(|e| e.to_string())?;
+        if !dir.try_exists().map_err(|e| e.to_string())? {
+            return Ok((Vec::new(), Vec::new(), Ok(())));
+        }
+        let directories = lock_directories(dir)?;
+        let mut paths = Vec::new();
+        let listed = for_each_file(dir, prefix, |path| paths.push(path));
+        paths.sort_unstable();
+        Ok::<_, String>((directories, paths, listed))
+    };
+    let (_directories, paths, listed) = match list() {
+        Ok(files) => files,
+        Err(error) if best_effort => return note_missing_service_log(output, &error),
+        Err(error) => return Err(error),
+    };
+    let mut complete = true;
+    if let Err(error) = listed {
+        if !best_effort {
+            return Err(error);
+        }
+        complete = note_missing_service_log(output, &error)?;
     }
-    Ok(())
+    for path in paths {
+        let name = path.file_name().unwrap().to_string_lossy();
+        if let Err(error) = stream_file(&path, best_effort.then_some(name.as_ref()), output)
+            .map_err(|e| e.to_string())?
+        {
+            if !best_effort {
+                return Err(error);
+            }
+            complete = note_missing_service_log(output, &format!("{name}: {error}"))?;
+        }
+    }
+    Ok(complete)
 }
 
-pub fn stream_service(dir: &Path, output: &mut impl Write) -> Result<()> {
-    stream_files(dir, "auto", true, output)
+// Keep source failures separate from destination failures. The latter must
+// abort the temporary export, even when incomplete source logs are allowed.
+fn stream_file(path: &Path, heading: Option<&str>, output: &mut impl Write) -> io::Result<Result<()>> {
+    let (file, len) = match open_log(path).and_then(|file| {
+        let len = file.metadata().map_err(|e| e.to_string())?.len();
+        Ok((file, len))
+    }) {
+        Ok(source) => source,
+        Err(error) => return Ok(Err(error)),
+    };
+    if let Some(heading) = heading {
+        writeln!(output, "--- {heading} ---")?;
+    }
+    // Snapshot the length so an active writer cannot extend the export indefinitely.
+    let mut source = file.take(len);
+    let mut buffer = [0; 16 * 1024];
+    while source.limit() > 0 {
+        match source.read(&mut buffer) {
+            Ok(0) => return Ok(Err(t("读取时日志文件被截断", "Log file was truncated during export").into())),
+            Ok(count) => output.write_all(&buffer[..count])?,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Ok(Err(error.to_string())),
+        }
+    }
+    Ok(Ok(()))
 }
 
-pub fn write_export(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> Result<()>) -> Result<()> {
+fn note_missing_service_log(output: &mut impl Write, error: &str) -> Result<bool> {
+    writeln!(output, "\n[{}] {error}", t("服务日志缺失或不完整", "Service log missing or incomplete"))
+        .map_err(|e| e.to_string())?;
+    Ok(false)
+}
+
+pub fn stream_service(dir: Result<PathBuf>, output: &mut impl Write) -> Result<bool> {
+    match dir {
+        Ok(dir) => stream_files(&dir, "auto", true, output),
+        Err(error) => note_missing_service_log(output, &error),
+    }
+}
+
+pub fn write_export<T>(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> Result<T>) -> Result<T> {
     let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let (file, temp_path) = tempfile::NamedTempFile::new_in(dir)
         .map_err(|e| e.to_string())?.into_parts();
     let mut output = BufWriter::new(file);
-    write(&mut output)?;
+    let result = write(&mut output)?;
     output.flush().and_then(|()| output.get_ref().sync_all()).map_err(|e| e.to_string())?;
     drop(output);
     temp_path.persist(path).map_err(|e| e.error.to_string())?;
-    Ok(())
+    Ok(result)
 }
 
 #[cfg(test)]
 pub fn read(dir: &Path) -> Result<String> {
     let mut data = Vec::new();
-    stream_service(dir, &mut data)?;
+    stream_service(Ok(dir.to_owned()), &mut data)?;
     String::from_utf8(data).map_err(|e| e.to_string())
 }
 
@@ -414,10 +471,21 @@ pub fn service_preview(dir: &Path, previous: Option<u64>) -> Result<(u64, Option
     Ok((revision, Some(preview)))
 }
 
-pub struct GuiFiles {
-    pub program: Option<RunFiles>,
-    pub headset: Option<RunFiles>,
-    pub omitted: bool,
+pub type ExportResult = Result<Option<(PathBuf, bool)>>;
+
+pub fn export_message(path: &Path, complete: bool) -> String {
+    let summary = if complete {
+        t("日志已导出至", "Log exported to")
+    } else {
+        t("已导出部分日志，缺失原因见导出文件", "Partial log exported. See the file for details")
+    };
+    format!("{summary}: {}", path.display())
+}
+
+struct GuiFiles {
+    program: Option<RunFiles>,
+    headset: Option<RunFiles>,
+    omitted: bool,
 }
 
 enum WriteRequest {
@@ -481,17 +549,81 @@ impl GuiLog {
         self.error.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
-    // Only the export worker waits for this barrier.
-    pub fn files(&self) -> Result<GuiFiles> {
+    fn files(&self, deadline: Instant) -> Result<GuiFiles> {
         let (sender, receiver) = mpsc::channel();
-        self.sender.send(WriteRequest::Flush(sender)).map_err(|e| e.to_string())?;
-        receiver.recv().map_err(|e| e.to_string())
+        self.send_before(WriteRequest::Flush(sender), deadline)?;
+        receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(log_wait_error)
     }
 
-    pub fn finish(&self, worker: JoinHandle<()>) {
-        let _ = self.sender.send(WriteRequest::Stop);
-        let _ = worker.join();
+    pub fn export(log: Option<&Self>, headset: bool, recent: &RecentLines, output: &mut impl Write) -> Result<bool> {
+        let files = log.ok_or_else(|| log_wait_error(RecvTimeoutError::Disconnected))
+            .and_then(|log| log.files(Instant::now() + LOG_WAIT));
+        let (run, warning) = match files {
+            Ok(files) => {
+                let run = if headset { files.headset } else { files.program };
+                let warning = files.omitted.then(|| t(
+                    "日志写入异常，导出内容可能不完整。",
+                    "Some log entries may be missing because of a write error.",
+                ).into());
+                (run, warning)
+            }
+            Err(error) => (None, Some(error)),
+        };
+        if let Some(message) = &warning {
+            writeln!(output, "[{}] {message}", t("日志可能不完整", "Log may be incomplete"))
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(run) = run {
+            run.stream(output)?;
+        } else {
+            recent.write_to(output).map_err(|e| e.to_string())?;
+        }
+        Ok(warning.is_none())
     }
+
+    fn send_before(&self, mut request: WriteRequest, deadline: Instant) -> Result<()> {
+        loop {
+            match self.sender.try_send(request) {
+                Ok(()) => return Ok(()),
+                Err(TrySendError::Disconnected(_)) => return Err(log_wait_error(RecvTimeoutError::Disconnected)),
+                Err(TrySendError::Full(pending)) => request = pending,
+            }
+            wait_until(deadline)?;
+        }
+    }
+
+    pub fn finish(&self, worker: JoinHandle<()>) -> Result<()> {
+        self.finish_before(worker, Instant::now() + LOG_WAIT)
+    }
+
+    fn finish_before(&self, worker: JoinHandle<()>, deadline: Instant) -> Result<()> {
+        self.send_before(WriteRequest::Stop, deadline)?;
+        while !worker.is_finished() {
+            wait_until(deadline)?;
+        }
+        worker.join().map_err(|_| log_wait_error(RecvTimeoutError::Disconnected))?;
+        if self.omitted.load(Ordering::Relaxed) {
+            return Err(t("部分日志未能写入磁盘。", "Some log entries could not be written to disk.").into());
+        }
+        Ok(())
+    }
+}
+
+fn wait_until(deadline: Instant) -> Result<()> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(log_wait_error(RecvTimeoutError::Timeout));
+    }
+    thread::sleep(remaining.min(QUEUE_RETRY));
+    Ok(())
+}
+
+fn log_wait_error(error: RecvTimeoutError) -> String {
+    match error {
+        RecvTimeoutError::Timeout => t("等待日志写入超时。", "Timed out waiting for the log writer."),
+        RecvTimeoutError::Disconnected => t("日志写入线程不可用。", "The log writer is unavailable."),
+    }.into()
 }
 
 fn write_gui_logs(
@@ -606,7 +738,7 @@ mod tests {
         assert!(!preview.iter().any(|line| line.ends_with("first retained entry")));
         assert!(service_preview(&dir, Some(revision)).unwrap().1.is_none());
         let mut output = Vec::new();
-        stream_service(&dir, &mut output).unwrap();
+        assert!(stream_service(Ok(dir.clone()), &mut output).unwrap());
         let text = String::from_utf8(output).unwrap();
         assert!(text.len() > PREVIEW_BYTES);
         assert!(text.contains("first retained entry") && text.contains("latest entry"));
@@ -623,7 +755,7 @@ mod tests {
         let worker = thread::spawn(move || write_gui_logs(receiver, &error, &omitted, Ok(destination)));
         log.record("app only".into(), false);
         log.record("headset entry".into(), true);
-        let files = log.files().unwrap();
+        let files = log.files(Instant::now() + LOG_WAIT).unwrap();
         assert!(!files.omitted);
         let mut program = Vec::new();
         files.program.unwrap().stream(&mut program).unwrap();
@@ -632,8 +764,57 @@ mod tests {
         let mut headset = Vec::new();
         files.headset.unwrap().stream(&mut headset).unwrap();
         assert_eq!(headset, b"headset entry\n");
-        log.finish(worker);
+        log.finish(worker).unwrap();
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn log_writer_waits_are_bounded_with_a_full_queue_or_no_reply() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let log = GuiLog { sender, error: Arc::default(), omitted: Arc::default() };
+        let short = Duration::from_millis(30);
+        // The request reaches the queue, but the writer is stalled.
+        assert_eq!(log.files(Instant::now() + short).err(), Some(log_wait_error(RecvTimeoutError::Timeout)));
+        // The first request still fills the queue.
+        assert_eq!(log.files(Instant::now() + short).err(), Some(log_wait_error(RecvTimeoutError::Timeout)));
+        assert!(matches!(receiver.try_recv(), Ok(WriteRequest::Flush(_))));
+
+        let (release, blocked) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            assert!(matches!(receiver.recv().unwrap(), WriteRequest::Stop));
+            let _ = blocked.recv();
+        });
+        let result = log.finish_before(worker, Instant::now() + short);
+        let _ = release.send(());
+        assert_eq!(result.unwrap_err(), log_wait_error(RecvTimeoutError::Timeout));
+    }
+
+    #[test]
+    fn service_export_skips_locked_files_and_keeps_readable_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = OpenOptions::new().write(true).create_new(true).share_mode(0)
+            .open(dir.path().join("auto-1.log")).unwrap();
+        fs::write(dir.path().join("auto-2.log"), b"readable service entry\n").unwrap();
+        let export = dir.path().join("export.txt");
+        let complete = write_export(&export, |output| {
+            writeln!(output, "program entry").unwrap();
+            stream_service(Ok(dir.path().to_owned()), output)
+        }).unwrap();
+        let result = fs::read_to_string(&export).unwrap();
+        assert!(!complete);
+        assert!(result.contains("program entry") && result.contains("readable service entry"));
+        assert!(result.contains("auto-1.log: "));
+        drop(blocked);
+    }
+
+    #[test]
+    fn service_export_records_an_invalid_directory_in_the_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let invalid = dir.path().join("not-a-directory");
+        fs::write(&invalid, b"").unwrap();
+        let mut output = Vec::new();
+        assert!(!stream_service(Ok(invalid), &mut output).unwrap());
+        assert!(String::from_utf8(output).unwrap().contains("not-a-directory"));
     }
 
     #[test]
@@ -641,7 +822,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("export.txt");
         fs::write(&path, b"previous").unwrap();
-        let fail = write_export(&path, |output| {
+        let fail: Result<()> = write_export(&path, |output| {
             output.write_all(b"incomplete").unwrap();
             Err("source log disappeared".into())
         });

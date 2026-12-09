@@ -11,7 +11,7 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, ERROR_BROKEN_PIPE, ERROR_NO_DATA, HANDLE, HANDLE_FLAG_INHERIT,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_NO_DATA, HANDLE, HANDLE_FLAG_INHERIT,
         SetHandleInformation, WAIT_FAILED, WAIT_OBJECT_0,
     },
     Security::SECURITY_ATTRIBUTES,
@@ -75,14 +75,14 @@ struct Attributes {
 }
 
 impl Attributes {
-    fn new() -> io::Result<Self> {
+    fn new(count: u32) -> io::Result<Self> {
         let mut size = 0;
         unsafe {
-            InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut size);
+            InitializeProcThreadAttributeList(null_mut(), count, 0, &mut size);
         }
         let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
         let ptr = storage.as_mut_ptr().cast();
-        check(unsafe { InitializeProcThreadAttributeList(ptr, 2, 0, &mut size) })?;
+        check(unsafe { InitializeProcThreadAttributeList(ptr, count, 0, &mut size) })?;
         Ok(Self {
             _storage: storage,
             ptr,
@@ -158,7 +158,7 @@ fn environment(overrides: &[(&str, String)]) -> Vec<u16> {
 }
 
 pub(crate) struct Process {
-    job: Handle,
+    job: Option<Handle>,
     process: Handle,
     input: Option<File>,
     stdout: Handle,
@@ -178,37 +178,21 @@ impl Process {
         env: &[(&str, String)],
         input: bool,
     ) -> io::Result<Self> {
-        let job = Handle(unsafe { CreateJobObjectW(null(), null()) });
-        if job.0.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        check(unsafe {
-            SetInformationJobObject(
-                job.0,
-                JobObjectExtendedLimitInformation,
-                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                size_of_val(&limits) as u32,
-            )
-        })?;
+        let job = if host_job_has_ui_limits() { None } else { Some(kill_on_close_job()?) };
+        Self::spawn_with_job(path, args, env, input, job)
+    }
 
+    fn spawn_with_job(
+        path: &Path,
+        args: &[&str],
+        env: &[(&str, String)],
+        input: bool,
+        job: Option<Handle>,
+    ) -> io::Result<Self> {
         let (stdin, child_in) = pipe(true)?;
         let (stdout, child_out) = pipe(false)?;
         let (stderr, child_err) = pipe(false)?;
-        let jobs = [job.0];
         let handles = [child_in.0, child_out.0, child_err.0];
-        let attributes = Attributes::new()?;
-        attributes.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
-        attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?;
-        let mut startup = STARTUPINFOEXW::default();
-        startup.StartupInfo.cb = size_of_val(&startup) as u32;
-        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        startup.StartupInfo.hStdInput = child_in.0;
-        startup.StartupInfo.hStdOutput = child_out.0;
-        startup.StartupInfo.hStdError = child_err.0;
-        startup.lpAttributeList = attributes.ptr;
-
         let app: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         let mut command = Vec::new();
         quote(&mut command, path)?;
@@ -218,30 +202,66 @@ impl Process {
         }
         command.push(0);
         let env = (!env.is_empty()).then(|| environment(env));
-        let mut process = PROCESS_INFORMATION::default();
-        check(unsafe {
-            CreateProcessW(
-                app.as_ptr(),
-                command.as_mut_ptr(),
-                null(),
-                null(),
-                1,
-                EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
-                env.as_ref()
-                    .map_or(null(), |block| block.as_ptr().cast::<c_void>()),
-                null(),
-                &startup.StartupInfo,
-                &mut process,
-            )
-        })?;
-        drop(Handle(process.hThread));
-        Ok(Self {
-            job,
+        let create = |job: Option<&Handle>| {
+            let jobs = [job.map_or(null_mut(), |job| job.0)];
+            let attributes = Attributes::new(1 + u32::from(job.is_some()))?;
+            attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?;
+            if job.is_some() {
+                attributes.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
+            }
+            let mut startup = STARTUPINFOEXW::default();
+            startup.StartupInfo.cb = size_of_val(&startup) as u32;
+            startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            startup.StartupInfo.hStdInput = child_in.0;
+            startup.StartupInfo.hStdOutput = child_out.0;
+            startup.StartupInfo.hStdError = child_err.0;
+            startup.lpAttributeList = attributes.ptr;
+            let mut process = PROCESS_INFORMATION::default();
+            let mut command = command.clone(); // CreateProcessW can modify its input.
+            check(unsafe {
+                CreateProcessW(
+                    app.as_ptr(),
+                    command.as_mut_ptr(),
+                    null(),
+                    null(),
+                    1,
+                    EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
+                    env.as_ref().map_or(null(), |block| block.as_ptr().cast::<c_void>()),
+                    null(),
+                    &startup.StartupInfo,
+                    &mut process,
+                )
+            })?;
+            Ok::<_, io::Error>(process)
+        };
+        let (process, private_job) = match create(job.as_ref()) {
+            Ok(process) => (process, job),
+            Err(error)
+                if job.is_some()
+                    && error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+                    && in_job(unsafe { GetCurrentProcess() })? =>
+            {
+                // A host Job can forbid nesting. Inherit it without requesting breakaway.
+                (create(None)?, None)
+            }
+            Err(error) => return Err(error),
+        };
+        let primary = Handle(process.hThread);
+        let process = Self {
+            job: private_job,
             process: Handle(process.hProcess),
             input: input.then(|| stdin.into_file()),
             stdout,
             stderr,
-        })
+        };
+        // A host with silent breakaway must not leave this helper outside a Job.
+        if process.job.is_none() && !in_job(process.process.0)? {
+            return Err(io::Error::new(ErrorKind::PermissionDenied, "子进程未继承宿主 Job"));
+        }
+        if unsafe { ResumeThread(primary.0) } == u32::MAX {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(process)
     }
 
     pub(crate) fn capture(self, deadline: Instant, limits: (usize, usize)) -> io::Result<Output> {
@@ -276,9 +296,7 @@ impl Process {
                         check(unsafe { GetExitCodeProcess(self.process.0, &mut status) })?;
                         code = Some(status);
                         // A descendant can inherit the writers even after the direct child exits.
-                        if self.active()? != 0 {
-                            check(unsafe { TerminateJobObject(self.job.0, 1) })?;
-                        }
+                        self.terminate_job()?;
                     }
                     _ => {}
                 }
@@ -320,10 +338,11 @@ impl Process {
     }
 
     fn active(&self) -> io::Result<u32> {
+        let Some(job) = &self.job else { return Ok(0) };
         let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
         check(unsafe {
             QueryInformationJobObject(
-                self.job.0,
+                job.0,
                 JobObjectBasicAccountingInformation,
                 (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
                 size_of_val(&info) as u32,
@@ -333,9 +352,22 @@ impl Process {
         Ok(info.ActiveProcesses)
     }
 
+    fn terminate_job(&self) -> io::Result<()> {
+        if let Some(job) = &self.job
+            && self.active()? != 0
+        {
+            check(unsafe { TerminateJobObject(job.0, 1) })?;
+        }
+        Ok(())
+    }
+
     fn terminate(&self, deadline: Instant) -> io::Result<()> {
-        if self.active()? != 0 {
-            check(unsafe { TerminateJobObject(self.job.0, 1) })?;
+        self.terminate_job()?;
+        if self.job.is_none() && unsafe { WaitForSingleObject(self.process.0, 0) } != WAIT_OBJECT_0 {
+            let result = check(unsafe { TerminateProcess(self.process.0, 1) });
+            if unsafe { WaitForSingleObject(self.process.0, 0) } != WAIT_OBJECT_0 {
+                result?;
+            }
         }
         loop {
             let root_exited = match unsafe { WaitForSingleObject(self.process.0, 0) } {
@@ -356,6 +388,53 @@ impl Process {
             thread::sleep(POLL.min(remaining));
         }
     }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        if self.job.is_none() && unsafe { WaitForSingleObject(self.process.0, 0) } != WAIT_OBJECT_0 {
+            unsafe { TerminateProcess(self.process.0, 1) };
+        }
+    }
+}
+
+fn in_job(process: HANDLE) -> io::Result<bool> {
+    let mut member = 0;
+    check(unsafe { IsProcessInJob(process, null_mut(), &mut member) })?;
+    Ok(member != 0)
+}
+
+fn host_job_has_ui_limits() -> bool {
+    let mut limits = JOBOBJECT_BASIC_UI_RESTRICTIONS::default();
+    let queried = unsafe {
+        QueryInformationJobObject(
+            null_mut(),
+            JobObjectBasicUIRestrictions,
+            (&raw mut limits).cast(),
+            size_of_val(&limits) as u32,
+            null_mut(),
+        )
+    };
+    queried != 0 && limits.UIRestrictionsClass != 0
+}
+
+fn kill_on_close_job() -> io::Result<Handle> {
+    let raw = unsafe { CreateJobObjectW(null(), null()) };
+    if raw.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let job = Handle(raw);
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    check(unsafe {
+        SetInformationJobObject(
+            job.0,
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            size_of_val(&limits) as u32,
+        )
+    })?;
+    Ok(job)
 }
 
 fn read_chunk(pipe: &Handle, output: &mut Vec<u8>, limit: usize) -> io::Result<u32> {
@@ -426,6 +505,40 @@ pub(crate) fn powershell(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn helper_runs_inside_a_host_job_with_ui_limits() {
+        const MARKER: &str = "STEAM_FRAME_RESTRICTED_JOB_TEST";
+        const TEST: &str = "windows_process::tests::helper_runs_inside_a_host_job_with_ui_limits";
+        if std::env::var_os(MARKER).is_some() {
+            assert!(in_job(unsafe { GetCurrentProcess() }).unwrap());
+            assert!(host_job_has_ui_limits());
+            let output = powershell("[Console]::Write('ran inside the job')", &[],
+                Instant::now() + Duration::from_secs(10), (1024, 1024)).unwrap();
+            assert_eq!(output.code, 0);
+            assert_eq!(output.stdout, b"ran inside the job");
+            return;
+        }
+        if in_job(unsafe { GetCurrentProcess() }).unwrap() {
+            // Windows forbids adding UI limits to a nested test Job.
+            return;
+        }
+        let host_job = kill_on_close_job().unwrap();
+        let limits = JOBOBJECT_BASIC_UI_RESTRICTIONS { UIRestrictionsClass: JOB_OBJECT_UILIMIT_HANDLES };
+        check(unsafe {
+            SetInformationJobObject(host_job.0, JobObjectBasicUIRestrictions,
+                (&raw const limits).cast(), size_of_val(&limits) as u32)
+        }).unwrap();
+        let output = Process::spawn_with_job(
+            &std::env::current_exe().unwrap(),
+            &["--exact", TEST, "--nocapture"],
+            &[(MARKER, "1".into())],
+            false,
+            Some(host_job),
+        ).unwrap().capture(Instant::now() + Duration::from_secs(15), (4096, 4096)).unwrap();
+        assert_eq!(output.code, 0, "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
 
     #[test]
     fn capture_drains_both_streams_after_retention_limit() {

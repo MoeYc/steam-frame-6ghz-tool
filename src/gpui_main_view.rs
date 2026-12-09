@@ -19,7 +19,7 @@ pub(crate) struct Dashboard {
 }
 
 #[derive(Clone, Copy)]
-enum MainModal { SetUs, EnableAuto, DisableAuto, CleanupAuto, UpdateService, UpdateApp, DisablePower }
+enum MainModal { SetUs, EnableAuto, DisableAuto, CleanupAuto, UpdateService, UpdateApp, DisablePower, ExitDuringExport }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page { Local, Headset, Settings }
 
@@ -62,7 +62,6 @@ impl Dashboard {
     }
     fn operations_pending(&self, cx: &Context<Self>) -> bool {
         self.data.receiver.is_some()
-            || self.data.export_receiver.is_some()
             || self.data.settings.busy()
             || self.data.settings.multilink_busy()
             || self.frame.as_ref().is_some_and(|frame| frame.read(cx).operation_pending())
@@ -71,6 +70,13 @@ impl Dashboard {
     fn can_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.operations_pending(cx) {
             self.close_blocked = true;
+            cx.notify();
+            return false;
+        }
+        let exporting = self.data.export_receiver.is_some()
+            || self.frame.as_ref().is_some_and(|frame| frame.read(cx).export_pending());
+        if exporting {
+            self.modal = Some(MainModal::ExitDuringExport);
             cx.notify();
             return false;
         }
@@ -89,7 +95,7 @@ impl Dashboard {
                 | MainModal::CleanupAuto | MainModal::UpdateService)
     }
 
-    fn confirm(&mut self, cx: &mut Context<Self>) {
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(modal) = self.modal else { return };
         if self.confirmation_blocked(modal) {
             cx.notify();
@@ -112,6 +118,14 @@ impl Dashboard {
             MainModal::DisablePower => {
                 let target = self.data.settings.target.take();
                 self.data.settings.start(crate::settings::Action::DisablePower, target, self.data.demo);
+            }
+            MainModal::ExitDuringExport => {
+                if self.operations_pending(cx) {
+                    self.close_blocked = true;
+                } else {
+                    self.clear_headset_secrets(window, cx);
+                    window.remove_window();
+                }
             }
         }
         cx.notify();
@@ -303,7 +317,8 @@ impl Dashboard {
                 crate::gpui_log::text("activity-text", log_rows)))
     }
     fn modal_view(&self, cx: &mut Context<Self>) -> Option<Div> {
-        if let Some(notice) = &self.data.settings.notice {
+        let exiting = matches!(self.modal, Some(MainModal::ExitDuringExport));
+        if !exiting && let Some(notice) = &self.data.settings.notice {
             let (message, failed) = match notice { Ok(message) => (message, false), Err(message) => (message, true) };
             return Some(div().absolute().inset_0().occlude().bg(rgba(0x1f3445b0)).flex().items_center().justify_center()
                 .child(Self::card().w(px(500.)).gap_4()
@@ -315,6 +330,7 @@ impl Dashboard {
         let modal = self.modal?;
         let blocked = self.confirmation_blocked(modal);
         let (title, detail) = match modal {
+            MainModal::ExitDuringExport => (t("日志正在导出", "Log export in progress"), t("退出可能中断日志导出。", "Quitting may interrupt the log export.")),
             MainModal::SetUs => (t("设置 US？", "Set this adapter to US?"), t("只向当前适配器提交一次设置，然后复查状态。", "Send the setting once, then check the adapter again.")),
             MainModal::EnableAuto => (t("开启自动应用？", "Turn on automatic restore?"), t("安装 Windows 服务；需要管理员权限。", "This installs a Windows service and requires administrator access.")),
             MainModal::DisableAuto => (t("关闭自动应用？", "Turn off automatic restore?"), t("卸载服务，保留日志。", "The service will be removed; logs will be kept.")),
@@ -338,8 +354,8 @@ impl Dashboard {
                 .child(div().flex().gap_2().justify_end()
                     .child(Button::new("cancel-confirm").label(t("取消", "Cancel"))
                         .on_click(cx.listener(|this, _, _, cx| { this.modal = None; this.data.settings.target = None; cx.notify(); })))
-                    .child(Button::new("accept-confirm").label(t("确认", "Confirm")).primary().disabled(blocked)
-                        .on_click(cx.listener(|this, _, _, cx| this.confirm(cx)))))))
+                    .child(Button::new("accept-confirm").label(if exiting { t("仍然退出", "Quit anyway") } else { t("确认", "Confirm") }).primary().disabled(blocked)
+                        .on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx)))))))
     }
 }
 
@@ -553,8 +569,14 @@ pub(crate) fn open(demo: bool) {
             cx.new(|cx| Root::new(view, window, cx))
         }).expect("could not open GPUI window");
     });
-    if let Some((log, worker)) = worker {
-        log.finish(worker);
+    if let Some((log, worker)) = worker
+        && let Err(error) = log.finish(worker)
+    {
+        rfd::MessageDialog::new()
+            .set_title(t("退出时日志可能未保存完整", "Logs may be incomplete"))
+            .set_description(error)
+            .set_level(rfd::MessageLevel::Warning)
+            .show();
     }
 }
 
@@ -700,7 +722,7 @@ mod interaction_tests {
             window.render_frame(cx);
             assert!(window.find("confirm-wait").visible());
         }).unwrap();
-        handle.update(cx, |view, _, cx| {
+        handle.update(cx, |view, window, cx| {
             for modal in [
                 MainModal::DisableAuto,
                 MainModal::CleanupAuto,
@@ -708,7 +730,7 @@ mod interaction_tests {
                 MainModal::EnableAuto,
             ] {
                 view.modal = Some(modal);
-                view.confirm(cx);
+                view.confirm(window, cx);
                 assert!(view.modal.is_some());
                 assert!(view.data.refreshing);
             }
@@ -776,6 +798,26 @@ mod interaction_tests {
             assert!(view.data.auto_state.is_some_and(|state| state.installed));
             assert!(view.can_close(window, cx));
         }).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn titlebar_can_close_while_log_export_is_pending(cx: &mut TestAppContext) {
+        let _lock = UI_TEST_LOCK.lock().unwrap();
+        cx.update(gpui_kit::init);
+        let (export, rx) = mpsc::channel();
+        let handle = cx.open_window(size(px(720.), px(840.)), |_, _| {
+            let mut data = App::empty(true);
+            data.export_receiver = Some(rx);
+            Dashboard { data, modal: None, page: Page::Local, frame: None, adapter_menu: false, close_blocked: false, log_scroll: ScrollHandle::new() }
+        });
+        handle.update(cx, |view, window, cx| {
+            assert!(!view.can_close(window, cx));
+            assert!(matches!(view.modal, Some(MainModal::ExitDuringExport)));
+            assert!(!view.close_blocked);
+            view.confirm(window, cx);
+        }).unwrap();
+        assert!(cx.windows().is_empty());
+        drop(export);
     }
 
     #[gpui_kit::test]
