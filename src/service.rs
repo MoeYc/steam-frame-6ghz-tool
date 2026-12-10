@@ -38,15 +38,18 @@ use windows_sys::{
         System::{
             Com::CoTaskMemFree,
             EventLog::{DeregisterEventSource, EVENTLOG_ERROR_TYPE, RegisterEventSourceW, ReportEventW},
-            Services::*, SystemServices::ACCESS_ALLOWED_ACE_TYPE,
+            Services::*, SystemInformation::GetTickCount64, SystemServices::ACCESS_ALLOWED_ACE_TYPE,
             Threading::{CreateMutexW, ReleaseMutex},
         },
         UI::Shell::{FOLDERID_ProgramData, FOLDERID_ProgramFiles, SHGetKnownFolderPath},
     },
-    core::w,
+    core::{PCWSTR, PWSTR, w},
 };
 
 const NAME: windows_sys::core::PCWSTR = w!("SteamFrame6GHzAutoApply");
+const START_AFTER_INSTALL: PCWSTR = w!("steam-frame-start-after-install");
+const START_AFTER_UPDATE: PCWSTR = w!("steam-frame-start-after-update");
+const START_UPDATE_RETRY: PCWSTR = w!("steam-frame-start-update-retry");
 // The extra NUL terminates the dependency list passed to CreateServiceW.
 const WLAN_SERVICE: windows_sys::core::PCWSTR = w!("WlanSvc\0");
 const STARTUP_FAILURE: u32 = 1;
@@ -501,8 +504,9 @@ fn ensure_service_idle(service: &Sc, dir: &Path, data: &Path) -> Result<()> {
     Ok(())
 }
 
-fn start_service(service: &Sc, context: &str) -> Result<()> {
-    if unsafe { StartServiceW(service.0, 0, null()) } != 0 {
+fn start_service(service: &Sc, source: PCWSTR, context: &str) -> Result<()> {
+    let args = [NAME, source];
+    if unsafe { StartServiceW(service.0, args.len() as u32, args.as_ptr()) } != 0 {
         return Ok(());
     }
     let error = io::Error::last_os_error();
@@ -575,11 +579,12 @@ pub fn update() -> Result<String> {
     }
     // Keep the existing SCM registration and its trigger. Apply to connected devices too.
     if enabled {
-        start_service(&service, if replace_copy {
-            "服务副本已更新，但本次启动失败，可重试启动"
+        let (source, context) = if replace_copy {
+            (START_AFTER_UPDATE, "服务副本已更新，但本次启动失败，可重试启动")
         } else {
-            "重试启动服务失败"
-        })?;
+            (START_UPDATE_RETRY, "重试启动服务失败")
+        };
+        start_service(&service, source, context)?;
     }
     Ok(if replace_copy {
         "自动应用服务副本已更新，原有配置和日志已保留。"
@@ -969,7 +974,7 @@ fn install_locked() -> Result<String> {
             "启用触发服务",
         )?;
         // Apply to an already-connected device too; a trigger may have raced this call.
-        start_service(&service, "服务已安装，但首次启动失败；可关闭并卸载后重试")?;
+        start_service(&service, START_AFTER_INSTALL, "服务已安装，但首次启动失败；可关闭并卸载后重试")?;
         let mut message = format!(
             "自动应用服务已安装，已请求启动。日志：{}",
             data.display()
@@ -1450,11 +1455,58 @@ fn report_status(handle: SERVICE_STATUS_HANDLE, state: u32, exit: u32, service_e
     check(unsafe { SetServiceStatus(handle, &status) }, "报告服务状态")
 }
 
-fn initialize_run(state_dir: PathBuf, log_dir: &Path, report_ready: impl FnOnce() -> Result<()>) -> Result<Run> {
+/// Both pointers must refer to NUL-terminated strings.
+unsafe fn matches_service_arg(argument: PCWSTR, expected: PCWSTR) -> bool {
+    let mut index = 0;
+    loop {
+        let (actual, expected) = unsafe { (*argument.add(index), *expected.add(index)) };
+        if actual != expected {
+            return false;
+        }
+        if actual == 0 {
+            return true;
+        }
+        index += 1;
+    }
+}
+
+/// `argv` must be the SCM's argument array of `argc` NUL-terminated strings.
+unsafe fn service_start_source(argc: u32, argv: *const PWSTR) -> &'static str {
+    const UNKNOWN: &str = "未标记的启动请求";
+    if argc < 2 || argv.is_null() {
+        return UNKNOWN;
+    }
+    let mut argument = unsafe { *argv.add(1) };
+    // StartServiceW documents passing the service name in its input vector.
+    // Also accept a vector where the dispatcher prepends the name again.
+    if argc >= 3 && !argument.is_null() && unsafe { matches_service_arg(argument, NAME) } {
+        argument = unsafe { *argv.add(2) };
+    }
+    if argument.is_null() {
+        return UNKNOWN;
+    }
+    [
+        (SERVICE_TRIGGER_STARTED_ARGUMENT, "Windows 设备接口到达触发"),
+        (START_AFTER_INSTALL, "安装后由程序主动启动"),
+        (START_AFTER_UPDATE, "更新后由程序主动启动"),
+        (START_UPDATE_RETRY, "程序重试更新后的启动"),
+    ]
+    .into_iter()
+    .find_map(|(expected, source)| {
+        unsafe { matches_service_arg(argument, expected) }.then_some(source)
+    })
+    .unwrap_or(UNKNOWN)
+}
+
+fn initialize_run(
+    state_dir: PathBuf, log_dir: &Path, source: &str, report_ready: impl FnOnce() -> Result<()>,
+) -> Result<Run> {
     let logs = logs::Session::new(log_dir)
         .map_err(|error| format!("创建服务日志（{}）失败：{error}", log_dir.display()))?;
     let run = Run { state_dir, logs };
-    log(&run, "设备触发服务启动")
+    // The device trigger is the same during boot enumeration and later device arrivals.
+    let uptime = unsafe { GetTickCount64() } / 1000;
+    log(&run, &format!("自动应用服务启动 · 来源 {source} · 系统已运行 {uptime} 秒"))
         .map_err(|error| format!("写入服务启动日志（{}）失败：{error}", log_dir.display()))?;
     report_ready()?;
     // StartServiceW only acknowledges the request. Leave the marker intact
@@ -1525,10 +1577,11 @@ fn run_service(dir: &Run) -> Result<()> {
     }
 }
 
-unsafe extern "system" fn service_main(_: u32, _: *mut windows_sys::core::PWSTR) {
+unsafe extern "system" fn service_main(argc: u32, argv: *mut PWSTR) {
+    let source = unsafe { service_start_source(argc, argv) };
     let handle = unsafe { RegisterServiceCtrlHandlerExW(NAME, Some(handler), null()) };
     if handle.is_null() {
-        report_startup_failure(&win_error("注册服务控制处理程序"));
+        report_startup_failure(&format!("来源 {source} · {}", win_error("注册服务控制处理程序")));
         return;
     }
     STATUS_HANDLE.store(handle, Ordering::Release);
@@ -1541,7 +1594,7 @@ unsafe extern "system" fn service_main(_: u32, _: *mut windows_sys::core::PWSTR)
         if check_install_file(&installed.join(PAUSED))? {
             return Err("旧版服务处于暂停状态，请复查后卸载并重新开启".into());
         }
-        let run = initialize_run(data.clone(), &data, || {
+        let run = initialize_run(data.clone(), &data, source, || {
             report_status(handle, SERVICE_RUNNING, NO_ERROR, 0)
         })?;
         // Old pending state survives a failed update until the new copy is ready.
@@ -1556,7 +1609,7 @@ unsafe extern "system" fn service_main(_: u32, _: *mut windows_sys::core::PWSTR)
         Err(error) => (ERROR_SERVICE_SPECIFIC_ERROR, Some(error)),
     };
     let service_exit = if let Some(error) = startup_error {
-        report_startup_failure(&error);
+        report_startup_failure(&format!("来源 {source} · {error}"));
         STARTUP_FAILURE
     } else {
         0
@@ -1598,6 +1651,28 @@ pub fn dispatch() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_start_source_classifies_only_known_arguments() {
+        for (argument, source) in [
+            (SERVICE_TRIGGER_STARTED_ARGUMENT, "Windows 设备接口到达触发"),
+            (START_AFTER_INSTALL, "安装后由程序主动启动"),
+            (START_AFTER_UPDATE, "更新后由程序主动启动"),
+            (START_UPDATE_RETRY, "程序重试更新后的启动"),
+            (w!("TriggerStartedExtra"), "未标记的启动请求"),
+            (w!("TriggerStarte"), "未标记的启动请求"),
+            (w!(""), "未标记的启动请求"),
+        ] {
+            let args = [NAME.cast_mut(), argument.cast_mut()];
+            assert_eq!(unsafe { service_start_source(2, args.as_ptr()) }, source);
+        }
+        let args = [NAME.cast_mut(), NAME.cast_mut(), START_AFTER_INSTALL.cast_mut()];
+        assert_eq!(unsafe { service_start_source(3, args.as_ptr()) }, "安装后由程序主动启动");
+
+        let args = [NAME.cast_mut()];
+        assert_eq!(unsafe { service_start_source(1, args.as_ptr()) }, "未标记的启动请求");
+    }
+
     #[test]
     fn pending_start_survives_failed_initialization_until_service_is_ready() {
         let dir = tempfile::tempdir().unwrap();
@@ -1606,7 +1681,7 @@ mod tests {
 
         let bad_log_dir = dir.path().join("not-a-directory");
         fs::write(&bad_log_dir, []).unwrap();
-        let error = initialize_run(dir.path().into(), &bad_log_dir, || {
+        let error = initialize_run(dir.path().into(), &bad_log_dir, "安装后由程序主动启动", || {
             panic!("failed log initialization reported the service ready");
         }).err().unwrap();
         assert!(error.contains("创建服务日志"));
@@ -1614,14 +1689,15 @@ mod tests {
         assert!(marker.exists());
 
         let log_dir = dir.path().join("logs");
-        assert!(initialize_run(dir.path().into(), &log_dir, || Err("SCM failure".into())).is_err());
+        assert!(initialize_run(dir.path().into(), &log_dir, "安装后由程序主动启动", || Err("SCM failure".into())).is_err());
         assert!(marker.exists());
 
-        let run = initialize_run(dir.path().into(), &log_dir, || {
+        let run = initialize_run(dir.path().into(), &log_dir, "安装后由程序主动启动", || {
             assert!(marker.exists());
             Ok(())
         }).unwrap();
         assert!(!marker.exists());
+        assert!(logs::read(&run.logs.dir).unwrap().contains("来源 安装后由程序主动启动 · 系统已运行"));
         drop(run);
     }
 
@@ -1637,7 +1713,8 @@ mod tests {
             .open(&marker)
             .unwrap();
 
-        let run = initialize_run(dir.path().into(), &dir.path().join("logs"), || Ok(())).unwrap();
+        let run = initialize_run(dir.path().into(), &dir.path().join("logs"), "程序重试更新后的启动", || Ok(()))
+            .unwrap();
         assert!(marker.exists(), "the updater still holds the marker open");
         assert!(logs::read(&run.logs.dir).unwrap().contains("暂未清除待启动状态"));
 
