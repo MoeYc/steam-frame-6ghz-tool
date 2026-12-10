@@ -1,8 +1,6 @@
-<p align="center"><img src="assets/icon.png" alt="Steam Frame 6GHz 防御龙版图标" width="128"></p>
+<h1><img src="assets/icon.png" alt="Steam Frame 6GHz 防御龙版图标" width="120" align="absmiddle"> Steam Frame 6GHz 防御龙版</h1>
 
-<h1 align="center">Steam Frame 6GHz 防御龙版</h1>
-
-## 免责说明
+## 免责声明
 
  - 本软件仅供学习、研究和在合乎情理的情况中作为学习工具使用。
  - 本软件会对设备或系统进行修改，部分操作可能在程序退出或设备重启后继续生效，请自行承担后果。
