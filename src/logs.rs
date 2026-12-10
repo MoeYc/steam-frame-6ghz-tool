@@ -11,6 +11,7 @@ use std::{
         io::AsRawHandle,
     },
     path::{Component, Path, PathBuf, Prefix},
+    process::Command,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -140,19 +141,14 @@ impl GuiDirectories {
 }
 
 pub fn open_directory(dir: &Path) -> Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::{core::w, Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL}};
-
-    let _directories = lock_directories(dir)?;
-    let path: Vec<_> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
-    let result = unsafe {
-        ShellExecuteW(std::ptr::null_mut(), w!("open"), path.as_ptr(), std::ptr::null(),
-            std::ptr::null(), SW_SHOWNORMAL)
-    };
-    if result as isize <= 32 {
-        return Err(format!("无法在资源管理器中打开日志目录（Windows Shell 错误 {}）", result as isize));
+    drop(lock_directories(dir)?);
+    let explorer = backend::windows_dir().join("explorer.exe");
+    if !explorer.is_absolute() {
+        return Err("无法确定 Windows 资源管理器的位置。".into());
     }
-    Ok(())
+    Command::new(explorer).arg(dir).spawn().map(|_| ()).map_err(|error| {
+        format!("无法在资源管理器中打开日志目录 {}：{error}", dir.display())
+    })
 }
 
 pub fn from_service_config(dir: PathBuf) -> Result<PathBuf> {
@@ -530,6 +526,18 @@ pub fn stream_service(dir: Result<PathBuf>, output: &mut impl Write) -> Result<b
         Ok(dir) => stream_files(&dir, "auto", true, output),
         Err(error) => note_missing_service_log(output, &error),
     }
+}
+
+pub fn write_service_log_copy(destination: &Path, sources: Vec<PathBuf>) -> Result<()> {
+    let _directories = lock_directories(destination)?;
+    write_export(&destination.join("windows-service.log"), |output| {
+        writeln!(output, "\u{feff}Windows 自启服务日志（UTC）").map_err(|error| error.to_string())?;
+        for source in sources {
+            writeln!(output, "\n日志目录：{}", source.display()).map_err(|error| error.to_string())?;
+            stream_service(Ok(source), output)?;
+        }
+        Ok(())
+    })
 }
 
 pub fn scan_history(dir: &Path, family: &str, mut visit: impl FnMut(&str)) -> Result<Vec<String>> {
@@ -989,6 +997,23 @@ mod tests {
         assert!(text.contains("first retained entry") && text.contains("latest entry"));
         drop(session);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn service_log_copy_includes_legacy_and_current_service_logs_only() {
+        let archive = tempfile::tempdir().unwrap();
+        let current = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        fs::write(archive.path().join("auto-apply.previous.log"), "archived service entry").unwrap();
+        fs::write(current.path().join("auto-1.log"), "current service entry").unwrap();
+        fs::write(current.path().join("program-1.log"), "unrelated program entry").unwrap();
+        let sources = vec![archive.path().to_owned(), current.path().to_owned()];
+        write_service_log_copy(destination.path(), sources).unwrap();
+
+        let report = fs::read_to_string(destination.path().join("windows-service.log")).unwrap();
+        assert!(report.contains("archived service entry"));
+        assert!(report.contains("current service entry"));
+        assert!(!report.contains("unrelated program entry"));
     }
 
     #[test]

@@ -27,8 +27,10 @@ impl Dashboard {
         }
         if matches!(self.page, Page::Headset | Page::Diagnostics) {
             self.page = Page::Diagnostics;
-            diagnostics.source = DiagnosticSource::Watcher;
-            self.data.diagnosis_scroll.set_offset(point(px(0.), px(0.)));
+            if diagnostics.source != DiagnosticSource::Watcher {
+                diagnostics.source = DiagnosticSource::Watcher;
+                self.data.diagnosis_scroll.scroll_to_bottom();
+            }
         }
         true
     }
@@ -100,9 +102,11 @@ impl Dashboard {
             let button = Button::new(("diagnostic-source", item as usize)).label(item.label()).small();
             sources = sources.child(if item == source { button.primary() } else { button.ghost() }
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.data.diagnostics.source = item;
+                    if this.data.diagnostics.source != item {
+                        this.data.diagnostics.source = item;
+                        this.data.diagnosis_scroll.scroll_to_bottom();
+                    }
                     this.data.diagnostics.action_error = None;
-                    this.data.diagnosis_scroll.set_offset(point(px(0.), px(0.)));
                     cx.notify();
                 })));
         }
@@ -116,6 +120,7 @@ impl Dashboard {
         } else {
             format!("已读日志中识别到 {} 条错误、{} 条警告。", history.errors, history.warnings)
         };
+        let opening = state.opening_directory();
         let logs_panel = Self::card().min_h(px(280.)).flex_1()
             .child(div().flex().flex_wrap().items_center().justify_between().gap_2()
                 .child(div().flex().gap_2()
@@ -129,16 +134,13 @@ impl Dashboard {
                     .child(Button::new("diagnostics-export").label("导出程序和服务日志").small()
                         .disabled(self.data.export_receiver.is_some())
                         .on_click(cx.listener(|this, _, _, cx| { this.data.save(); cx.notify(); }))))
-                .when(source != DiagnosticSource::WindowsService, |row| row
-                    .child(Button::new("diagnostics-folder").label("在资源管理器中打开").small()
-                        .disabled(view.directory.is_none())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let diagnostics = &mut this.data.diagnostics;
-                            if let Some(dir) = &diagnostics.view().directory {
-                                diagnostics.action_error = logs::open_directory(dir).err();
-                            }
-                            cx.notify();
-                        })))))
+                .child(Button::new("diagnostics-folder")
+                    .label(if opening { "正在打开日志…" } else { "在资源管理器中打开" }).small()
+                    .disabled(view.directory.is_none() || opening)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.data.diagnostics.open_directory(None);
+                        cx.notify();
+                    }))))
             .child(Self::muted(summary))
             .child(Self::muted("按日志内容识别异常。预览最多显示最近 1,000 行、256 KiB。"))
             .children(history.notes.iter().map(|note| Self::muted(note.clone()).text_color(rgb(0x8a4b08))))
@@ -150,18 +152,20 @@ impl Dashboard {
                 }))
             .when_some(state.action_error.as_ref(), |panel, error| panel.child(Self::muted(error.clone()).text_color(rgb(ERROR))))
             .when_some(view.directory.as_ref(), |panel, dir| panel.child(Self::muted(dir.display().to_string()).truncate()))
-            .children(state.legacy_directories().iter().enumerate().map(|(index, dir)| {
-                let location = dir.clone();
-                Button::new(("diagnostic-legacy-folder", index)).small().ghost()
-                    .label(format!("打开旧日志目录：{}", dir.display()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.data.diagnostics.action_error = logs::open_directory(&location).err();
-                        cx.notify();
-                    }))
-            }))
+            .when(source != DiagnosticSource::WindowsService, |panel| panel
+                .children(state.legacy_directories().iter().enumerate().map(|(index, dir)| {
+                    let location = dir.clone();
+                    Button::new(("diagnostic-legacy-folder", index)).small().ghost()
+                        .label(format!("打开旧日志目录：{}", dir.display()))
+                        .disabled(opening)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.data.diagnostics.open_directory(Some(&location));
+                            cx.notify();
+                        }))
+                })))
             .child(crate::gpui_log::pane("diagnostics-log-scroll", scroll,
                 crate::gpui_log::text("diagnostics-log-text", lines.iter().map(|line| {
-                    (line.as_str(), state.issues_only && diagnostics::severity(line) == Level::Error)
+                    (line.as_str(), diagnostics::severity(line))
                 }))));
         div().size_full().p_4().flex().flex_col().gap_3().overflow_y_scrollbar().id("diagnostics-content")
             .child(Self::card().flex_shrink_0()
@@ -186,8 +190,10 @@ impl Dashboard {
     }
 
     fn set_diagnostic_filter(&mut self, issues_only: bool, cx: &mut Context<Self>) {
-        self.data.diagnostics.issues_only = issues_only;
-        self.data.diagnosis_scroll.set_offset(point(px(0.), px(0.)));
-        cx.notify();
+        if self.data.diagnostics.issues_only != issues_only {
+            self.data.diagnostics.issues_only = issues_only;
+            self.data.diagnosis_scroll.scroll_to_bottom();
+            cx.notify();
+        }
     }
 }

@@ -214,11 +214,21 @@ impl Dashboard {
                             }))))
                 .when_some(self.data.settings.multilink_error.as_ref(), |card, error| card.child(Self::muted(error.clone()).text_color(rgb(ERROR))))))
     }
+    fn set_log_filter(&mut self, filter: Filter, errors_only: bool, cx: &mut Context<Self>) {
+        if (self.data.filter, self.data.errors_only) != (filter, errors_only) {
+            self.data.filter = filter;
+            self.data.errors_only = errors_only;
+            self.data.logs_dirty = true;
+            self.log_scroll.scroll_to_bottom();
+            cx.notify();
+        }
+    }
+
     fn log_panel(&self, cx: &mut Context<Self>) -> Div {
         let log_rows = self.data.visible_rows.iter().map(|&index| {
             let row = &self.data.rows[index];
             let source = row.source.label();
-            (format!("{}  {}  {}", ui_log::local_time(&row.time), source, row.text), row.level == Level::Error)
+            (format!("{}  {}  {}", ui_log::local_time(&row.time), source, row.text), row.level)
         });
         let filter = |active| div().rounded_md().bg(rgb(if active { 0xffffff } else { 0xf0f4f7 }));
         Self::card().min_h(px(0.))
@@ -226,15 +236,15 @@ impl Dashboard {
             .child(div().flex().items_center().gap_3()
                 .child(div().rounded_md().bg(rgb(0xf0f4f7)).p_1().flex().gap_1()
                     .child(filter(self.data.filter == Filter::All).child(Button::new("all-logs").label("全部").ghost()
-                        .on_click(cx.listener(|this, _, _, cx| { this.data.filter = Filter::All; this.data.logs_dirty = true; cx.notify(); }))))
+                        .on_click(cx.listener(|this, _, _, cx| this.set_log_filter(Filter::All, this.data.errors_only, cx)))))
                     .child(filter(self.data.filter == Filter::Program).child(Button::new("app-logs").label("程序").ghost()
-                        .on_click(cx.listener(|this, _, _, cx| { this.data.filter = Filter::Program; this.data.logs_dirty = true; cx.notify(); }))))
+                        .on_click(cx.listener(|this, _, _, cx| this.set_log_filter(Filter::Program, this.data.errors_only, cx)))))
                     .child(filter(self.data.filter == Filter::Service).child(Button::new("service-logs").label("服务").ghost()
-                        .on_click(cx.listener(|this, _, _, cx| { this.data.filter = Filter::Service; this.data.logs_dirty = true; cx.notify(); })))))
+                        .on_click(cx.listener(|this, _, _, cx| this.set_log_filter(Filter::Service, this.data.errors_only, cx))))))
                 .child(div().flex_1())
                 .child(Checkbox::new("errors-only").label("仅错误").small().text_color(rgb(MUTED))
                     .checked(self.data.errors_only)
-                    .on_change(cx.listener(|this, checked, _, cx| { this.data.errors_only = *checked; this.data.logs_dirty = true; cx.notify(); })))
+                    .on_change(cx.listener(|this, checked, _, cx| this.set_log_filter(this.data.filter, *checked, cx))))
                 .child(Button::new("export-log").label("导出日志").ghost().small().text_color(rgb(MUTED))
                     .on_click(cx.listener(|this, _, _, cx| { this.data.save(); cx.notify(); }))))
             .child(crate::gpui_log::pane("log-scroll", &self.log_scroll,
@@ -283,7 +293,6 @@ impl Dashboard {
 
 impl Render for Dashboard {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.data.logs_dirty { self.log_scroll.scroll_to_bottom(); }
         self.data.rebuild_logs();
         let mut adapters = div().flex().flex_col().gap_1();
         for (index, adapter) in self.data.adapters.iter().enumerate() {
@@ -425,7 +434,7 @@ pub(crate) fn open(demo: bool, portable_logs: bool, title: &'static str) {
         Err(error) => (None, Some(error.to_string())),
     };
     let logger = worker.as_ref().map(|(log, _)| log.clone());
-    gpui_kit::application().run(move |cx| {
+    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Light, None, cx);
         let theme = Theme::global_mut(cx);

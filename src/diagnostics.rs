@@ -1,5 +1,5 @@
 use crate::{logs::{self, GuiLog, RecentLines}, service, ui_log::{self, Level}};
-use std::{io::Write, path::{Path, PathBuf}, sync::mpsc::{self, Receiver}, thread};
+use std::{io::Write, path::{Path, PathBuf}, sync::{Arc, mpsc::{self, Receiver}}, thread};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Source {
@@ -293,11 +293,71 @@ pub struct Diagnostics {
     pub watcher_error: Option<String>,
     local: LocalLogs,
     receiver: Option<Receiver<LocalLogs>>,
+    directory_open: Option<DirectoryOpen>,
+    service_log_folder: Option<Arc<tempfile::TempDir>>,
+}
+
+struct DirectoryOpen {
+    source: Source,
+    receiver: Receiver<Result<Option<Arc<tempfile::TempDir>>, String>>,
 }
 
 impl Diagnostics {
     pub fn refreshing(&self) -> bool {
         self.receiver.is_some()
+    }
+
+    pub fn opening_directory(&self) -> bool {
+        self.directory_open.is_some()
+    }
+
+    pub fn open_directory(&mut self, legacy: Option<&Path>) {
+        if self.opening_directory() { return; }
+        let Some(path) = legacy.or(self.view().directory.as_deref()).map(Path::to_path_buf) else { return; };
+        let source = self.source;
+        let service_paths = (source == Source::WindowsService).then(|| self.view().legacy_directories.clone());
+        let service_log_folder = self.service_log_folder.clone();
+        let (tx, receiver) = mpsc::channel();
+        self.action_error = None;
+        match thread::Builder::new().spawn(move || {
+            let open = || {
+                let Some(mut paths) = service_paths else {
+                    logs::open_directory(&path)?;
+                    return Ok(None);
+                };
+                paths.push(path);
+                let folder = match service_log_folder {
+                    Some(folder) => folder,
+                    None => Arc::new(tempfile::Builder::new().prefix("steam-frame-service-logs-").tempdir()
+                        .map_err(|error| format!("无法创建服务日志副本目录：{error}"))?),
+                };
+                logs::write_service_log_copy(folder.path(), paths)
+                    .map_err(|error| format!("无法写入服务日志副本：{error}"))?;
+                logs::open_directory(folder.path())?;
+                Ok(Some(folder))
+            };
+            let _ = tx.send(open());
+        }) {
+            Ok(_) => self.directory_open = Some(DirectoryOpen { source, receiver }),
+            Err(error) => self.action_error = Some(format!("无法启动打开日志目录的任务：{error}")),
+        }
+    }
+
+    fn poll_directory_open(&mut self) -> bool {
+        let Some(open) = &self.directory_open else { return false; };
+        let result = match open.receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => Err("打开日志目录的任务意外结束。".into()),
+        };
+        let source = open.source;
+        self.directory_open = None;
+        match result {
+            Ok(Some(folder)) => self.service_log_folder = Some(folder),
+            Err(error) if self.source == source => self.action_error = Some(error),
+            _ => {}
+        }
+        true
     }
 
     pub fn refresh(
@@ -331,12 +391,13 @@ impl Diagnostics {
     }
 
     pub fn poll(&mut self) -> bool {
+        let directory_changed = self.poll_directory_open();
         match self.receiver.as_ref().map(Receiver::try_recv) {
             Some(Ok(local)) => self.local = local,
             Some(Err(mpsc::TryRecvError::Disconnected)) => {
                 self.action_error = Some("诊断读取线程意外结束。".into());
             }
-            _ => return false,
+            _ => return directory_changed,
         }
         self.receiver = None;
         true

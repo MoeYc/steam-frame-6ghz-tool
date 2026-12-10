@@ -30,7 +30,6 @@ impl FrameView {
                 let export_finished = view.poll_exports();
                 let lines = view.workflow.take_log();
                 let logs_changed = !lines.is_empty();
-                if logs_changed { view.result_scroll.scroll_to_bottom(); }
                 share_logs(lines);
                 if workflow_changed || export_finished || logs_changed {
                     cx.notify();
@@ -192,6 +191,17 @@ impl FrameView {
         div().w_full().rounded_lg().border_1().border_color(rgb(BORDER)).bg(rgb(0xffffff))
             .p_4().flex().flex_col().gap_3()
     }
+    fn input(id: &'static str, state: &Entity<InputState>, disabled: bool, cx: &App) -> Div {
+        let focus = state.focus_handle(cx);
+        div().w_full()
+            .on_mouse_down_out(move |_, window, cx| {
+                if focus.is_focused(window) {
+                    window.blur(cx);
+                }
+            })
+            .child(Input::new(state).id(id).w_full().disabled(disabled))
+    }
+
     fn label(text: impl Into<SharedString>) -> Div { div().text_color(rgb(INK)).child(text.into()) }
     fn muted(text: impl Into<SharedString>) -> Div { div().text_color(rgb(MUTED)).text_sm().child(text.into()) }
     fn help_link(button: Button) -> Button { button.link().small().text_color(rgb(LINK)) }
@@ -247,10 +257,10 @@ impl Render for FrameView {
                     .bg(rgb(0xf7fafc)).p_2().overflow_y_scrollbar().child(candidates)))
             .child(Self::card().max_w(px(760.)).flex_shrink_0().gap_1()
                 .child(Self::label("Frame IP 地址"))
-                .child(Input::new(&self.ip).id("frame-ip").w_full().disabled(busy))
+                .child(Self::input("frame-ip", &self.ip, busy, cx))
                 .child(div().flex().gap_3()
-                    .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap_1().child(Self::label("用户名")).child(Input::new(&self.username).id("username").w_full().disabled(busy)))
-                    .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap_1().child(Self::label("SSH 密码")).child(Input::new(&self.password).id("ssh-password").w_full().disabled(busy))))
+                    .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap_1().child(Self::label("用户名")).child(Self::input("username", &self.username, busy, cx)))
+                    .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap_1().child(Self::label("SSH 密码")).child(Self::input("ssh-password", &self.password, busy, cx))))
                 .child(Self::muted("程序不会收集、保存或上传你的密码；仅在本机内存用于本次 SSH / sudo 验证，不写入日志。"))
                 .child(Self::muted("将在头显安装自动维护：开机或区域变化时按需恢复 US。"))
                 .child(div().flex().items_center().justify_end().gap_2()
@@ -266,7 +276,7 @@ impl Render for FrameView {
                     .child(Button::new("probe").label("连接并设置").primary().disabled(busy || self.workflow.demo)
                         .on_click(cx.listener(|this, _, window, cx| this.run_probe(FrameAction::Setup, window, cx))))));
         let lines = crate::gpui_log::text("headset-log-text", self.workflow.lines.iter()
-            .map(|line| (line.as_str(), crate::ui_log::level(line) == crate::ui_log::Level::Error)));
+            .map(|line| (line.as_str(), crate::diagnostics::severity(line))));
         let body = body.child(Self::card().max_w(px(760.)).min_h(px(240.)).flex_1()
             .child(div().flex().items_center().justify_between()
                 .child(Self::label("执行日志").text_lg())
@@ -338,7 +348,37 @@ impl Render for FrameView {
 mod interaction_tests {
     use super::FrameView;
     use gpui_kit::test::TestWindowExt;
-    use gpui_kit::{AppContext, TestAppContext, px, size};
+    use gpui_kit::{AppContext, Focusable, Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px, size};
+
+    #[gpui_kit::test]
+    fn clicking_outside_inputs_blurs_without_discarding_text(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let handle = cx.open_window(size(px(860.), px(760.)), |window, cx| {
+            FrameView::new(true, None, Err("测试模式".into()), window, cx)
+        });
+        let view = handle.root(cx).unwrap();
+        let mut cx = VisualTestContext::from_window(handle.into(), cx);
+        cx.update(|window, cx| {
+            let ip = view.read(cx).ip.clone();
+            let username = view.read(cx).username.clone();
+            window.click("frame-ip", cx);
+            window.input("192.0.2.1", cx);
+            assert!(ip.focus_handle(cx).is_focused(window));
+
+            window.click("username", cx);
+            assert!(!ip.focus_handle(cx).is_focused(window));
+            assert!(username.focus_handle(cx).is_focused(window));
+        });
+
+        let outside = point(px(10.), px(200.));
+        cx.simulate_mouse_down(outside, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(outside, MouseButton::Left, Modifiers::default());
+        cx.update(|window, cx| {
+            let view = view.read(cx);
+            assert!(!view.username.focus_handle(cx).is_focused(window));
+            assert_eq!(view.ip.read(cx).value().as_str(), "192.0.2.1");
+        });
+    }
 
     #[gpui_kit::test]
     fn cancel_clears_masked_ssh_input(cx: &mut TestAppContext) {

@@ -43,6 +43,10 @@ pub struct Row {
 }
 
 pub fn level(text: &str) -> Level {
+    let text = text.trim_start();
+    if text.starts_with("[WARN]") || text.starts_with("[WARNING]") {
+        return Level::Warning;
+    }
     if text.contains("[ERROR]")
         || text.strip_prefix("[exit ").and_then(|s| s.strip_suffix(']'))
             .and_then(|s| s.parse::<i32>().ok()).is_some_and(|code| code != 0)
@@ -117,6 +121,7 @@ fn parse(log: &crate::logs::RecentLines, source: Source) -> Vec<Row> {
             text: body
                 .strip_prefix("[ERROR] ")
                 .or_else(|| body.strip_prefix("[WARN] "))
+                .or_else(|| body.strip_prefix("[WARNING] "))
                 .unwrap_or(body)
                 .to_owned(),
         });
@@ -190,6 +195,8 @@ mod tests {
             assert_eq!(level(text), Level::Info);
         }
         assert_eq!(level("驱动版本未验证"), Level::Warning);
+        assert_eq!(level("[WARN] 跳过设备：Permission denied"), Level::Warning);
+        assert_eq!(level("[WARNING] 连接超时；稍后重试"), Level::Warning);
     }
 
     #[test]
