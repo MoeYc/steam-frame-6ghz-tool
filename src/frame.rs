@@ -664,13 +664,19 @@ exit "$reg_exit""#);
     Ok(WatcherDiagnosis { status, history: credentials.redact(history), notes })
 }
 
-fn watcher_evidence<'a>(history: &'a str, invocation: &str) -> Option<(&'a str, &'a str)> {
+#[derive(Default)]
+struct WatcherEvidence<'a> {
+    latest: Option<(&'a str, &'a str)>,
+    last_repair: Option<&'a str>,
+}
+
+fn watcher_evidence<'a>(history: &'a str, invocation: &str) -> WatcherEvidence<'a> {
     if invocation.len() != 32 || !invocation.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
+        return WatcherEvidence::default();
     }
     // A file and the journal may interleave, and the device wall clock can jump.
     // The sequence number orders evidence within one running service instance.
-    history.lines().filter_map(|line| {
+    let records = history.lines().filter_map(|line| {
         let (prefix, record) = line.split_once("] watcher-v2 ")?;
         let (stamp, level) = prefix.split_once(" [")?;
         if stamp.len() != 20 || !stamp.ends_with('Z') || !matches!(level, "INFO" | "WARN" | "ERROR") {
@@ -689,19 +695,37 @@ fn watcher_evidence<'a>(history: &'a str, invocation: &str) -> Option<(&'a str, 
             }
         }
         Some((sequence.parse::<u64>().ok()?, event, stamp))
-    }).max_by_key(|(sequence, _, _)| *sequence).map(|(_, event, stamp)| (event, stamp))
+    });
+    let mut latest = None;
+    let mut last_repair = None;
+    for (sequence, event, stamp) in records {
+        if latest.is_none_or(|(previous, _, _)| sequence > previous) {
+            latest = Some((sequence, event, stamp));
+        }
+        if event == "REPAIRED" && last_repair.is_none_or(|(previous, _)| sequence > previous) {
+            last_repair = Some((sequence, stamp));
+        }
+    }
+    WatcherEvidence {
+        latest: latest.map(|(_, event, stamp)| (event, stamp)),
+        last_repair: last_repair.map(|(_, stamp)| stamp),
+    }
 }
 
-fn watcher_verdict(global: Option<&str>, phy_region: Option<&str>, evidence: Option<(&str, &str)>) -> String {
-    match (global, phy_region, evidence) {
+fn watcher_verdict(global: Option<&str>, phy_region: Option<&str>, evidence: WatcherEvidence<'_>) -> String {
+    let mut verdict = match (global, phy_region, evidence.latest) {
         (Some("US"), Some("US"), Some(("REPAIRED", stamp))) =>
-            format!("本次自启服务已修复并回读 US（{stamp}），当前区域仍为 US。"),
+            return format!("本次自启服务已修复并回读 US（{stamp}），当前区域仍为 US。"),
         (Some("US"), Some("US"), Some(("VERIFIED", stamp))) =>
             format!("本次自启服务已回读确认 US（{stamp}），当前区域仍为 US。"),
-        (Some("US"), Some("US"), _) => "当前区域为 US，本次自启服务的成功回读尚无可用证据。".into(),
+        (Some("US"), Some("US"), _) => "当前区域为 US，本次自启服务的最新状态缺少成功回读证据。".into(),
         (Some(_), Some(_), _) => "当前全局区域与无线设备区域尚未同时设为 US。".into(),
         _ => "当前区域读取不完整，无法确认自启服务的运行结果。".into(),
+    };
+    if let Some(stamp) = evidence.last_repair {
+        verdict.push_str(&format!("\n本次自启服务最近一次修复并回读确认 US（{stamp}）。"));
     }
+    verdict
 }
 
 pub struct Credentials {
@@ -1718,18 +1742,42 @@ mod tests {
              2026-12-09T23:59:00Z [WARN] watcher-v2 {current} 4 READ_FAILED timed out\n\
              2026-12-10T00:00:02Z [INFO] watcher-v2 {current} 2 READY listening\n"
         );
-        assert_eq!(watcher_evidence(history.lines().next().unwrap(), current), Some(("VERIFIED", "2026-12-10T00:00:10Z")));
+        let first = watcher_evidence(history.lines().next().unwrap(), current);
+        assert_eq!(first.latest, Some(("VERIFIED", "2026-12-10T00:00:10Z")));
         let evidence = watcher_evidence(&history, current);
-        assert_eq!(evidence, Some(("READ_FAILED", "2026-12-09T23:59:00Z")));
-        assert!(watcher_verdict(Some("US"), Some("US"), evidence).contains("尚无可用证据"));
-        assert_eq!(watcher_evidence(&history, "00000000000000000000000000000000"), None);
+        assert_eq!(evidence.latest, Some(("READ_FAILED", "2026-12-09T23:59:00Z")));
+        assert_eq!(evidence.last_repair, None);
+        assert!(watcher_verdict(Some("US"), Some("US"), evidence).contains("缺少成功回读证据"));
+        let unrelated = watcher_evidence(&history, "00000000000000000000000000000000");
+        assert_eq!(unrelated.latest, None);
+        assert_eq!(unrelated.last_repair, None);
 
-        let recovered = format!("{history}2026-12-10T00:00:21Z [INFO] watcher-v2 {current} 6 REPAIRED global=US phy#12=US\n\
-            2026-12-10T00:00:22Z [INFO] watcher-v2 {current} 7 VERIFIED global=US phy#bad=US");
-        let evidence = watcher_evidence(&recovered, current);
+        let repaired = format!("{history}2026-12-10T00:00:21Z [INFO] watcher-v2 {current} 6 REPAIRED global=US phy#12=US\n\
+            2026-12-10T00:00:22Z [INFO] watcher-v2 {current} 7 VERIFIED global=US phy#bad=US\n");
+        let evidence = watcher_evidence(&repaired, current);
         assert!(watcher_verdict(Some("US"), Some("US"), evidence).contains("已修复"));
-        assert!(watcher_verdict(Some("US"), Some("CN"), evidence).contains("尚未同时"));
-        assert!(watcher_verdict(Some("US"), None, evidence).contains("无法确认"));
+
+        // Sequence order wins even when records interleave or the wall clock jumps.
+        let healthy = format!("{repaired}2026-12-10T00:00:12Z [INFO] watcher-v2 {current} 8 VERIFIED global=US phy#12=US\n\
+            2026-12-10T00:00:12Z [WARN] watcher log write failed ({current} #8 VERIFIED): disk full\n\
+            2026-12-10T00:00:32Z [INFO] watcher-v2 {current} 5 REPAIRED global=US phy#12=US\n");
+        let evidence = watcher_evidence(&healthy, current);
+        assert_eq!(evidence.latest, Some(("VERIFIED", "2026-12-10T00:00:12Z")));
+        assert_eq!(evidence.last_repair, Some("2026-12-10T00:00:21Z"));
+        let verdict = watcher_verdict(Some("US"), Some("US"), evidence);
+        assert!(verdict.contains("已回读确认 US（2026-12-10T00:00:12Z）"));
+        assert!(verdict.contains("最近一次修复并回读确认 US（2026-12-10T00:00:21Z）"));
+
+        let unhealthy = format!("{healthy}2026-12-10T00:00:33Z [WARN] watcher-v2 {current} 9 READ_FAILED timed out");
+        let verdict = watcher_verdict(Some("US"), Some("US"), watcher_evidence(&unhealthy, current));
+        assert!(verdict.contains("缺少成功回读证据"));
+        assert!(verdict.contains("最近一次修复"));
+        let verdict = watcher_verdict(Some("US"), Some("CN"), watcher_evidence(&unhealthy, current));
+        assert!(verdict.contains("尚未同时"));
+        assert!(verdict.contains("最近一次修复"));
+        let verdict = watcher_verdict(Some("US"), None, watcher_evidence(&unhealthy, current));
+        assert!(verdict.contains("无法确认"));
+        assert!(verdict.contains("最近一次修复"));
     }
 
     #[test]

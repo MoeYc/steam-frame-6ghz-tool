@@ -86,6 +86,13 @@ pub fn severity(line: &str) -> Level {
     if body.starts_with("$ ") || (body.starts_with("--- ") && body.ends_with(" ---")) {
         return Level::Info;
     }
+    // Keep the warning level even when the OS error text matches an error heuristic.
+    // Older watchers append the log failure to the original journal event.
+    if body.starts_with("[WARN] watcher log write failed (")
+        || (body.starts_with("[INFO] watcher-v2 ") && body.contains(" (watcher log write failed: "))
+    {
+        return Level::Warning;
+    }
     match ui_log::level(body) {
         Level::Info => {
             let lower = body.to_ascii_lowercase();
@@ -361,6 +368,20 @@ mod tests {
         assert_eq!((history.errors, history.warnings), (1, 1));
         assert_eq!(history.issues.iter().count(), 2);
         assert_eq!(history.raw.iter().count(), 6);
+    }
+
+    #[test]
+    fn watcher_log_write_warnings_are_visible_in_issues_only() {
+        let readback = "2026-12-10T00:00:01Z [INFO] watcher-v2 0123456789abcdef0123456789abcdef 1 VERIFIED global=US phy#12=US";
+        let warning = "2026-12-10T00:00:01Z [WARN] watcher log write failed (0123456789abcdef0123456789abcdef #1 VERIFIED): Permission denied";
+        let legacy = format!("{readback} (watcher log write failed: disk full)");
+        let mut history = History::default();
+        history.add(&format!("{readback}\n{warning}\n{legacy}"));
+
+        assert_eq!(history.raw.iter().count(), 3);
+        assert_eq!((history.errors, history.warnings), (0, 2));
+        let issues: Vec<_> = history.issues.iter().map(String::as_str).collect();
+        assert_eq!(issues, [warning, legacy.as_str()]);
     }
 
     #[test]

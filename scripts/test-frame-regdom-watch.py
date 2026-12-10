@@ -114,9 +114,22 @@ class FrameRegdomWatchTest(unittest.TestCase):
                 self.watcher.log("WARN", "READ_FAILED", "missing radio")
         finally:
             watch.os.close(fd)
-        self.assertIn(f"{INVOCATION} 2 READ_FAILED", stderr.getvalue())
-        self.assertIn("watcher log write failed", stderr.getvalue())
+        event, warning = stderr.getvalue().splitlines()
+        self.assertTrue(event.endswith(f"{INVOCATION} 2 READ_FAILED missing radio"))
+        self.assertIn("[WARN] watcher log write failed", warning)
         self.assertNotIn("READ_FAILED", active.read_text())
+
+    def test_log_write_failure_keeps_successful_readback_in_journal(self):
+        stderr = io.StringIO()
+        with patch.object(watch, "regions", return_value=("US", "phy#12", "US")), \
+             patch.object(watch, "append_log", side_effect=OSError(errno.ENOSPC, "disk full")), \
+             contextlib.redirect_stderr(stderr):
+            self.assertEqual(self.watcher.check(True), (float("inf"), False))
+
+        event, warning = stderr.getvalue().splitlines()
+        self.assertTrue(event.endswith(f"[INFO] watcher-v2 {INVOCATION} 1 VERIFIED global=US phy#12=US"))
+        self.assertIn("[WARN] watcher log write failed", warning)
+        self.assertIn("disk full", warning)
 
     def test_log_rotation_keeps_only_four_bounded_files(self):
         log_limit = 16
@@ -144,15 +157,18 @@ class FrameRegdomWatchTest(unittest.TestCase):
         self.assertEqual(protected.read_text(), "keep this")
 
     def test_preflight_reads_the_radio_without_starting_watcher(self):
+        arm_timer = Mock()
         with patch.object(sys, "argv", ["-", "--check-listener"]), \
              patch.object(watch.Path, "read_text", return_value=BOOT), \
-             patch.object(watch, "uptime"), patch.object(watch.os, "access", return_value=True), \
+             patch.object(watch, "boot_timer", return_value=contextlib.nullcontext((42, arm_timer))), \
+             patch.object(watch, "uptime", return_value=100), patch.object(watch.os, "access", return_value=True), \
              patch.object(watch.socket, "AF_NETLINK", create=True), \
              patch.object(watch.socket, "socket") as socket, patch.object(watch, "subscribe") as subscribe, \
              patch.object(watch, "iw", return_value="global\ncountry 00:\nphy#12 (self-managed)\ncountry 00:\n") as iw, \
              patch.object(watch, "Watcher") as watcher, patch.object(watch, "notify_ready") as notify:
             self.assertEqual(watch.main(), 0)
         subscribe.assert_called_once_with(socket.return_value.__enter__.return_value)
+        arm_timer.assert_called_once_with(100 + watch.HEALTH_INTERVAL)
         iw.assert_called_once_with("get")
         watcher.assert_not_called()
         notify.assert_not_called()
@@ -162,7 +178,8 @@ class FrameRegdomWatchTest(unittest.TestCase):
         timeout = watch.subprocess.TimeoutExpired(["iw", "reg", "get"], 2)
         with patch.object(sys, "argv", ["-", "--check-listener"]), \
              patch.object(watch.Path, "read_text", return_value=BOOT), \
-             patch.object(watch, "uptime"), patch.object(watch.os, "access", return_value=True), \
+             patch.object(watch, "boot_timer", return_value=contextlib.nullcontext((42, Mock()))), \
+             patch.object(watch, "uptime", return_value=100), patch.object(watch.os, "access", return_value=True), \
              patch.object(watch.socket, "AF_NETLINK", create=True), patch.object(watch.socket, "socket"), \
              patch.object(watch, "subscribe"), patch.object(watch, "iw", side_effect=timeout), \
              contextlib.redirect_stderr(stderr):
@@ -183,29 +200,63 @@ class FrameRegdomWatchTest(unittest.TestCase):
             return float("inf"), False
 
         sock = Mock()
+        timer_fd, arm_timer = 42, Mock()
         sock.recvfrom.side_effect = [
             OSError(errno.ENOBUFS, "overrun"), *[(b"event", (0, 0))] * 32, BlockingIOError,
         ]
 
-        def select_socket(readable, _writable, _errors, timeout):
+        def select_socket(readable, _writable, _errors):
             nonlocal clock
             if clock == 0:
-                self.assertEqual(readable, [sock])
+                self.assertEqual(readable, [timer_fd, sock])
                 clock = 1
                 return [sock], [], []
             if clock == 1:
-                self.assertEqual(readable, [])
-                self.assertEqual(timeout, 4)
-            clock += timeout
-            return [], [], []
+                self.assertEqual(readable, [timer_fd])
+                self.assertEqual(arm_timer.call_args, call(5))
+            clock = arm_timer.call_args.args[0]
+            return [timer_fd], [], []
 
         with patch.object(watch, "uptime", side_effect=lambda: clock), \
              patch.object(watch.select, "select", side_effect=select_socket), \
+             patch.object(watch.os, "read"), \
              patch.object(self.watcher, "check", side_effect=sample), self.assertRaises(EndSimulation):
-            self.watcher.run(sock)
+            self.watcher.run(sock, timer_fd, arm_timer)
         self.assertEqual(checks, [(0, False), (5, False), (1800, True)])
         self.assertEqual(sock.recvfrom.call_count, 33)
         self.assertIn("EVENT_LOSS", (self.logs / "watcher.log").read_text())
+
+    def test_resume_runs_overdue_check_without_a_wireless_event(self):
+        clock = 100
+        resumed_at = clock + watch.HEALTH_INTERVAL + 60
+        timer_fd, arm_timer = 42, Mock()
+        sock = Mock()
+
+        def resume(readable, _writable, _errors):
+            nonlocal clock
+            self.assertEqual(readable, [timer_fd, sock])
+            arm_timer.assert_called_once_with(clock + watch.HEALTH_INTERVAL)
+            clock = resumed_at
+            return [timer_fd], [], []
+
+        with patch.object(watch, "uptime", side_effect=lambda: clock), \
+             patch.object(watch.select, "select", side_effect=resume), \
+             patch.object(watch.os, "read") as read, \
+             patch.object(self.watcher, "check", side_effect=[(float("inf"), False), StopIteration]) as check, \
+             self.assertRaises(StopIteration):
+            self.watcher.run(sock, timer_fd, arm_timer)
+
+        self.assertEqual(check.call_args_list, [call(False), call(True)])
+        self.assertEqual(clock, resumed_at)
+        read.assert_called_once_with(timer_fd, 8)
+        sock.recvfrom.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux timerfd")
+    def test_absolute_boot_timer_becomes_readable_for_an_expired_deadline(self):
+        with watch.boot_timer() as (timer_fd, arm_timer):
+            arm_timer(watch.uptime())
+            self.assertEqual(watch.select.select([timer_fd], [], [], 1)[0], [timer_fd])
+            self.assertEqual(int.from_bytes(watch.os.read(timer_fd, 8), sys.byteorder), 1)
 
     def test_subscription_uses_only_regulatory_and_device_events(self):
         def attr(kind, data):

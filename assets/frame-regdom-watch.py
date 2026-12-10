@@ -1,9 +1,12 @@
 #!/usr/bin/python3
 # Managed by Steam Frame 6 GHz Tool. Do not edit in place.
 
+from contextlib import contextmanager
+import ctypes
 import datetime
 import errno
 import fcntl
+import math
 import os
 from pathlib import Path
 import re
@@ -27,6 +30,7 @@ NETLINK_GENERIC = 16
 SOL_NETLINK = 270
 NETLINK_ADD_MEMBERSHIP = 1
 GENL_ID_CTRL = 0x10
+TFD_TIMER_ABSTIME = 1
 HEADER = struct.Struct("=IHHII")
 ATTR = struct.Struct("=HH")
 COUNTRY = re.compile(r"country ([A-Z0-9]{2}):")
@@ -37,6 +41,42 @@ INVOCATION_ID = re.compile(r"[0-9a-f]{32}")
 
 def uptime():
     return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+class Timespec(ctypes.Structure):
+    _fields_ = [("seconds", ctypes.c_long), ("nanoseconds", ctypes.c_long)]
+
+
+class Itimerspec(ctypes.Structure):
+    _fields_ = [("interval", Timespec), ("value", Timespec)]
+
+
+@contextmanager
+def boot_timer():
+    # Use libc for timerfd on Python 3.8–3.12 as well as newer releases.
+    libc = ctypes.CDLL(None, use_errno=True)
+    create = libc.timerfd_create
+    create.argtypes = (ctypes.c_int, ctypes.c_int)
+    set_time = libc.timerfd_settime
+    set_time.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.POINTER(Itimerspec),
+                         ctypes.POINTER(Itimerspec))
+
+    fd = create(time.CLOCK_BOOTTIME, os.O_CLOEXEC)
+    if fd == -1:
+        error = ctypes.get_errno()
+        raise OSError(error, f"timerfd_create: {os.strerror(error)}")
+
+    def arm(deadline):
+        seconds, nanoseconds = divmod(math.ceil(deadline * 1_000_000_000), 1_000_000_000)
+        spec = Itimerspec(Timespec(), Timespec(seconds, nanoseconds))
+        if set_time(fd, TFD_TIMER_ABSTIME, ctypes.byref(spec), None) == -1:
+            error = ctypes.get_errno()
+            raise OSError(error, f"timerfd_settime: {os.strerror(error)}")
+
+    try:
+        yield fd, arm
+    finally:
+        os.close(fd)
 
 
 def attributes(data):
@@ -248,7 +288,9 @@ class Watcher:
         try:
             append_log(self.directory, (entry + "\n").encode())
         except (OSError, ValueError) as error:
-            print(f"{entry} (watcher log write failed: {error})", file=sys.stderr)
+            print(entry, file=sys.stderr)
+            print(f"{stamp} [WARN] watcher log write failed ({self.invocation} "
+                  f"#{self.sequence} {event}): {error}", file=sys.stderr)
 
     def report(self, level, event, detail, periodic=False):
         key = (event, detail)
@@ -306,7 +348,7 @@ class Watcher:
                 return True, True
             raise
 
-    def run(self, sock):
+    def run(self, sock, timer_fd, arm_timer):
         health_at = uptime() + HEALTH_INTERVAL
         retry_at = 0
         event_at = float("inf")
@@ -340,10 +382,15 @@ class Watcher:
                 event_allowed = now + (delay if backoff else CHECK_INTERVAL)
                 event_at = float("inf")
                 continue
-            # Once an event is queued, wait for its check without waking for
-            # each remaining datagram in the burst.
-            readable = [] if event_at != float("inf") else [sock]
-            if not select.select(readable, [], [], due - now)[0]:
+            # An absolute CLOCK_BOOTTIME timer becomes readable after resume
+            # if a deadline passed during suspend. Skip the socket while a
+            # queued event is waiting for its check.
+            arm_timer(due)
+            readable = [timer_fd] if event_at != float("inf") else [timer_fd, sock]
+            ready, _, _ = select.select(readable, [], [])
+            if timer_fd in ready:
+                os.read(timer_fd, 8)
+            if sock not in ready:
                 continue
             try:
                 relevant, event_loss = self.event(sock)
@@ -365,7 +412,6 @@ def main():
         boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
         if not BOOT_ID.fullmatch(boot_id):
             raise ValueError("invalid boot ID")
-        uptime()
         if not check_only:
             invocation = os.environ.get("INVOCATION_ID", "")
             if not INVOCATION_ID.fullmatch(invocation):
@@ -374,14 +420,16 @@ def main():
             watcher.log("INFO", "START", f"boot={boot_id}")
         if not os.access("/usr/bin/iw", os.X_OK):
             raise FileNotFoundError("/usr/bin/iw is unavailable or not executable")
-        with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_GENERIC) as sock:
+        with boot_timer() as (timer_fd, arm_timer), \
+             socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_GENERIC) as sock:
             subscribe(sock)
+            arm_timer(uptime() + HEALTH_INTERVAL)
             if check_only:
                 regions()
             else:
                 notify_ready()
                 watcher.log("INFO", "READY", "regulatory event listener subscribed")
-                watcher.run(sock)
+                watcher.run(sock, timer_fd, arm_timer)
     except (OSError, ValueError, KeyError, struct.error, subprocess.SubprocessError) as error:
         if watcher:
             watcher.log("ERROR", "STOP", str(error))
