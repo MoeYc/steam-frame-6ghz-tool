@@ -1,4 +1,4 @@
-<h1><img src="assets/icon.png" alt="Steam Frame 6GHz 防御龙版图标" width="120" align="absmiddle"> Steam Frame 6GHz 防御龙版</h1>
+<h1><img src="./assets/icon.png" alt="Steam Frame 6GHz 防御龙版图标" width="120" align="absmiddle"> Steam Frame 6GHz 防御龙版</h1>
 
 ## 免责声明
 
