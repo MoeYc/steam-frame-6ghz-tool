@@ -550,7 +550,7 @@ fn authenticate(session: &Session, credentials: &Credentials) -> Result<(), Stri
     Ok(())
 }
 
-pub fn headset_service_log(ip: Ipv4Addr, credentials: Credentials) -> Result<String, String> {
+pub fn diagnose_trusted_watcher(ip: Ipv4Addr, credentials: Credentials) -> Result<WatcherDiagnosis, String> {
     let (session, fingerprint) = connect(ip)?;
     match known_hosts(&known_hosts_path()?)?.0.get(&ip.to_string()) {
         Some(saved) if saved == &fingerprint => {}
@@ -558,32 +558,26 @@ pub fn headset_service_log(ip: Ipv4Addr, credentials: Credentials) -> Result<Str
         None => return Err("请先信任此头显的 SSH 主机指纹，再导出头显日志。".into()),
     }
     authenticate(&session, &credentials)?;
-    let log = watcher_command(&session, &credentials, &watcher_export(), WATCH_LOG_EXPORT_LIMIT)?;
-    if log.is_empty() {
-        Err("头显上没有自启服务日志。旧版服务需要更新后才会生成独立日志。".into())
-    } else {
-        Ok(log)
-    }
+    Ok(collect_watcher_diagnosis(&session, &credentials))
 }
 
 pub struct WatcherDiagnosis {
     pub status: String,
     pub history: String,
+    pub live_output: String,
     pub notes: Vec<String>,
+    pub complete: bool,
 }
 
 pub fn diagnose_watcher(
     ip: Ipv4Addr, expected: &str, previous: Option<&str>, credentials: Credentials,
 ) -> Result<WatcherDiagnosis, String> {
     let session = confirmed_session(ip, expected, previous, &credentials)?;
-    let mut notes = Vec::new();
-    let mut history = match watcher_command(&session, &credentials, &watcher_export(), WATCH_LOG_EXPORT_LIMIT) {
-        Ok(history) => history,
-        Err(error) => {
-            notes.push(format!("读取独立自启日志失败：{}", credentials.redact(error.into())));
-            String::new()
-        }
-    };
+    Ok(collect_watcher_diagnosis(&session, &credentials))
+}
+
+fn collect_watcher_diagnosis(session: &Session, credentials: &Credentials) -> WatcherDiagnosis {
+    let independent = watcher_command(session, credentials, &watcher_export(), WATCH_LOG_EXPORT_LIMIT);
 
     // The journal also contains startup failures and records written while the
     // independent log was unavailable, even if older log files still exist.
@@ -591,20 +585,7 @@ pub fn diagnose_watcher(
         "timeout -k 1s 5s journalctl --no-pager --quiet -b -u {WATCH_SERVICE} -n 60 -o cat | tail -c 49152"
     );
     let journal_command = format!("bash -o pipefail -c {}", shell_quote(&journal));
-    let journal = match watcher_command(&session, &credentials, &journal_command, 48 * 1024) {
-        Ok(output) => output,
-        Err(error) => {
-            notes.push(format!("读取本次开机的 SteamOS journal 失败：{}", credentials.redact(error.into())));
-            String::new()
-        }
-    };
-    if history.trim().is_empty() && journal.trim().is_empty() {
-        notes.push("未找到独立自启日志或本次开机的服务 journal 记录。".into());
-    }
-    if !journal.trim().is_empty() {
-        history.push_str("\n--- 本次开机的 SteamOS journal ---\n");
-        history.push_str(&journal);
-    }
+    let journal = watcher_command(session, credentials, &journal_command, 48 * 1024);
 
     // Sample the unit after exporting logs. If it restarted during export,
     // evidence from the previous invocation cannot verify the current one.
@@ -618,11 +599,50 @@ printf '\n--- invocation after iw ---\n'
 timeout -k 1s 3s systemctl show -p InvocationID --value -- {WATCH_SERVICE}
 test "$?" -eq 0 || printf unknown
 exit "$reg_exit""#);
-    let (exit, output) = match command(&session, &read_status, None, COMMAND_OUTPUT_LIMIT, &mut |_| {}) {
-        Ok(result) => result,
+    let live = command(session, &read_status, None, COMMAND_OUTPUT_LIMIT, &mut |_| {});
+    summarize_watcher(independent, journal, live, credentials)
+}
+
+fn watcher_log_source(
+    result: Result<String, CommandError>,
+    name: &str,
+    credentials: &Credentials,
+    notes: &mut Vec<String>,
+) -> Option<String> {
+    match result {
+        Ok(output) if !output.trim().is_empty() => Some(output),
+        Ok(_) => {
+            notes.push(format!("{name}没有记录。"));
+            None
+        }
+        Err(error) => {
+            notes.push(format!("读取{name}失败：{}", credentials.redact(error.into())));
+            None
+        }
+    }
+}
+
+fn summarize_watcher(
+    independent: Result<String, CommandError>,
+    journal: Result<String, CommandError>,
+    live: Result<(i32, String), CommandError>,
+    credentials: &Credentials,
+) -> WatcherDiagnosis {
+    let mut notes = Vec::new();
+    let independent = watcher_log_source(independent, "独立自启日志", credentials, &mut notes);
+    let journal = watcher_log_source(journal, "本次开机的 SteamOS journal", credentials, &mut notes);
+    let logs_complete = independent.is_some() && journal.is_some();
+    let mut history = independent.unwrap_or_default();
+    if let Some(journal) = journal {
+        history.push_str("\n--- 本次开机的 SteamOS journal（最近 60 条，最多 48 KiB）---\n");
+        history.push_str(&journal);
+    }
+
+    let (exit, output) = match live {
+        Ok((exit, output)) => (Some(exit), output),
         Err(error) => {
             notes.push(format!("读取实时状态失败：{}", credentials.redact(error.into())));
-            (1, String::new())
+            (None, String::new())
         }
     };
     let (unit, regdom) = output.split_once("--- iw reg get ---\n").unwrap_or((&output, ""));
@@ -637,7 +657,8 @@ exit "$reg_exit""#);
     let sub = property("SubState");
     let enabled = property("UnitFileState");
     let invocation = property("InvocationID");
-    let (global, phy) = if exit == 0 { regdom_regions(regdom) } else { (None, None) };
+    let same_invocation = invocation_after.trim() == invocation;
+    let (global, phy) = if exit == Some(0) { regdom_regions(regdom) } else { (None, None) };
     let (phy_name, phy_region) = phy.map_or(("PHY", None), |(name, region)| (name, Some(region)));
     let verdict = if !unit_ok {
         "未能确认自启服务状态。".into()
@@ -647,7 +668,7 @@ exit "$reg_exit""#);
         "自启服务当前处于失败状态。".into()
     } else if active != "active" || sub != "running" {
         "自启服务当前未处于运行状态。".into()
-    } else if invocation_after.trim() != invocation {
+    } else if !same_invocation {
         "读取期间无法确认服务实例一致，请刷新头显诊断。".into()
     } else {
         watcher_verdict(global, phy_region, watcher_evidence(&history, invocation))
@@ -655,13 +676,21 @@ exit "$reg_exit""#);
     if unit_ok && load == "loaded" && enabled != "enabled" {
         notes.push("服务开机启用状态未确认，详见开机配置。".into());
     }
+    if exit.is_some() && !unit_ok {
+        notes.push("读取自启服务状态失败，详见 systemctl 输出。".into());
+    }
     if global.is_none() || phy_region.is_none() {
         notes.push("未能完整读取当前区域。".into());
     }
     let status = credentials.redact(format!(
         "{verdict}\n自启状态 {load} / {active} / {sub} · 开机配置 {enabled} · 最近退出结果 {}\n区域 global={}，{phy_name}={}",
         property("Result"), global.unwrap_or("未知"), phy_region.unwrap_or("未知")));
-    Ok(WatcherDiagnosis { status, history: credentials.redact(history), notes })
+    let live_output = exit.map_or_else(String::new, |code| {
+        credentials.redact(format!("iw reg get 退出码 {code}\n{output}"))
+    });
+    let complete = logs_complete && unit_ok && global.is_some() && phy_region.is_some()
+        && (active != "active" || sub != "running" || same_invocation);
+    WatcherDiagnosis { status, history: credentials.redact(history), live_output, notes, complete }
 }
 
 #[derive(Default)]
@@ -1729,6 +1758,68 @@ mod tests {
         assert!(WATCH_UNIT.contains("Type=notify"));
         assert!(WATCH_SCRIPT.contains("notify_ready()"));
         assert!(WATCH_SCRIPT.contains("WRITE_LIMIT = 3"));
+    }
+
+    #[test]
+    fn watcher_txt_keeps_startup_failure_and_live_state_when_the_log_is_unavailable() {
+        let credentials = Credentials {
+            username: "steamos".into(),
+            password: "test-secret".into(),
+            sudo_password: String::new(),
+        };
+        let live = concat!(
+            "LoadState=loaded\nActiveState=failed\nSubState=failed\nUnitFileState=enabled\n",
+            "Result=exit-code\nInvocationID=1234567890abcdef1234567890abcdef\nwatcher-unit-exit=0\n",
+            "--- iw reg get ---\nglobal\ncountry US:\nphy#0 (self-managed)\ncountry CN:\n",
+            "--- invocation after iw ---\n1234567890abcdef1234567890abcdef\n",
+        );
+        let snapshot = summarize_watcher(
+            Err(CommandError::Failed("cannot open watcher.log test-secret".into())),
+            Ok("Failed to start Steam Frame regulatory state watcher.\nwatcher log write failed: disk full\n".into()),
+            Ok((0, live.into())),
+            &credentials,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("headset.txt");
+        assert!(!crate::diagnostics::export_watcher_snapshot(&path, "192.0.2.1", &snapshot).unwrap());
+        let text = std::fs::read_to_string(path).unwrap();
+        for evidence in [
+            "\u{feff}头显 192.0.2.1",
+            "自启服务当前处于失败状态",
+            "读取独立自启日志失败",
+            "Failed to start Steam Frame regulatory state watcher.",
+            "watcher log write failed: disk full",
+            "区域 global=US，phy#0=CN",
+            "Result=exit-code",
+            "InvocationID=1234567890abcdef1234567890abcdef",
+        ] {
+            assert!(text.contains(evidence), "missing evidence: {evidence}");
+        }
+        assert!(!text.contains("test-secret"));
+    }
+
+    #[test]
+    fn watcher_report_marks_empty_journal_and_failed_radio_read_as_partial() {
+        let credentials = Credentials {
+            username: "steamos".into(),
+            password: String::new(),
+            sudo_password: String::new(),
+        };
+        let snapshot = summarize_watcher(
+            Ok("--- watcher.log ---\nretained history\n".into()),
+            Ok(String::new()),
+            Ok((1, concat!(
+                "LoadState=loaded\nActiveState=inactive\nSubState=dead\nwatcher-unit-exit=0\n",
+                "--- iw reg get ---\ncommand failed: No such device\n--- invocation after iw ---\n"
+            ).into())),
+            &credentials,
+        );
+        assert!(!snapshot.complete);
+        assert!(snapshot.history.contains("retained history"));
+        assert!(snapshot.notes.iter().any(|note| note.contains("SteamOS journal没有记录")));
+        assert!(snapshot.notes.iter().any(|note| note.contains("未能完整读取当前区域")));
+        assert!(snapshot.live_output.contains("iw reg get 退出码 1"));
+        assert!(snapshot.live_output.contains("command failed: No such device"));
     }
 
     #[test]

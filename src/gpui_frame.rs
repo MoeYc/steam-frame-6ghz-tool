@@ -38,7 +38,7 @@ pub struct FrameUi {
     username: String,
     password: String,
     receiver: Option<Receiver<Event>>,
-    service_log_export: Option<Receiver<Result<PathBuf, String>>>,
+    service_log_export: Option<Receiver<Result<(PathBuf, bool), String>>>,
     preview: Option<(FrameAction, Ipv4Addr, String, Probe)>,
     trust_new: bool,
     status: String,
@@ -262,7 +262,7 @@ impl FrameUi {
             self.service_log_export = None;
             self.password.zeroize();
             match result {
-                Ok(path) => self.service_export_dialog = Some(logs::export_message(&path, true)),
+                Ok((path, complete)) => self.service_export_dialog = Some(logs::export_message(&path, complete)),
                 Err(error) => self.service_export_error(format!("导出头显日志失败。{error}")),
             }
             changed = true;
@@ -381,12 +381,9 @@ impl FrameUi {
         let (tx, rx) = mpsc::channel();
         self.service_log_export = Some(rx);
         thread::spawn(move || {
-            let result = frame::headset_service_log(ip, credentials).and_then(|log| {
-                logs::write_export(&path, |output| {
-                    output.write_all("\u{feff}".as_bytes())
-                        .and_then(|()| output.write_all(log.as_bytes()))
-                        .map_err(|error| error.to_string())
-                }).map(|()| path)
+            let result = frame::diagnose_trusted_watcher(ip, credentials).and_then(|snapshot| {
+                crate::diagnostics::export_watcher_snapshot(&path, &ip.to_string(), &snapshot)
+                    .map(|complete| (path, complete))
             });
             let _ = tx.send(result);
         });

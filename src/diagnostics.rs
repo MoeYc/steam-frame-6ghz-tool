@@ -1,5 +1,5 @@
 use crate::{logs::{self, GuiLog, RecentLines}, service, ui_log::{self, Level}};
-use std::{path::PathBuf, sync::mpsc::{self, Receiver}, thread};
+use std::{io::Write, path::{Path, PathBuf}, sync::mpsc::{self, Receiver}, thread};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Source {
@@ -221,17 +221,47 @@ pub struct WatcherResult {
     pub view: LogView,
 }
 
+fn watcher_report(context: &str, snapshot: &crate::frame::WatcherDiagnosis) -> String {
+    let mut report = format!("{context}\n");
+    for note in &snapshot.notes {
+        report.push_str(note);
+        report.push('\n');
+    }
+    if !snapshot.history.trim().is_empty() {
+        report.push('\n');
+        report.push_str(snapshot.history.trim_start_matches('\n'));
+    }
+    if !snapshot.live_output.is_empty() {
+        report.push_str("\n\n--- 头显实时状态原始输出 ---\n");
+        report.push_str(&snapshot.live_output);
+    }
+    report
+}
+
+pub(crate) fn export_watcher_snapshot(
+    path: &Path, target: &str, snapshot: &crate::frame::WatcherDiagnosis,
+) -> Result<bool, String> {
+    let context = format!("头显 {target} · {}\n{}", crate::backend::timestamp(), snapshot.status);
+    let report = watcher_report(&context, snapshot);
+    logs::write_export(path, |output| {
+        output.write_all("\u{feff}".as_bytes())
+            .and_then(|()| output.write_all(report.as_bytes()))
+            .map_err(|error| error.to_string())?;
+        Ok(snapshot.complete)
+    })
+}
+
 impl WatcherResult {
     pub fn collect(
         target: String, snapshot: crate::frame::WatcherDiagnosis, directory: crate::protocol::Result<PathBuf>,
     ) -> Self {
         let checked_at = crate::backend::timestamp();
-        let mut history = History::default();
         let context = format!("头显 {target} · {checked_at}\n{}", snapshot.status);
+        let contents = watcher_report(&context, &snapshot);
+        let mut history = History::default();
         history.add(&context);
         history.add(&snapshot.history);
         history.notes = snapshot.notes;
-        let contents = format!("{context}\n{}\n\n{}", history.notes.join("\n"), snapshot.history);
         let directory = match directory.and_then(|dir| {
             logs::save_watcher_snapshot(&dir, &contents)?;
             Ok(dir)
