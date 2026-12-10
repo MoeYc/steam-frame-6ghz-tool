@@ -698,9 +698,11 @@ mod state_tests {
         let (tx, rx) = mpsc::channel();
         app.receiver = Some(rx);
         app.refreshing = true;
+        app.logs_dirty = true;
         tx.send(Event::Devices(Ok(vec![]), Ok(running))).unwrap();
-        assert!(app.poll_background(), "an empty device refresh still changes the UI");
-        assert!(!app.logs_dirty);
+        assert!(app.poll_background(), "an empty device refresh updates the UI even with a log redraw pending");
+        assert!(app.log.iter().any(|line| line.contains("枚举完成，发现 0 个接收器。")));
+        app.rebuild_logs();
         assert!(!app.poll_background());
 
         let (tx, rx) = mpsc::channel();

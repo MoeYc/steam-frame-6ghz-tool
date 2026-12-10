@@ -246,12 +246,12 @@ impl Dashboard {
             .child(Self::card().w(px(470.)).gap_4()
                 .child(Self::label(title).text_xl())
                 .child(Self::muted(detail))
-            .when(blocked, |card| card.child(Self::muted(if matches!(modal, MainModal::SetUs)
-                && self.data.receiver.is_none() {
-                "当前设备状态无法设置，请关闭对话框并刷新设备。"
-            } else {
-                "当前操作尚未完成，请稍候再确认。"
-            }).id("confirm-wait")))
+                .when(blocked, |card| card.child(Self::muted(if matches!(modal, MainModal::SetUs)
+                    && self.data.receiver.is_none() {
+                    "当前设备状态无法设置，请关闭对话框并刷新设备。"
+                } else {
+                    "当前操作尚未完成，请稍候再确认。"
+                }).id("confirm-wait").test_support()))
                 .child(div().flex().gap_2().justify_end()
                     .child(Button::new("cancel-confirm").label("取消")
                         .on_click(cx.listener(|this, _, _, cx| { this.modal = None; cx.notify(); })))
@@ -376,7 +376,9 @@ impl Render for Dashboard {
             .flex().flex_col()
             .child(titlebar)
             .when(self.close_blocked, |view| view.child(
-                div().id("close-wait").px_5().py_2().bg(rgb(0xe7f4fb)).child(Self::muted("操作正在进行。请等待结果，再关闭窗口。"))
+                div().id("close-wait").px_5().py_2().bg(rgb(0xe7f4fb))
+                    .child(Self::muted("操作正在进行。请等待结果，再关闭窗口。"))
+                    .test_support()
             ))
             .child(tabs)
             .child(div().flex_1().min_h(px(0.)).overflow_hidden().child(page));

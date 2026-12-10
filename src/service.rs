@@ -2297,12 +2297,16 @@ mod tests {
         session.write("keep").unwrap();
         assert!(fs::rename(&session.dir, dir.0.join("moved")).is_err());
         fs::write(dir.0.join(PAUSED), "unrelated data").unwrap();
-        fs::hard_link(
-            dir.0.join(PAUSED),
-            session.dir.join("auto-20000101T000000Z-1-000.log"),
-        )
-        .unwrap();
-        assert!(logs::read(&session.dir).is_err());
+        let linked_log = "auto-20000101T000000Z-1-000.log";
+        fs::hard_link(dir.0.join(PAUSED), session.dir.join(linked_log)).unwrap();
+
+        let mut output = Vec::new();
+        let complete = logs::stream_service(Ok(session.dir.clone()), &mut output).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(!complete);
+        assert!(text.contains(&format!("{linked_log}: 拒绝读取链接或非普通日志文件")));
+        assert!(text.contains("keep"));
+        assert!(!text.contains("unrelated data"));
         assert_eq!(
             fs::read_to_string(dir.0.join(PAUSED)).unwrap(),
             "unrelated data"
