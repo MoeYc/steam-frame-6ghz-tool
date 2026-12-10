@@ -26,6 +26,7 @@ const LOG_DIR: &str = "logs";
 const MAX_SIZE: u64 = 1_048_576;
 const RETAINED_FILES: usize = 16;
 const LOG_FAMILIES: [&str; 5] = ["program", "receiver", "headset", "watcher", "auto"];
+const LEGACY_SERVICE_LOGS: [&str; 2] = ["auto-apply.previous.log", "auto-apply.log"];
 const KEEP_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const PREVIEW_BYTES: usize = 256 * 1024;
@@ -452,8 +453,17 @@ fn stream_files(dir: &Path, prefix: &str, best_effort: bool, output: &mut impl W
         }
         let directories = lock_directories(dir)?;
         let mut paths = Vec::new();
+        if prefix == "auto" {
+            for name in LEGACY_SERVICE_LOGS {
+                let path = dir.join(name);
+                if !matches!(fs::symlink_metadata(&path), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+                    paths.push(path);
+                }
+            }
+        }
+        let legacy_count = paths.len();
         let listed = for_each_file(dir, prefix, |path| paths.push(path));
-        paths.sort_unstable();
+        paths[legacy_count..].sort_unstable();
         Ok::<_, String>((directories, paths, listed))
     };
     let (_directories, paths, listed) = match list() {
@@ -544,7 +554,7 @@ pub fn scan_history(dir: &Path, family: &str, mut visit: impl FnMut(&str)) -> Re
     }
     let mut paths = Vec::new();
     if family == "auto" {
-        for name in ["auto-apply.previous.log", "auto-apply.log"] {
+        for name in LEGACY_SERVICE_LOGS {
             let path = dir.join(name);
             match fs::symlink_metadata(&path) {
                 Ok(_) => paths.push(path),
@@ -1055,6 +1065,7 @@ mod tests {
         let blocked = OpenOptions::new().write(true).create_new(true).share_mode(0)
             .open(dir.path().join("auto-1.log")).unwrap();
         fs::write(dir.path().join("auto-2.log"), b"readable service entry\n").unwrap();
+        fs::write(dir.path().join("auto-apply.log"), b"historical service entry\n").unwrap();
         let export = dir.path().join("export.txt");
         let complete = write_export(&export, |output| {
             writeln!(output, "program entry").unwrap();
@@ -1063,6 +1074,7 @@ mod tests {
         let result = fs::read_to_string(&export).unwrap();
         assert!(!complete);
         assert!(result.contains("program entry") && result.contains("readable service entry"));
+        assert!(result.contains("historical service entry"));
         assert!(result.contains("auto-1.log: "));
         drop(blocked);
     }

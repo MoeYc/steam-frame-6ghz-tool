@@ -180,6 +180,14 @@ impl LogView {
             },
             Err(error) => view.history.notes.push(format!("无法定位旧版日志：{error}")),
         }
+        match service::archived_log_directories() {
+            Ok(dirs) => for dir in dirs {
+                if view.scan(&dir, "auto") {
+                    view.legacy_directories.push(dir);
+                }
+            },
+            Err(error) => view.history.notes.push(error),
+        }
         if let Some(dir) = primary {
             view.scan(&dir, "auto");
             if dir.is_dir() { view.directory = Some(dir); }

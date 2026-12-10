@@ -54,6 +54,7 @@ struct App {
     service_epoch: u64,
     log_dir: Option<PathBuf>,
     export_receiver: Option<Receiver<logs::ExportResult>>,
+    export_notice: Option<(String, Level)>,
     settings: crate::settings::Settings,
     diagnostics: crate::diagnostics::Diagnostics,
     diagnosis_scroll: gpui_kit::ScrollHandle,
@@ -98,6 +99,7 @@ impl App {
             service_epoch: 0,
             log_dir: None,
             export_receiver: None,
+            export_notice: None,
             settings: Default::default(),
             diagnostics: Default::default(),
             diagnosis_scroll: gpui_kit::ScrollHandle::new(),
@@ -340,6 +342,7 @@ impl App {
     }
     fn save(&mut self) {
         if self.export_receiver.is_some() { return; }
+        self.export_notice = None;
         let program = self.program_log.clone();
         let program_preview = self.log.clone();
         let service_preview = self.service_log.clone();
@@ -366,7 +369,14 @@ impl App {
                         service_preview.write_to(output).map_err(|e| e.to_string())?;
                         true
                     } else {
-                        logs::stream_service(service::log_directory(), output)?
+                        let mut complete = true;
+                        match service::archived_log_directories() {
+                            Ok(dirs) => for dir in dirs {
+                                complete &= logs::stream_service(Ok(dir), output)?;
+                            },
+                            Err(error) => complete &= logs::stream_service(Err(error), output)?,
+                        }
+                        complete & logs::stream_service(service::log_directory(), output)?
                     };
                     Ok(program_complete && service_complete)
                 })?;
@@ -375,34 +385,35 @@ impl App {
             let _ = tx.send(result);
         });
     }
-    fn poll_export(&mut self) {
-        match self.export_receiver.as_ref().map(|rx| rx.try_recv()) {
-            Some(Ok(Ok(Some((path, complete))))) => {
-                self.export_receiver = None;
+    fn poll_export(&mut self) -> bool {
+        let result = match self.export_receiver.as_ref().map(Receiver::try_recv) {
+            Some(Ok(result)) => result,
+            Some(Err(mpsc::TryRecvError::Disconnected)) => Err("保存对话框线程意外结束".into()),
+            _ => return false,
+        };
+        self.export_receiver = None;
+        match result {
+            Ok(Some((path, complete))) => {
                 let message = logs::export_message(&path, complete);
                 self.status_level = if complete { Level::Info } else { Level::Warning };
+                self.export_notice = Some((message.clone(), self.status_level));
                 self.error_popup = Some(message.clone());
                 self.record(&message);
             }
-            Some(Ok(Ok(None))) => { self.export_receiver = None; }
-            Some(Ok(Err(error))) => {
-                self.export_receiver = None;
+            Ok(None) => {}
+            Err(error) => {
+                self.export_notice = Some((format!("日志导出失败。{error}"), Level::Error));
                 self.failure("日志导出失败。", error, true);
             }
-            Some(Err(mpsc::TryRecvError::Disconnected)) => {
-                self.export_receiver = None;
-                self.failure("日志导出失败。",
-                    "保存对话框线程意外结束".into(), true);
-            }
-            _ => {}
         }
+        true
     }
     fn poll_background(&mut self) -> bool {
         let previous_service_state = self.auto_state;
         let logs_were_dirty = self.logs_dirty;
         let device_changed = self.poll();
         let diagnosis_changed = self.diagnostics.poll();
-        self.poll_export();
+        let export_changed = self.poll_export();
         self.poll_service();
         if let Some(line) = self.settings.poll_multilink() {
             self.record(&line);
@@ -416,7 +427,7 @@ impl App {
             return true;
         }
         let logs_changed = self.logs_dirty && !logs_were_dirty;
-        device_changed || diagnosis_changed || logs_changed || self.auto_state != previous_service_state
+        device_changed || diagnosis_changed || export_changed || logs_changed || self.auto_state != previous_service_state
     }
 
     fn poll(&mut self) -> bool {

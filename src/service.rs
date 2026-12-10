@@ -14,23 +14,24 @@ use std::{
     ptr::{null, null_mut},
     sync::{Mutex, atomic::{AtomicPtr, Ordering}},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use windows_sys::{
     Win32::{
         Foundation::*,
         NetworkManagement::Ndis::GUID_NDIS_LAN_CLASS,
         Security::{
-            ACCESS_ALLOWED_ACE, ACE_HEADER, Authorization::*, DACL_SECURITY_INFORMATION, GetAce,
-            GetSecurityDescriptorControl, IsWellKnownSid, OWNER_SECURITY_INFORMATION,
+            ACCESS_ALLOWED_ACE, ACE_HEADER, Authorization::*, CONTAINER_INHERIT_ACE,
+            DACL_SECURITY_INFORMATION, GetAce, GetSecurityDescriptorControl, IsWellKnownSid,
+            OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
             PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, WinBuiltinAdministratorsSid,
             WinBuiltinUsersSid, WinLocalSystemSid,
         },
         Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, DELETE, FILE_ATTRIBUTE_REPARSE_POINT,
+            BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, DELETE, FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT,
             FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
             FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_SHARE_DELETE,
-            FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo, FileDispositionInfo,
+            FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo, FileDispositionInfo, FileRenameInfo,
             GetFileInformationByHandle, GetFileInformationByHandleEx, MOVEFILE_REPLACE_EXISTING,
             MoveFileExW, SetFileInformationByHandle,
         },
@@ -55,6 +56,7 @@ const UPDATE_START_PENDING: &str = "service-update.start-pending";
 const LOG: &str = "auto-apply.log";
 const PAUSED: &str = "auto-apply.paused";
 const LOG_CONFIG: &str = "log-directory.json";
+const DATA_ARCHIVE_PREFIX: &str = "Steam Frame 6 GHz Tool.logs-";
 const STATE_FILES: [&str; 2] = [UPDATE_START_PENDING, PAUSED];
 const INSTALL_FILES: [&str; 7] = [
     EXE,
@@ -216,6 +218,29 @@ pub fn legacy_log_directories() -> Result<Vec<PathBuf>> {
     }
     dirs.extend([logs::beside(&exe)?, installed]);
     Ok(dirs)
+}
+
+pub fn archived_log_directories() -> Result<Vec<PathBuf>> {
+    let data = data_directory()?;
+    let parent = data.parent().ok_or("无法确定 ProgramData 路径")?;
+    let mut archives = Vec::new();
+    for entry in fs::read_dir(parent).map_err(|e| describe_error("列出服务日志归档", e))? {
+        let entry = entry.map_err(|e| describe_error("读取服务日志归档", e))?;
+        let name = entry.file_name();
+        if !name.to_str().and_then(|name| name.strip_prefix(DATA_ARCHIVE_PREFIX))
+            .is_some_and(|stamp| stamp.len() == 20 && stamp.bytes().all(|b| b.is_ascii_digit()))
+        {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(Some(handle)) = open_directory(&path, FILE_GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE)
+            && matches!(directory_acl(&handle, false), Ok(DirectoryAcl::Recoverable))
+        {
+            archives.push(path);
+        }
+    }
+    archives.sort_unstable();
+    Ok(archives)
 }
 
 struct Run {
@@ -635,13 +660,20 @@ fn open_directory(dir: &Path, access: u32, share: u32) -> Result<Option<File>> {
 }
 
 fn is_owned_install_directory(dir: &File) -> Result<bool> {
-    verify_directory_acl(dir, true)
+    Ok(directory_acl(dir, true)? == DirectoryAcl::Protected)
 }
 
-fn verify_directory_acl(dir: &File, allow_user_read: bool) -> Result<bool> {
+#[derive(PartialEq, Eq)]
+enum DirectoryAcl {
+    Protected,
+    Recoverable,
+    Unrecognized,
+}
+
+fn directory_acl(dir: &File, allow_user_read: bool) -> Result<DirectoryAcl> {
     let metadata = dir.metadata().map_err(|e| describe_error("读取服务安装目录属性", e))?;
     if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Ok(false);
+        return Ok(DirectoryAcl::Unrecognized);
     }
     let mut descriptor = SecurityDescriptor(null_mut());
     let mut owner = null_mut();
@@ -664,31 +696,51 @@ fn verify_directory_acl(dir: &File, allow_user_read: bool) -> Result<bool> {
     if owner.is_null() || acl.is_null() || control & SE_DACL_PROTECTED == 0
         || unsafe { IsWellKnownSid(owner, WinBuiltinAdministratorsSid) } == 0
     {
-        return Ok(false);
+        return Ok(DirectoryAcl::Unrecognized);
     }
 
     // Match the principals in the installer's protected DACL. Windows may map generic
     // access bits to file rights, so accept both forms of the read/execute permissions.
     let read_execute = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | GENERIC_READ | GENERIC_EXECUTE;
+    let inherit = (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) as u8;
+    let mut admins_full = false;
+    let mut system_full = false;
+    let mut extra_grant = false;
     for index in 0..unsafe { (*acl).AceCount } {
         let mut entry = null_mut();
         check(unsafe { GetAce(acl, index.into(), &mut entry) }, "核验安装目录访问权限")?;
         let header = unsafe { &*entry.cast::<ACE_HEADER>() };
         if u32::from(header.AceType) != ACCESS_ALLOWED_ACE_TYPE {
-            return Ok(false);
+            return Ok(DirectoryAcl::Unrecognized);
         }
         let ace = unsafe { &*entry.cast::<ACCESS_ALLOWED_ACE>() };
         let sid = (&raw const ace.SidStart).cast_mut().cast();
-        if unsafe { IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
-            || IsWellKnownSid(sid, WinLocalSystemSid) != 0
-            || allow_user_read && IsWellKnownSid(sid, WinBuiltinUsersSid) != 0
-                && ace.Mask & !read_execute == 0
-        } {
+        let full = matches!(ace.Mask, FILE_ALL_ACCESS | GENERIC_ALL);
+        if unsafe { IsWellKnownSid(sid, WinBuiltinAdministratorsSid) } != 0 {
+            admins_full |= full && header.AceFlags == inherit;
             continue;
         }
-        return Ok(false);
+        if unsafe { IsWellKnownSid(sid, WinLocalSystemSid) } != 0 {
+            system_full |= full && header.AceFlags == inherit;
+            continue;
+        }
+        let read_only = ace.Mask & !read_execute == 0;
+        if allow_user_read && read_only && unsafe { IsWellKnownSid(sid, WinBuiltinUsersSid) } != 0 {
+            continue;
+        }
+        // Explorer can add an allow entry for the account with read/execute or full control.
+        if allow_user_read || !(full || read_only) {
+            return Ok(DirectoryAcl::Unrecognized);
+        }
+        extra_grant = true;
     }
-    Ok(true)
+    Ok(if !extra_grant {
+        DirectoryAcl::Protected
+    } else if admins_full && system_full {
+        DirectoryAcl::Recoverable
+    } else {
+        DirectoryAcl::Unrecognized
+    })
 }
 
 fn secure_directory(dir: &Path) -> Result<()> {
@@ -726,7 +778,7 @@ fn open_data_directory(data: &Path) -> Result<Option<File>> {
     else {
         return Ok(None);
     };
-    if !verify_directory_acl(&handle, false)? {
+    if directory_acl(&handle, false)? != DirectoryAcl::Protected {
         return Err(format!("无法核验服务数据目录归属和 ACL：{}", data.display()));
     }
     Ok(Some(handle))
@@ -738,6 +790,53 @@ fn prepare_data_directory(data: &Path) -> Result<File> {
     }
     create_secure_directory(data, w!("O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"))?;
     open_data_directory(data)?.ok_or_else(|| format!("服务数据目录已不存在：{}", data.display()))
+}
+
+// Only call with the install lock held and no registered service. Archive the whole
+// directory because Explorer can change the ACL of existing files as well.
+fn archive_data_directory_if_needed(data: &Path) -> Result<Option<PathBuf>> {
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    let Some(handle) = open_directory(data, FILE_GENERIC_READ, share)? else {
+        return Ok(None);
+    };
+    if directory_acl(&handle, false)? != DirectoryAcl::Recoverable {
+        return Ok(None);
+    }
+    drop(handle);
+    let Some(handle) = open_directory(data, FILE_GENERIC_READ | DELETE, share)? else {
+        return Ok(None);
+    };
+    // Recheck the same handle used for the rename, which never follows the directory's contents.
+    if directory_acl(&handle, false)? != DirectoryAcl::Recoverable {
+        return Ok(None);
+    }
+    let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)
+        .map_err(|e| format!("生成服务日志归档名称失败：{e}"))?.as_nanos();
+    let archive = data.with_file_name(format!("{DATA_ARCHIVE_PREFIX}{stamp:020}"));
+    rename_directory(&handle, &archive)?;
+    Ok(Some(archive))
+}
+
+fn rename_directory(handle: &File, target: &Path) -> Result<()> {
+    let name = wide(target);
+    let name_offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let name_bytes = size_of_val(name.as_slice());
+    let size = name_offset + name_bytes;
+    // FILE_RENAME_INFO ends in a variable-length UTF-16 name. Use aligned, zeroed
+    // storage so RootDirectory is null and ReplaceIfExists is false.
+    let mut buffer = vec![0usize; size.max(size_of::<FILE_RENAME_INFO>()).div_ceil(size_of::<usize>())];
+    unsafe {
+        let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        (*info).FileNameLength = (name_bytes - size_of::<u16>()) as u32;
+        let name_target = buffer.as_mut_ptr().cast::<u8>().add(name_offset).cast::<u16>();
+        std::ptr::copy_nonoverlapping(name.as_ptr(), name_target, name.len());
+    }
+    check(
+        unsafe {
+            SetFileInformationByHandle(handle.as_raw_handle(), FileRenameInfo, buffer.as_ptr().cast(), size as u32)
+        },
+        "归档旧服务日志目录",
+    )
 }
 
 fn set_trigger(service: &Sc) -> Result<()> {
@@ -788,6 +887,7 @@ fn install_locked() -> Result<String> {
     let result = (|| {
         let source = std::env::current_exe().map_err(|e| e.to_string())?;
         let data = data_directory()?;
+        let archive = archive_data_directory_if_needed(&data)?;
         let _data = prepare_data_directory(&data)?;
         logs::Session::new(&data)?.write("安装自动应用服务")?;
         fs::copy(source, dir.join(EXE)).map_err(|e| e.to_string())?;
@@ -839,10 +939,14 @@ fn install_locked() -> Result<String> {
         )?;
         // Apply to an already-connected device too; a trigger may have raced this call.
         start_service(&service, "服务已安装，但首次启动失败；可关闭并卸载后重试")?;
-        Ok(format!(
+        let mut message = format!(
             "自动应用服务已安装，已请求启动。日志：{}",
             data.display()
-        ))
+        );
+        if let Some(archive) = archive {
+            message.push_str(&format!("\n旧日志已归档：{}", archive.display()));
+        }
+        Ok(message)
     })();
     // Only remove our freshly-created files if there is no registered service left.
     if result.is_err() && matches!(manager.open(SERVICE_QUERY_CONFIG), Ok(None)) {
@@ -875,17 +979,22 @@ fn uninstall_locked(remove_registered: bool) -> Result<String> {
         unregister_service(service, &dir)?;
     }
     let data = data_directory()?;
+    let archive = archive_data_directory_if_needed(&data)?;
     let mut cleaned_state = false;
-    if check_install_file(&data.join(UPDATE_START_PENDING))?
-        || check_install_file(&data.join(PAUSED))?
+    if archive.is_none() && (check_install_file(&data.join(UPDATE_START_PENDING))?
+        || check_install_file(&data.join(PAUSED))?)
     {
         let _data = open_data_directory(&data)?.ok_or("服务数据目录已不存在，请重试")?;
         for name in STATE_FILES {
             cleaned_state |= remove_install_file(&data.join(name))?;
         }
     }
-    if cleanup_install_directory(&dir)? || was_installed || cleaned_state {
-        Ok("自动应用已关闭并卸载，服务日志已保留。适配器当前运行时设置继续生效。".into())
+    if cleanup_install_directory(&dir)? || was_installed || cleaned_state || archive.is_some() {
+        let mut message = String::from("自动应用已关闭并卸载，服务日志已保留。适配器当前运行时设置继续生效。");
+        if let Some(archive) = archive {
+            message.push_str(&format!("\n旧日志已归档：{}", archive.display()));
+        }
+        Ok(message)
     } else {
         Ok("自动应用未安装".into())
     }
@@ -1743,6 +1852,44 @@ mod tests {
         fs::remove_file(install.join("unrelated")).unwrap();
         assert!(cleanup_install_directory(&install).unwrap());
         assert!(!cleanup_install_directory(&install).unwrap());
+    }
+
+    #[test]
+    #[ignore = "Requires elevated Windows on NTFS to exercise directory ACLs"]
+    fn reinstall_can_archive_explorer_grants_and_recreate_protected_data() {
+        for acl in [
+            w!("O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;AU)"),
+            w!("O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;AU)"),
+        ] {
+            let parent = tempfile::tempdir().unwrap();
+            let data = parent.path().join("data");
+            create_secure_directory(&data, acl).unwrap();
+            fs::write(data.join(LOG), b"old log").unwrap();
+            fs::write(data.join(PAUSED), b"old state").unwrap();
+            assert!(open_data_directory(&data).is_err());
+
+            let archive = archive_data_directory_if_needed(&data).unwrap().unwrap();
+            let _directory = prepare_data_directory(&data).unwrap();
+            assert_eq!(fs::read(archive.join(LOG)).unwrap(), b"old log");
+            assert_eq!(fs::read(archive.join(PAUSED)).unwrap(), b"old state");
+            assert!(!data.join(LOG).exists());
+            assert!(!data.join(PAUSED).exists());
+            assert!(archive_data_directory_if_needed(&data).unwrap().is_none());
+            assert!(open_data_directory(&data).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    #[ignore = "Requires elevated Windows on NTFS to exercise directory ACLs"]
+    fn recovery_leaves_unrecognized_data_in_place() {
+        let parent = tempfile::tempdir().unwrap();
+        let data = parent.path().join("data");
+        create_secure_directory(&data, w!("O:BAG:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;AU)")).unwrap();
+        fs::write(data.join(LOG), b"keep").unwrap();
+
+        assert!(archive_data_directory_if_needed(&data).unwrap().is_none());
+        assert!(prepare_data_directory(&data).is_err());
+        assert_eq!(fs::read(data.join(LOG)).unwrap(), b"keep");
     }
 
     fn report(uncertain: bool) -> backend::Report {

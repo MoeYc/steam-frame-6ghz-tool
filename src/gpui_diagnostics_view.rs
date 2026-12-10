@@ -125,18 +125,29 @@ impl Dashboard {
                     .child(Button::new("diagnostics-issues").label("只看异常").small()
                         .when(state.issues_only, |button| button.primary())
                         .on_click(cx.listener(|this, _, _, cx| this.set_diagnostic_filter(true, cx)))))
-                .child(Button::new("diagnostics-folder").label("在资源管理器中打开").small()
-                    .disabled(view.directory.is_none())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let diagnostics = &mut this.data.diagnostics;
-                        if let Some(dir) = &diagnostics.view().directory {
-                            diagnostics.action_error = logs::open_directory(dir).err();
-                        }
-                        cx.notify();
-                    }))))
+                .when(source == DiagnosticSource::WindowsService, |row| row
+                    .child(Button::new("diagnostics-export").label("导出程序和服务日志").small()
+                        .disabled(self.data.export_receiver.is_some())
+                        .on_click(cx.listener(|this, _, _, cx| { this.data.save(); cx.notify(); }))))
+                .when(source != DiagnosticSource::WindowsService, |row| row
+                    .child(Button::new("diagnostics-folder").label("在资源管理器中打开").small()
+                        .disabled(view.directory.is_none())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let diagnostics = &mut this.data.diagnostics;
+                            if let Some(dir) = &diagnostics.view().directory {
+                                diagnostics.action_error = logs::open_directory(dir).err();
+                            }
+                            cx.notify();
+                        })))))
             .child(Self::muted(summary))
             .child(Self::muted("按日志内容识别异常。预览最多显示最近 1,000 行、256 KiB。"))
             .children(history.notes.iter().map(|note| Self::muted(note.clone()).text_color(rgb(0x8a4b08))))
+            .when(source == DiagnosticSource::WindowsService, |panel| panel
+                .when_some(self.data.export_notice.as_ref(), |panel, (message, level)| {
+                    panel.child(Self::muted(message.clone())
+                        .when(*level == Level::Error, |text| text.text_color(rgb(ERROR)))
+                        .when(*level == Level::Warning, |text| text.text_color(rgb(0x8a4b08))))
+                }))
             .when_some(state.action_error.as_ref(), |panel, error| panel.child(Self::muted(error.clone()).text_color(rgb(ERROR))))
             .when_some(view.directory.as_ref(), |panel, dir| panel.child(Self::muted(dir.display().to_string()).truncate()))
             .children(state.legacy_directories().iter().enumerate().map(|(index, dir)| {
