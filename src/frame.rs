@@ -1,4 +1,5 @@
 //! Frame SSH operations. Config data is parsed locally and never evaluated as shell code.
+use crate::ssh_credentials::{self, SavedPassword, Target};
 use crate::windows_process::Process;
 use base64::{Engine, engine::general_purpose::{STANDARD, STANDARD_NO_PAD}};
 use serde::{Deserialize, Serialize};
@@ -527,38 +528,51 @@ pub fn probe(ip: Ipv4Addr) -> Result<Probe, String> {
     Ok(Probe { previous: hosts.0.get(&ip.to_string()).cloned(), fingerprint })
 }
 
-fn authenticate(session: &Session, credentials: &Credentials) -> Result<(), String> {
-    if session.userauth_password(&credentials.username, &credentials.password).is_err() {
-        struct PasswordPrompt<'a>(&'a str);
+pub(crate) fn load_ssh_password(target: Option<Target>) -> io::Result<Option<SavedPassword>> {
+    let target = match target {
+        Some(target) => target,
+        None => match ssh_credentials::last_target()? {
+            Some(target) => target,
+            None => return Ok(None),
+        },
+    };
+    let path = known_hosts_path().map_err(io::Error::other)?;
+    let mut hosts = known_hosts(&path).map_err(io::Error::other)?;
+    match hosts.0.remove(&target.ip.to_string()) {
+        Some(fingerprint) => ssh_credentials::load(target, fingerprint),
+        None => Ok(None),
+    }
+}
+
+fn authenticate(session: &Session, credentials: &Credentials) -> Result<bool, String> {
+    let password_supplied = if session.userauth_password(&credentials.username, &credentials.password).is_ok() {
+        true
+    } else {
+        struct PasswordPrompt<'a> {
+            password: &'a str,
+            supplied: bool,
+        }
         impl KeyboardInteractivePrompt for PasswordPrompt<'_> {
             fn prompt<'a>(&mut self, _: &str, _: &str, prompts: &[Prompt<'a>]) -> Vec<String> {
                 if prompts.len() == 1 && !prompts[0].echo {
-                    vec![self.0.to_string()]
+                    self.supplied = true;
+                    vec![self.password.to_string()]
                 } else {
                     vec![String::new(); prompts.len()]
                 }
             }
         }
+        let mut prompt = PasswordPrompt { password: &credentials.password, supplied: false };
         session.userauth_keyboard_interactive(
             &credentials.username,
-            &mut PasswordPrompt(&credentials.password),
+            &mut prompt,
         ).map_err(|_| "SSH 用户名或密码验证失败".to_string())?;
-    }
+        prompt.supplied
+    };
     if !session.authenticated() {
         return Err("SSH 验证未完成".into());
     }
-    Ok(())
-}
-
-pub fn diagnose_trusted_watcher(ip: Ipv4Addr, credentials: Credentials) -> Result<WatcherDiagnosis, String> {
-    let (session, fingerprint) = connect(ip)?;
-    match known_hosts(&known_hosts_path()?)?.0.get(&ip.to_string()) {
-        Some(saved) if saved == &fingerprint => {}
-        Some(_) => return Err("SSH 主机密钥已变化；拒绝发送密码".into()),
-        None => return Err("请先信任此头显的 SSH 主机指纹，再导出头显日志。".into()),
-    }
-    authenticate(&session, &credentials)?;
-    Ok(collect_watcher_diagnosis(&session, &credentials))
+    Ok(password_supplied)
 }
 
 pub struct WatcherDiagnosis {
@@ -569,14 +583,7 @@ pub struct WatcherDiagnosis {
     pub complete: bool,
 }
 
-pub fn diagnose_watcher(
-    ip: Ipv4Addr, expected: &str, previous: Option<&str>, credentials: Credentials,
-) -> Result<WatcherDiagnosis, String> {
-    let session = confirmed_session(ip, expected, previous, &credentials)?;
-    Ok(collect_watcher_diagnosis(&session, &credentials))
-}
-
-fn collect_watcher_diagnosis(session: &Session, credentials: &Credentials) -> WatcherDiagnosis {
+pub fn diagnose_watcher(session: &Session, credentials: &Credentials) -> WatcherDiagnosis {
     let independent = watcher_command(session, credentials, &watcher_export(), WATCH_LOG_EXPORT_LIMIT);
 
     // The journal also contains startup failures and records written while the
@@ -1389,30 +1396,51 @@ fn apply_settings(run: &mut impl FnMut(&str) -> Result<String, String>, changed:
         if after != plan.content { return Err("配置写入复查失败".into()); }
         confirm_regdom(run, REGDOM_VERIFY_WINDOW)
 }
-fn confirmed_session(ip: Ipv4Addr, expected: &str, previous: Option<&str>, credentials: &Credentials) -> Result<Session, String> {
-    let (session, fingerprint) = connect(ip)?;
-    if fingerprint != expected {
-        return Err("SSH 主机密钥在确认后发生变化；拒绝发送密码".into());
-    }
-    save_host(&known_hosts_path()?, ip, expected, previous)?;
-    authenticate(&session, credentials)?;
-    Ok(session)
+pub(crate) enum HostTrust<'a> {
+    Confirmed { expected: &'a str, previous: Option<&'a str> },
+    PreviouslyTrusted,
 }
 
-pub fn uninstall(ip: Ipv4Addr, expected: &str, previous: Option<&str>, credentials: Credentials) -> Result<(), CommandError> {
-    let session = confirmed_session(ip, expected, previous, &credentials).map_err(CommandError::Failed)?;
-    watcher_command(&session, &credentials, &watcher_uninstall(), COMMAND_OUTPUT_LIMIT)?;
+pub(crate) fn login(
+    ip: Ipv4Addr, trust: HostTrust<'_>, credentials: &Credentials, saved_fingerprint: Option<&str>,
+) -> Result<(Session, Option<String>), String> {
+    let (session, fingerprint) = connect(ip)?;
+    let path = known_hosts_path()?;
+    match trust {
+        HostTrust::Confirmed { expected, previous } => {
+            if fingerprint != expected {
+                return Err("SSH 主机密钥在确认后发生变化；拒绝发送密码".into());
+            }
+            if saved_fingerprint.is_some_and(|saved| saved != fingerprint) {
+                return Err("SSH 主机指纹已更改，请重新输入密码并核对指纹。".into());
+            }
+            save_host(&path, ip, expected, previous)?;
+        }
+        HostTrust::PreviouslyTrusted => {
+            match known_hosts(&path)?.0.get(&ip.to_string()) {
+                Some(saved) if saved == &fingerprint && saved_fingerprint.is_none_or(|key| key == fingerprint) => {}
+                Some(_) => return Err("SSH 主机密钥已变化；拒绝发送密码".into()),
+                None => return Err("请先信任此头显的 SSH 主机指纹，再导出头显日志。".into()),
+            }
+        }
+    }
+    let password_supplied = authenticate(&session, credentials)?;
+    Ok((session, password_supplied.then_some(fingerprint)))
+}
+
+pub fn uninstall(session: &Session, credentials: &Credentials) -> Result<(), CommandError> {
+    watcher_command(session, credentials, &watcher_uninstall(), COMMAND_OUTPUT_LIMIT)?;
     Ok(())
 }
 
-pub fn execute(ip: Ipv4Addr, expected: &str, previous: Option<&str>, credentials: Credentials, mut emit: impl FnMut(String)) -> Outcome {
+pub fn execute(session: Result<Session, String>, credentials: &Credentials, mut emit: impl FnMut(String)) -> Outcome {
     // Redact complete lines, including secrets split across SSH read chunks.
     let mut log = |line| emit(credentials.redact(line));
     let mut changed = false;
     let mut abnormal = false;
     let mut unconfirmed = false;
     let result = (|| -> Result<(), String> {
-        let session = confirmed_session(ip, expected, previous, &credentials)?;
+        let session = session?;
 
         log("SSH 登录成功；检查环境…".into());
         let mut run = |code: &str| -> Result<String, String> {

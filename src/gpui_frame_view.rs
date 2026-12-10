@@ -1,6 +1,6 @@
 use gpui_kit::{prelude::*, *};
 use std::io::Write;
-use gpui_kit::component::{Disableable, Icon, Sizable, button::{Button, ButtonVariants}, checkbox::Checkbox, input::{Input, InputState}, scroll::ScrollableElement};
+use gpui_kit::component::{Disableable, Icon, Sizable, button::{Button, ButtonVariants}, checkbox::Checkbox, input::{Input, InputEvent, InputState}, scroll::ScrollableElement};
 
 const INK: u32 = 0x1f3445;
 const MUTED: u32 = 0x526c7c;
@@ -13,6 +13,9 @@ pub(crate) struct FrameView {
     ip: Entity<InputState>,
     username: Entity<InputState>,
     password: Entity<InputState>,
+    password_fingerprint: Option<String>,
+    password_load: Option<Task<()>>,
+    visible: bool,
     result_scroll: ScrollHandle,
     export_receiver: Option<Receiver<logs::ExportResult>>,
     service_export_receiver: Option<Receiver<Result<Option<std::path::PathBuf>, String>>>,
@@ -23,11 +26,13 @@ impl FrameView {
         demo: bool, log: Option<logs::GuiLog>, log_directory: Result<PathBuf, String>,
         window: &mut Window, cx: &mut Context<Self>,
     ) -> Self {
-        cx.spawn(async move |this, cx| loop {
-            let Some(this) = this.upgrade() else { break };
-            let interval = this.update(cx, |view, cx| {
+        cx.spawn_in(window, async move |this, cx| loop {
+            let Ok(interval) = cx.update(|window, cx| this.update(cx, |view, cx| {
                 let workflow_changed = view.workflow.poll();
                 let export_finished = view.poll_exports();
+                if !view.workflow.busy() && std::mem::take(&mut view.workflow.restore_password) {
+                    view.restore_target_password(window, cx);
+                }
                 let lines = view.workflow.take_log();
                 let logs_changed = !lines.is_empty();
                 share_logs(lines);
@@ -36,45 +41,111 @@ impl FrameView {
                 }
                 if view.workflow.scan.is_some() { std::time::Duration::from_millis(16) }
                 else { std::time::Duration::from_millis(180) }
-            });
+            })) else { break };
+            let Ok(interval) = interval else { break };
             cx.background_executor().timer(interval).await;
         }).detach();
         let mut workflow = FrameUi::new(demo, log_directory);
         workflow.log = log;
-        Self {
+        let mut view = Self {
             workflow,
             ip: cx.new(|cx| InputState::new(window, cx)),
             username: cx.new(|cx| InputState::new(window, cx).default_value("steamos")),
             password: cx.new(|cx| InputState::new(window, cx).masked(true)),
+            password_fingerprint: None,
+            password_load: None,
+            visible: true,
             result_scroll: ScrollHandle::new(),
             export_receiver: None,
             service_export_receiver: None,
+        };
+        for field in [&view.ip, &view.username] {
+            cx.subscribe_in(field, window, |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.target_changed(window, cx);
+                }
+            }).detach();
         }
+        cx.subscribe_in(&view.password, window, |this, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.password_load.take();
+                if this.password_is_empty(cx) {
+                    this.password_fingerprint = None;
+                }
+            }
+        }).detach();
+        view.load_password(None, window, cx);
+        view
+    }
+    fn target(&self, cx: &App) -> Option<Target> {
+        Target::from_fields(self.ip.read(cx).value().as_str(), self.username.read(cx).value().as_str())
+    }
+    fn password_is_empty(&self, cx: &App) -> bool {
+        self.password.read(cx).text().len() == 0
+    }
+    fn restore_target_password(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if let Some(target) = self.target(cx) {
+            self.load_password(Some(target), window, cx);
+        }
+    }
+    fn load_password(&mut self, target: Option<Target>, window: &Window, cx: &mut Context<Self>) {
+        if !self.visible || self.workflow.demo || self.workflow.busy()
+            || self.service_export_receiver.is_some() || !self.password_is_empty(cx)
+        {
+            return;
+        }
+        let last_target = target.is_none();
+        self.password_load = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { frame::load_ssh_password(target) }).await;
+            let _ = cx.update(|window, cx| this.update(cx, |view, cx| match result {
+                Ok(Some(saved)) if view.password_is_empty(cx)
+                    && (last_target || view.target(cx).as_ref() == Some(&saved.target)) =>
+                {
+                    if last_target {
+                        view.ip.update(cx, |field, cx| field.set_value(saved.target.ip.to_string(), window, cx));
+                        view.username.update(cx, |field, cx| field.set_value(saved.target.username, window, cx));
+                    }
+                    view.password.update(cx, |field, cx| field.set_value(saved.password.as_str(), window, cx));
+                    view.password_fingerprint = Some(saved.fingerprint);
+                }
+                Err(error) => view.workflow.record(format!("[WARN] 无法从 Windows 凭据管理器读取 SSH 密码：{error}")),
+                _ => {}
+            }));
+        }));
+    }
+    fn target_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.password_load.take();
+        if self.password_fingerprint.is_some() {
+            self.clear_password_input(window, cx);
+        }
+        self.restore_target_password(window, cx);
     }
     fn sync_fields(&mut self, cx: &App) {
         self.workflow.ip = self.ip.read(cx).value().to_string();
         self.workflow.username = self.username.read(cx).value().to_string();
         self.workflow.password = self.password.read(cx).unmask_value().to_string();
+        self.workflow.password_fingerprint = self.password_fingerprint.take();
     }
-    fn clear_passwords(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn clear_password_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.password_load.take();
+        self.password_fingerprint = None;
         self.password.update(cx, |field, cx| field.set_value("", window, cx));
     }
     fn choose_ip(&mut self, ip: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.workflow.busy() { return; }
         self.ip.update(cx, |field, cx| field.set_value(ip, window, cx));
-        self.workflow.preview = None;
+        self.target_changed(window, cx);
         cx.notify();
     }
     fn run_probe(&mut self, action: FrameAction, window: &mut Window, cx: &mut Context<Self>) {
         if self.workflow.busy() || self.workflow.demo || self.service_export_receiver.is_some() { return; }
         self.sync_fields(cx);
-        self.clear_passwords(window, cx);
+        self.clear_password_input(window, cx);
         self.workflow.probe(action);
         cx.notify();
     }
-    fn run_execute(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn run_execute(&mut self, cx: &mut Context<Self>) {
         if !self.workflow.trust_new { return; }
-        self.clear_passwords(window, cx);
         self.workflow.execute();
         cx.notify();
     }
@@ -100,13 +171,24 @@ impl FrameView {
             || self.workflow.service_log_export.is_some()
     }
 
-    pub(crate) fn cancel_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn show(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.visible {
+            self.visible = true;
+            self.restore_target_password(window, cx);
+        }
+    }
+    pub(crate) fn hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.visible = false;
+        self.cancel_preview(window, cx);
+    }
+    fn cancel_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // A pending handshake may finish after leaving the page; discard its reply.
         if !self.workflow.password.is_empty() { self.workflow.receiver = None; }
         self.workflow.preview = None;
-        self.workflow.password.zeroize();
+        self.workflow.clear_password();
         if !self.workflow.busy() { self.workflow.status.clear(); }
-        self.clear_passwords(window, cx);
+        self.clear_password_input(window, cx);
+        self.restore_target_password(window, cx);
         cx.notify();
     }
     fn export_log(&mut self) {
@@ -132,7 +214,7 @@ impl FrameView {
     fn export_service_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.workflow.busy() || self.workflow.demo || self.service_export_receiver.is_some() { return; }
         self.sync_fields(cx);
-        self.clear_passwords(window, cx);
+        self.clear_password_input(window, cx);
         let (tx, rx) = std::sync::mpsc::channel();
         self.service_export_receiver = Some(rx);
         std::thread::spawn(move || {
@@ -172,15 +254,19 @@ impl FrameView {
             match result {
                 Ok(Some(path)) => {
                     if self.workflow.busy() {
-                        self.workflow.password.zeroize();
+                        self.workflow.clear_password();
                         self.workflow.service_export_error("当前操作尚未完成，请稍后重试导出。".into());
                     } else {
                         self.workflow.export_service_log(path);
                     }
                 }
-                Ok(None) => self.workflow.password.zeroize(),
+                Ok(None) => {
+                    self.workflow.clear_password();
+                    self.workflow.restore_password = true;
+                }
                 Err(error) => {
-                    self.workflow.password.zeroize();
+                    self.workflow.clear_password();
+                    self.workflow.restore_password = true;
                     self.workflow.service_export_error(format!("日志导出失败。 {error}"));
                 }
             }
@@ -261,7 +347,7 @@ impl Render for FrameView {
                 .child(div().flex().gap_3()
                     .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap_1().child(Self::label("用户名")).child(Self::input("username", &self.username, busy, cx)))
                     .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap_1().child(Self::label("SSH 密码")).child(Self::input("ssh-password", &self.password, busy, cx))))
-                .child(Self::muted("程序不会收集、保存或上传你的密码；仅在本机内存用于本次 SSH / sudo 验证，不写入日志。"))
+                .child(Self::muted("SSH 登录成功后，密码会保存到 Windows 凭据管理器，并在下次使用此头显和账号时自动填入。"))
                 .child(Self::muted("将在头显安装自动维护：开机或区域变化时按需恢复 US。"))
                 .child(div().flex().items_center().justify_end().gap_2()
                     .child(Button::new("export-service-log").label("导出头显日志")
@@ -313,7 +399,7 @@ impl Render for FrameView {
                     .child(Button::new("execute").label(if uninstall { "确认卸载" }
                         else if changed { "重新信任并继续" } else { "信任并继续" }).primary()
                         .disabled(!self.workflow.trust_new)
-                        .on_click(cx.listener(|this, _, window, cx| this.run_execute(window, cx)))));
+                        .on_click(cx.listener(|this, _, _, cx| this.run_execute(cx)))));
             page = page.child(div().absolute().inset_0().occlude().bg(rgba(0x1f3445b0)).px_4().flex().items_center().justify_center().child(confirmation));
         }
         if let Some(error) = self.workflow.error_dialog.clone() {

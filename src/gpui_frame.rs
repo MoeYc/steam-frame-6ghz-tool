@@ -1,5 +1,6 @@
 use crate::frame::{self, Candidate, Credentials, Network, Outcome, Probe, Scan};
 use crate::logs::{self, RecentLines};
+use crate::ssh_credentials::{self, Target};
 use std::{net::Ipv4Addr, path::PathBuf, sync::atomic::Ordering, sync::mpsc::{self, Receiver}, thread};
 use zeroize::Zeroize;
 use std::sync::{Mutex, OnceLock};
@@ -26,7 +27,22 @@ enum Event {
     Execute(Outcome),
     Uninstall(Result<(), frame::CommandError>),
     Diagnose(Result<crate::diagnostics::WatcherResult, String>),
+    PasswordSaved(std::io::Result<()>),
+    ServiceLogExport(Result<(PathBuf, bool), String>),
 }
+
+fn login_and_save(
+    ip: Ipv4Addr, trust: frame::HostTrust<'_>, credentials: &Credentials,
+    saved_fingerprint: Option<&str>, report: impl FnOnce(Event),
+) -> Result<ssh2::Session, String> {
+    let (session, verified_fingerprint) = frame::login(ip, trust, credentials, saved_fingerprint)?;
+    if let Some(fingerprint) = verified_fingerprint {
+        let target = Target { ip, username: credentials.username.clone() };
+        report(Event::PasswordSaved(ssh_credentials::save(&target, &fingerprint, &credentials.password)));
+    }
+    Ok(session)
+}
+
 pub struct FrameUi {
     scan: Option<Scan>,
     rescan_pending: bool,
@@ -37,8 +53,10 @@ pub struct FrameUi {
     ip: String,
     username: String,
     password: String,
+    password_fingerprint: Option<String>,
+    restore_password: bool,
     receiver: Option<Receiver<Event>>,
-    service_log_export: Option<Receiver<Result<(PathBuf, bool), String>>>,
+    service_log_export: Option<Receiver<Event>>,
     preview: Option<(FrameAction, Ipv4Addr, String, Probe)>,
     trust_new: bool,
     status: String,
@@ -70,6 +88,8 @@ impl FrameUi {
             ip: String::new(),
             username: "steamos".into(),
             password: String::new(),
+            password_fingerprint: None,
+            restore_password: false,
             receiver: None,
             service_log_export: None,
             preview: None,
@@ -92,6 +112,10 @@ impl FrameUi {
             this.scan();
         }
         this
+    }
+    fn clear_password(&mut self) {
+        self.password.zeroize();
+        self.password_fingerprint = None;
     }
     fn scan(&mut self) {
         if self.demo {
@@ -191,13 +215,18 @@ impl FrameUi {
             }
         }
         loop {
-            match self.receiver.as_ref().map(|rx| rx.try_recv()) {
+            match self.receiver.as_ref().or(self.service_log_export.as_ref()).map(|rx| rx.try_recv()) {
                 Some(Ok(Event::Probe(action, ip, username, result))) => {
                     self.receiver = None;
                     match result {
                         Ok(probe)
                             if self.ip.trim() == ip.to_string() && self.username.trim() == username =>
                         {
+                            if self.password_fingerprint.as_ref().is_some_and(|key| key != &probe.fingerprint) {
+                                self.connection_error(action, "SSH 主机指纹已更改，请重新输入密码并核对指纹。".into());
+                                changed = true;
+                                continue;
+                            }
                             self.trust_new = probe.previous.as_deref() == Some(probe.fingerprint.as_str());
                             self.preview = Some((action, ip, username, probe));
                             self.status_error = false;
@@ -214,9 +243,13 @@ impl FrameUi {
                 Some(Ok(Event::Log(line))) => {
                     self.record(line);
                 }
+                Some(Ok(Event::PasswordSaved(result))) => match result {
+                    Ok(()) => self.restore_password = true,
+                    Err(error) => self.record(format!("[WARN] 无法将 SSH 密码保存到 Windows 凭据管理器：{error}")),
+                },
                 Some(Ok(Event::Execute(outcome))) => {
                     self.receiver = None;
-                    self.password.zeroize();
+                    self.clear_password();
                     self.result = Some(outcome.result);
                     self.status = outcome.result.message().into();
                     self.status_error = outcome.error.is_some();
@@ -227,7 +260,7 @@ impl FrameUi {
                 }
                 Some(Ok(Event::Uninstall(result))) => {
                     self.receiver = None;
-                    self.password.zeroize();
+                    self.clear_password();
                     match result {
                         Ok(()) => {
                             self.status = "头显自启服务已卸载，服务文件和独立日志已清理。".into();
@@ -245,25 +278,24 @@ impl FrameUi {
                     self.receiver = None;
                     self.finish_diagnosis(result);
                 }
+                Some(Ok(Event::ServiceLogExport(result))) => {
+                    self.service_log_export = None;
+                    self.clear_password();
+                    match result {
+                        Ok((path, complete)) => self.service_export_dialog = Some(logs::export_message(&path, complete)),
+                        Err(error) => self.service_export_error(format!("导出头显日志失败。{error}")),
+                    }
+                }
                 Some(Err(mpsc::TryRecvError::Disconnected)) => {
-                    self.receiver = None;
-                    self.error("连接线程意外结束；结果未知，请在头显上检查。".into());
+                    if self.service_log_export.take().is_some() {
+                        self.clear_password();
+                        self.service_export_error("日志导出线程意外结束。".into());
+                    } else {
+                        self.receiver = None;
+                        self.error("连接线程意外结束；结果未知，请在头显上检查。".into());
+                    }
                 }
                 _ => break,
-            }
-            changed = true;
-        }
-        let exported = self.service_log_export.as_ref().and_then(|rx| match rx.try_recv() {
-            Ok(result) => Some(result),
-            Err(mpsc::TryRecvError::Disconnected) => Some(Err("日志导出线程意外结束。".into())),
-            Err(mpsc::TryRecvError::Empty) => None,
-        });
-        if let Some(result) = exported {
-            self.service_log_export = None;
-            self.password.zeroize();
-            match result {
-                Ok((path, complete)) => self.service_export_dialog = Some(logs::export_message(&path, complete)),
-                Err(error) => self.service_export_error(format!("导出头显日志失败。{error}")),
             }
             changed = true;
         }
@@ -271,7 +303,7 @@ impl FrameUi {
     }
     fn error(&mut self, error: String) {
         self.preview = None;
-        self.password.zeroize();
+        self.clear_password();
         self.result = Some(frame::SetupResult::Failed);
         self.error_dialog = Some(error.clone());
         self.status = error.clone();
@@ -287,7 +319,7 @@ impl FrameUi {
     }
     fn finish_diagnosis(&mut self, result: Result<crate::diagnostics::WatcherResult, String>) {
         self.preview = None;
-        self.password.zeroize();
+        self.clear_password();
         self.status = "头显自启诊断已返回，详情见「运行诊断」。".into();
         self.status_error = result.is_err();
         let message = match &result {
@@ -337,6 +369,7 @@ impl FrameUi {
             password: std::mem::take(&mut self.password),
             sudo_password: String::new(),
         };
+        let saved_fingerprint = self.password_fingerprint.take();
         self.status = match action {
             FrameAction::Setup => "正在通过 SSH 设置并复查…",
             FrameAction::Uninstall => "正在卸载头显自启服务…",
@@ -347,14 +380,19 @@ impl FrameUi {
         self.receiver = Some(rx);
         let log_directory = self.log_directory.clone();
         thread::spawn(move || {
+            let trust = frame::HostTrust::Confirmed {
+                expected: &preview.fingerprint, previous: preview.previous.as_deref(),
+            };
+            let session = login_and_save(ip, trust, &credentials, saved_fingerprint.as_deref(), |event| {
+                let _ = tx.send(event);
+            });
             let result = match action {
-                FrameAction::Setup => Event::Execute(frame::execute(ip, &preview.fingerprint,
-                    preview.previous.as_deref(), credentials,
+                FrameAction::Setup => Event::Execute(frame::execute(session, &credentials,
                     |line| { let _ = tx.send(Event::Log(line)); })),
-                FrameAction::Uninstall => Event::Uninstall(frame::uninstall(ip, &preview.fingerprint,
-                    preview.previous.as_deref(), credentials)),
-                FrameAction::Diagnose => Event::Diagnose(frame::diagnose_watcher(ip, &preview.fingerprint,
-                    preview.previous.as_deref(), credentials).map(|snapshot| {
+                FrameAction::Uninstall => Event::Uninstall(session.map_err(frame::CommandError::Failed)
+                    .and_then(|session| frame::uninstall(&session, &credentials))),
+                FrameAction::Diagnose => Event::Diagnose(session.map(|session| {
+                        let snapshot = frame::diagnose_watcher(&session, &credentials);
                         crate::diagnostics::WatcherResult::collect(ip.to_string(), snapshot, log_directory)
                     }).map_err(|error| format!("头显 {ip}：{error}"))),
             };
@@ -365,12 +403,12 @@ impl FrameUi {
         if self.busy() { return; }
         let Ok(ip) = self.ip.trim().parse::<Ipv4Addr>() else {
             self.service_export_error("请输入有效的 IPv4 地址。".into());
-            self.password.zeroize();
+            self.clear_password();
             return;
         };
         if self.username.trim().is_empty() || self.password.is_empty() {
             self.service_export_error("请填写用户名和 SSH 密码。".into());
-            self.password.zeroize();
+            self.clear_password();
             return;
         }
         let credentials = Credentials {
@@ -378,14 +416,19 @@ impl FrameUi {
             password: std::mem::take(&mut self.password),
             sudo_password: String::new(),
         };
+        let saved_fingerprint = self.password_fingerprint.take();
         let (tx, rx) = mpsc::channel();
         self.service_log_export = Some(rx);
         thread::spawn(move || {
-            let result = frame::diagnose_trusted_watcher(ip, credentials).and_then(|snapshot| {
+            let result = login_and_save(
+                ip, frame::HostTrust::PreviouslyTrusted, &credentials, saved_fingerprint.as_deref(),
+                |event| { let _ = tx.send(event); },
+            ).and_then(|session| {
+                let snapshot = frame::diagnose_watcher(&session, &credentials);
                 crate::diagnostics::export_watcher_snapshot(&path, &ip.to_string(), &snapshot)
                     .map(|complete| (path, complete))
             });
-            let _ = tx.send(result);
+            let _ = tx.send(Event::ServiceLogExport(result));
         });
     }
     fn service_export_error(&mut self, error: String) {
@@ -459,7 +502,7 @@ mod error_tests {
         ui.password = "secret".into();
         let (tx, rx) = mpsc::channel();
         ui.service_log_export = Some(rx);
-        tx.send(Err("unavailable".into())).unwrap();
+        tx.send(Event::ServiceLogExport(Err("unavailable".into()))).unwrap();
         ui.poll();
         assert_eq!(ui.result, Some(frame::SetupResult::Success));
         assert!(ui.password.is_empty());
@@ -504,6 +547,24 @@ mod error_tests {
         assert_eq!(ui.password, "secret");
         ui.probe(FrameAction::Setup);
         assert!(ui.receiver.is_none());
+    }
+
+    #[test]
+    fn autofilled_password_is_discarded_when_host_key_changes() {
+        let mut ui = demo_ui();
+        ui.ip = "192.0.2.1".into();
+        ui.password = "saved-secret".into();
+        ui.password_fingerprint = Some("SHA256:old".into());
+        let (tx, rx) = mpsc::channel();
+        ui.receiver = Some(rx);
+        tx.send(Event::Probe(FrameAction::Setup, ui.ip.parse().unwrap(), "steamos".into(), Ok(frame::Probe {
+            fingerprint: "SHA256:new".into(),
+            previous: Some("SHA256:old".into()),
+        }))).unwrap();
+        ui.poll();
+        assert!(!ui.busy());
+        assert!(ui.password.is_empty() && ui.password_fingerprint.is_none());
+        assert!(ui.error_dialog.as_deref().unwrap().contains("重新输入密码"));
     }
 
     #[test]

@@ -11,6 +11,7 @@ mod paths;
 mod protocol;
 mod service;
 mod settings;
+mod ssh_credentials;
 mod ui_log;
 mod windows_process;
 

@@ -48,7 +48,9 @@ impl Dashboard {
         Self { data: App::new(demo, program_log, directories), modal: None, page: Page::Local, frame: None, adapter_menu: false, close_blocked: false, log_scroll: ScrollHandle::new() }
     }
     fn show_headset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.frame.is_none() {
+        if let Some(frame) = &self.frame {
+            frame.update(cx, |view, cx| view.show(window, cx));
+        } else {
             self.frame = Some(cx.new(|cx| crate::gpui_frame::FrameView::new(
                 self.data.demo, self.data.program_log.clone(), self.data.gui_log_directories.active.clone(), window, cx,
             )));
@@ -60,7 +62,7 @@ impl Dashboard {
     }
     fn show_local(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(frame) = &self.frame {
-            frame.update(cx, |view, cx| view.cancel_preview(window, cx));
+            frame.update(cx, |view, cx| view.hide(window, cx));
         }
         self.page = Page::Local;
         self.adapter_menu = false;
@@ -91,7 +93,7 @@ impl Dashboard {
 
     fn clear_headset_secrets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(frame) = &self.frame {
-            frame.update(cx, |view, cx| view.cancel_preview(window, cx));
+            frame.update(cx, |view, cx| view.hide(window, cx));
         }
     }
     fn confirmation_blocked(&self, modal: MainModal) -> bool {
