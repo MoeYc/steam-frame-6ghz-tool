@@ -229,6 +229,7 @@ pub enum SettingOutcome {
     Applied,
     Rejected,
     NotApplied,
+    PartiallyApplied,
     Uncertain,
 }
 
@@ -268,14 +269,29 @@ fn set_and_check(t: &mut impl Transport, before: &Status, delay: Duration) -> Op
     let after = read_status(t, delay);
     let outcome = match &after {
         Ok(state) if accepted && state.manual_us_supported() => SettingOutcome::Applied,
-        Ok(state) if accepted && state.country_known() => SettingOutcome::NotApplied,
-        Ok(state)
-            if rejected
-                && state.country_known()
+        Ok(state) => {
+            let before_six = before.six_ghz();
+            let after_six = state.six_ghz();
+            let country_comparable = before.country_known() && state.country_known();
+            let six_comparable = before_six.is_some() && after_six.is_some();
+            let unchanged = country_comparable
                 && state.country == before.country
-                && state.six_ghz() == before.six_ghz() =>
-        {
-            SettingOutcome::Rejected
+                && six_comparable
+                && after_six == before_six;
+            if unchanged {
+                if accepted {
+                    SettingOutcome::NotApplied
+                } else {
+                    SettingOutcome::Rejected
+                }
+            } else if accepted
+                && ((country_comparable && state.country != before.country)
+                    || (six_comparable && after_six != before_six))
+            {
+                SettingOutcome::PartiallyApplied
+            } else {
+                SettingOutcome::Uncertain
+            }
         }
         _ => SettingOutcome::Uncertain,
     };
@@ -462,9 +478,26 @@ mod tests {
             (
                 Mock {
                     country: *b"CN",
+                    info: "6G Info\n6G NOT Support",
                     ..Mock::new()
                 },
                 SettingOutcome::NotApplied,
+                true,
+            ),
+            (
+                Mock {
+                    info: "6G Info\n6G NOT Support",
+                    ..Mock::new()
+                },
+                SettingOutcome::PartiallyApplied,
+                true,
+            ),
+            (
+                Mock {
+                    country: *b"CN",
+                    ..Mock::new()
+                },
+                SettingOutcome::PartiallyApplied,
                 true,
             ),
             (

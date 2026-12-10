@@ -2,6 +2,7 @@ use crate::protocol::{self, Command, Result, SettingOutcome, Status, Transport};
 use crate::windows_process::{self, Process};
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::Cell,
     io::{self, Read, Write},
     path::PathBuf,
     ptr::{null, null_mut},
@@ -9,7 +10,11 @@ use std::{
 };
 use windows_sys::{
     Win32::{
-        Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE},
+        Foundation::{
+            CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BUSY,
+            ERROR_NDIS_ADAPTER_NOT_READY, ERROR_NOT_READY, ERROR_RETRY, ERROR_SERVICE_NOT_ACTIVE,
+            GetLastError, HANDLE,
+        },
         NetworkManagement::WiFi::*,
         System::{
             SystemInformation::{GetSystemDirectoryW, GetSystemTime, GetWindowsDirectoryW},
@@ -96,6 +101,7 @@ pub struct Adapter {
     pub name: String,
     pub pnp: String,
     pub service: String,
+    pub driver_pending: bool,
     pub compatibility: std::result::Result<String, String>,
 }
 impl Adapter {
@@ -151,6 +157,19 @@ fn supported_hardware(pnp: &str, service: &str) -> bool {
     steam_frame_hardware(pnp) && service.eq_ignore_ascii_case("rtwlanuval")
 }
 
+fn driver_pending(service: &str, path: Option<&str>) -> bool {
+    service.is_empty()
+        || (service.eq_ignore_ascii_case("rtwlanuval") && path.is_none_or(|p| p.trim().is_empty()))
+}
+
+fn retryable_status_error(code: u32) -> bool {
+    matches!(
+        code,
+        ERROR_NOT_READY | ERROR_NDIS_ADAPTER_NOT_READY | ERROR_BUSY | ERROR_RETRY
+            | ERROR_SERVICE_NOT_ACTIVE
+    )
+}
+
 fn driver_compatibility(pnp: &str, service: &str, path_matches: bool) -> Result<String> {
     if !supported_hardware(pnp, service) {
         return Err("适配器需要使用 Valve USB 的 rtwlanuval 驱动服务。".into());
@@ -204,22 +223,21 @@ fn enumerate_local() -> Result<Vec<(Adapter, GUID)>> {
             continue;
         }
         let service = item.and_then(|r| r.service.clone()).unwrap_or_default();
-        let path_matches = item
-            .and_then(|r| r.driver_path.as_deref())
-            .is_some_and(|path| {
-                let path = path.trim().trim_matches('"').to_ascii_lowercase();
-                let expected = system_dir().map(|p| {
-                    p.join("drivers/rtwlanuval.sys")
-                        .to_string_lossy()
-                        .replace('/', "\\")
-                        .to_ascii_lowercase()
-                });
-                let expanded = path.replace(
-                    "\\systemroot\\",
-                    &format!("{}\\", windows_dir().display()).to_ascii_lowercase(),
-                );
-                expected.is_ok_and(|p| expanded.trim_start_matches("\\??\\") == p)
+        let driver_path = item.and_then(|r| r.driver_path.as_deref());
+        let path_matches = driver_path.is_some_and(|path| {
+            let path = path.trim().trim_matches('"').to_ascii_lowercase();
+            let expected = system_dir().map(|p| {
+                p.join("drivers/rtwlanuval.sys")
+                    .to_string_lossy()
+                    .replace('/', "\\")
+                    .to_ascii_lowercase()
             });
+            let expanded = path.replace(
+                "\\systemroot\\",
+                &format!("{}\\", windows_dir().display()).to_ascii_lowercase(),
+            );
+            expected.is_ok_and(|p| expanded.trim_start_matches("\\??\\") == p)
+        });
         let compatibility = driver_compatibility(&pnp, &service, path_matches);
         let len = entry
             .strInterfaceDescription
@@ -231,6 +249,7 @@ fn enumerate_local() -> Result<Vec<(Adapter, GUID)>> {
                 id,
                 name: String::from_utf16_lossy(&entry.strInterfaceDescription[..len]),
                 pnp,
+                driver_pending: driver_pending(&service, driver_path),
                 service,
                 compatibility,
             },
@@ -273,6 +292,8 @@ struct Driver {
     wlan: Wlan,
     guid: GUID,
     logs: Vec<String>,
+    last_error: Option<u32>,
+    write_permitted: bool,
 }
 impl Transport for Driver {
     fn exchange(&mut self, command: Command) -> Result<Vec<u8>> {
@@ -293,6 +314,7 @@ impl Transport for Driver {
             if permit != [1] {
                 return Err("未取得写入许可".into());
             }
+            self.write_permitted = true;
         }
         let code = unsafe {
             WlanIhvControl(
@@ -306,6 +328,9 @@ impl Transport for Driver {
                 &mut returned,
             )
         };
+        if code != 0 {
+            self.last_error = Some(code);
+        }
         self.logs.push(format!(
             "{} {command:?}: result={code}, bytes={returned}",
             timestamp()
@@ -325,21 +350,28 @@ impl Transport for Driver {
 const READY: &[u8] = b"ready-to-write\n";
 const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum Outcome {
+    Normal,
+    NotReady,
+    ConfirmedFailure,
+    PartiallyApplied,
+    Uncertain,
+    Cancelled,
+}
+
 #[derive(Deserialize, Serialize)]
 pub struct Report {
     pub status: Result<Status>,
     pub logs: Vec<String>,
-    pub uncertain: bool,
-    #[serde(default)]
-    pub confirmed_failure: bool,
+    pub outcome: Outcome,
 }
 impl Report {
-    fn failure(error: String, uncertain: bool) -> Self {
+    fn failure(error: String, outcome: Outcome) -> Self {
         Self {
             logs: vec![format!("[ERROR] {error}")],
             status: Err(error),
-            uncertain,
-            confirmed_failure: false,
+            outcome,
         }
     }
 }
@@ -363,13 +395,14 @@ pub fn operate(selected: &Adapter, set_us: bool) -> Report {
     supervise(
         selected,
         if set_us { "manual" } else { "status" },
+        None,
         || false,
         |submit| submit(),
     )
     .unwrap_or_else(|| {
         Report::failure(
             "另一实例正在操作。请关闭其他诊断工具，稍后重试查看状态。".into(),
-            false,
+            Outcome::Normal,
         )
     })
 }
@@ -380,15 +413,17 @@ pub(crate) type AuthorizeCommit<'a> =
 /// None means another instance holds the lock; no device API has been called.
 pub fn try_auto_operate(
     selected: &Adapter,
+    ready_deadline: Instant,
     stopping: impl Fn() -> bool,
     authorize: &mut AuthorizeCommit<'_>,
 ) -> Option<Report> {
-    supervise(selected, "automatic", stopping, authorize)
+    supervise(selected, "automatic", Some(ready_deadline), stopping, authorize)
 }
 
 fn supervise(
     selected: &Adapter,
     mode: &str,
+    ready_deadline: Option<Instant>,
     stopping: impl Fn() -> bool,
     authorize: impl FnOnce(&mut dyn FnMut() -> io::Result<()>) -> io::Result<()>,
 ) -> Option<Report> {
@@ -403,23 +438,44 @@ fn supervise(
     });
     let process = match process {
         Ok(process) => process,
-        Err(e) => return Some(Report::failure(format!("无法启动驱动辅助进程：{e}"), false)),
+        Err(e) => return Some(Report::failure(format!("无法启动驱动辅助进程：{e}"), Outcome::Normal)),
     };
     let mut authorize = Some(authorize);
-    let mut committed = false;
-    let output = process.wait(deadline, (OUTPUT_LIMIT, 4096), stopping, |stdout, input| {
-        if let Some(mut input) = input.take_if(|_| stdout.starts_with(READY)) {
-            let authorize = authorize
-                .take()
-                .ok_or_else(|| io::Error::other("重复请求写入许可"))?;
-            authorize(&mut || {
-                // Once authorized, loss of the reply cannot establish whether the driver wrote.
-                committed = true;
-                input.write_all(&[1])
-            })?;
-        }
-        Ok(())
-    });
+    let committed = Cell::new(false);
+    let cancelled = Cell::new(false);
+    let readiness_expired = || {
+        !committed.get() && ready_deadline.is_some_and(|end| Instant::now() >= end)
+    };
+    let output = process.wait(
+        deadline,
+        (OUTPUT_LIMIT, 4096),
+        || {
+            let stop = stopping();
+            cancelled.set(stop);
+            stop || readiness_expired()
+        },
+        |stdout, input| {
+            if let Some(mut input) = input.take_if(|_| stdout.starts_with(READY)) {
+                if readiness_expired() {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "等待适配器就绪超时"));
+                }
+                let authorize = authorize
+                    .take()
+                    .ok_or_else(|| io::Error::other("重复请求写入许可"))?;
+                let result = authorize(&mut || {
+                    // Once authorized, loss of the reply cannot establish whether the driver wrote.
+                    committed.set(true);
+                    input.write_all(&[1])
+                });
+                if result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::Interrupted) && stopping() {
+                    cancelled.set(true);
+                }
+                result?;
+            }
+            Ok(())
+        },
+    );
+    let committed = committed.get();
     match output {
         Ok(mut output) => {
             if let Some(rest) = output.stdout.strip_prefix(READY) {
@@ -427,26 +483,35 @@ fn supervise(
             }
             match decode_worker_output::<Option<Report>>(&output) {
                 Ok(Some(mut report)) => {
-                    report.uncertain &= committed;
+                    if !committed && report.outcome == Outcome::Uncertain {
+                        report.outcome = Outcome::Normal;
+                    }
                     Some(report)
                 }
                 Ok(None) if !committed => None,
                 Ok(None) => Some(Report::failure(
                     "写入已获许可，但辅助进程未返回结果；没有重发".into(),
-                    true,
+                    Outcome::Uncertain,
                 )),
-                Err(e) => Some(Report::failure(e, committed)),
+                Err(e) => Some(Report::failure(
+                    e,
+                    if committed { Outcome::Uncertain } else { Outcome::Normal },
+                )),
             }
         }
         Err(e) => {
-            let message = if committed {
-                format!("驱动操作未完成，结果待确认，请手动复查；没有重发：{e}")
-            } else if e.kind() == io::ErrorKind::Interrupted {
-                "已停止驱动操作，未提交设置。".into()
+            let cancelled = cancelled.get();
+            let (message, outcome) = if committed {
+                let outcome = if cancelled { Outcome::Cancelled } else { Outcome::Uncertain };
+                (format!("驱动操作未完成，结果待确认，请手动复查；没有重发：{e}"), outcome)
+            } else if cancelled {
+                (format!("已停止驱动操作，未提交设置：{e}"), Outcome::Cancelled)
+            } else if readiness_expired() {
+                (format!("等待适配器就绪超时，未提交设置：{e}"), Outcome::Normal)
             } else {
-                format!("驱动操作未完成，未提交设置：{e}")
+                (format!("驱动操作未完成，未提交设置：{e}"), Outcome::Normal)
             };
-            Some(Report::failure(message, committed))
+            Some(Report::failure(message, outcome))
         }
     }
 }
@@ -475,7 +540,7 @@ pub(crate) fn worker(args: &[String]) -> Result<()> {
             let report = match DiagnosticLock::try_acquire() {
                 Ok(Some(_guard)) => Some(operate_local(id, pnp, mode)),
                 Ok(None) => None,
-                Err(e) => Some(Report::failure(e, false)),
+                Err(e) => Some(Report::failure(e, Outcome::Normal)),
             };
             serde_json::to_vec(&report)
         }
@@ -497,22 +562,31 @@ fn operate_local(id: &str, pnp: &str, mode: &str) -> Report {
         timestamp(),
         if set_us { "SET_US_ONCE" } else { "STATUS" }
     )];
-    let mut uncertain = false;
-    let mut confirmed_failure = false;
+    let mut outcome = Outcome::Normal;
     let result = (|| {
         // Re-enumerate immediately before IHV calls; do not trust an old UI selection.
         let (current, guid) = enumerate_local()?
             .into_iter()
             .find(|(a, _)| a.id == id && a.pnp == pnp)
             .ok_or("适配器已移除或替换，请刷新列表")?;
-        lines.push(current.compatibility.clone()?);
+        if current.driver_pending {
+            outcome = Outcome::NotReady;
+        }
+        lines.push(current.compatibility?);
         driver = Some(Driver {
             wlan: Wlan::open()?,
             guid,
             logs: vec![],
+            last_error: None,
+            write_permitted: false,
         });
         let d = driver.as_mut().unwrap();
-        let before = protocol::status(d).map_err(|error| format!("无法读取设备状态。{error}"))?;
+        let before = protocol::status(d).map_err(|error| {
+            if d.last_error.is_some_and(retryable_status_error) {
+                outcome = Outcome::NotReady;
+            }
+            format!("无法读取设备状态。{error}")
+        })?;
         lines.push(format!(
             "修改前 / 当前国家={}\n{}",
             before.country, before.info
@@ -532,15 +606,23 @@ fn operate_local(id: &str, pnp: &str, mode: &str) -> Report {
         match setting.outcome {
             SettingOutcome::Applied => setting.after,
             SettingOutcome::Rejected | SettingOutcome::NotApplied => {
-                confirmed_failure = true;
+                outcome = Outcome::ConfirmedFailure;
                 Err(if setting.outcome == SettingOutcome::Rejected {
                     "驱动拒绝设置，已复查设备状态。".into()
                 } else {
                     "设置未生效，复查未达到 US / MANUAL 且 6 GHz 可用。".into()
                 })
             }
+            SettingOutcome::PartiallyApplied => {
+                outcome = Outcome::PartiallyApplied;
+                Err("设置部分生效，复查发现状态变化，请查看前后状态并刷新设备复查。".into())
+            }
             SettingOutcome::Uncertain => {
-                uncertain = true;
+                outcome = if !d.write_permitted && d.last_error.is_some_and(retryable_status_error) {
+                    Outcome::NotReady
+                } else {
+                    Outcome::Uncertain
+                };
                 Err(setting.reply.err().or_else(|| setting.after.err())
                     .unwrap_or_else(|| "无法根据回执和回读确认设置结果。".into()))
             }
@@ -555,8 +637,7 @@ fn operate_local(id: &str, pnp: &str, mode: &str) -> Report {
     Report {
         status: result,
         logs: lines,
-        uncertain,
-        confirmed_failure,
+        outcome,
     }
 }
 
@@ -570,6 +651,19 @@ mod tests {
         assert!(driver_compatibility("PCI\\OTHER", "rtwlanuval", true).is_err());
         assert!(driver_compatibility(pnp, "other", true).is_err());
         assert!(driver_compatibility(pnp, "rtwlanuval", false).is_err());
+    }
+    #[test]
+    fn readiness_only_retries_missing_driver_metadata_or_explicitly_temporary_status_errors() {
+        assert!(driver_pending("", None));
+        assert!(driver_pending("rtwlanuval", None));
+        assert!(driver_pending("RTWLANUVAL", Some(" ")));
+        assert!(!driver_pending("other", None));
+        assert!(!driver_pending("rtwlanuval", Some(r"C:\unexpected.sys")));
+        assert!(retryable_status_error(ERROR_NOT_READY));
+        assert!(retryable_status_error(ERROR_NDIS_ADAPTER_NOT_READY));
+        assert!(!retryable_status_error(ERROR_ACCESS_DENIED));
+        assert!(!retryable_status_error(windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER));
+        assert!(!retryable_status_error(0));
     }
     #[test]
     fn hardware_gate() {

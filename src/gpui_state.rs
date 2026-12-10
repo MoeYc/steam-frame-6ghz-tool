@@ -313,8 +313,7 @@ impl App {
                         info: if set_us { "[6G Info]\n6G Support (domain:05), due to REGU_RSN_MANUAL" }
                         else { "[6G Info]\n6G NOT Support\n[Hint] domain (00), country (CN), wwsku rsn REGU_RSN_11D" }.into() }),
                     logs: vec!["演示数据：未调用设备 API。".into()],
-                    uncertain: false,
-                    confirmed_failure: false,
+                    outcome: backend::Outcome::Normal,
                 }
             } else {
                 backend::operate(&adapter, set_us)
@@ -479,7 +478,7 @@ impl App {
                         for line in report.logs {
                             self.record_receiver(&line);
                         }
-                        self.uncertain = report.uncertain;
+                        self.uncertain = report.outcome == backend::Outcome::Uncertain;
                         match report.status {
                             Ok(status) => {
                                 self.record_receiver(&format!(
@@ -643,6 +642,7 @@ fn demo_adapter() -> Adapter {
         name: "Valve USB Adapter（模拟）".into(),
         pnp: "DEMO — 不访问硬件".into(),
         service: "模拟".into(),
+        driver_pending: false,
         compatibility: Ok("演示设备；非真实兼容性检查".into()),
     }
 }
