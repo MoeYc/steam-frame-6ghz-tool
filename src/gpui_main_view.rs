@@ -22,7 +22,7 @@ pub(crate) struct Dashboard {
 #[derive(Clone, Copy)]
 enum MainModal { SetUs, EnableAuto, DisableAuto, CleanupAuto, UpdateService, ExitDuringExport }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Page { Local, Headset, Diagnostics, Settings }
+enum Page { Local, Headset, Diagnostics }
 
 impl Dashboard {
     fn new(
@@ -70,7 +70,6 @@ impl Dashboard {
     }
     fn operations_pending(&self, cx: &Context<Self>) -> bool {
         self.data.receiver.is_some()
-            || self.data.settings.multilink_busy()
             || self.frame.as_ref().is_some_and(|frame| frame.read(cx).operation_pending())
     }
 
@@ -193,29 +192,6 @@ impl Dashboard {
     fn muted(text: impl Into<SharedString>) -> Div {
         div().text_color(rgb(MUTED)).text_sm().child(text.into())
     }
-    fn settings_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let multilink_busy = self.data.settings.multilink_busy();
-        div().size_full().p_4().flex().flex_col().gap_3()
-            .overflow_y_scrollbar().id("settings-content")
-            .child(Self::card().flex_shrink_0()
-                .child(Self::label("多链路串流").text_lg())
-                .child(Self::muted("允许 SteamVR 同时使用 Frame USB 适配器和普通 Wi-Fi。请先关闭 SteamVR；修改前会备份配置，重新启动 SteamVR 后生效。"))
-                .child(div().flex().items_center().justify_between().gap_2()
-                    .child(Self::label(if multilink_busy { "正在读取或设置…" } else { match self.data.settings.multilink {
-                        Some(true) => "已保存：开启", Some(false) => "已保存：关闭", None => "状态未读取或不可用",
-                    }}))
-                    .child(div().flex().gap_2()
-                        .child(Button::new("refresh-multilink").label("刷新状态").disabled(multilink_busy)
-                            .on_click(cx.listener(|this, _, _, cx| { this.data.settings.start_multilink(None, this.data.demo); cx.notify(); })))
-                        .child(Button::new("toggle-multilink").label(if self.data.settings.multilink == Some(true) { "关闭" } else { "开启" })
-                            .primary().disabled(multilink_busy || self.data.settings.multilink.is_none())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(enabled) = this.data.settings.multilink {
-                                    this.data.settings.start_multilink(Some(!enabled), this.data.demo); cx.notify();
-                                }
-                            }))))
-                .when_some(self.data.settings.multilink_error.as_ref(), |card, error| card.child(Self::muted(error.clone()).text_color(rgb(ERROR))))))
-    }
     fn set_log_filter(&mut self, filter: Filter, errors_only: bool, cx: &mut Context<Self>) {
         if (self.data.filter, self.data.errors_only) != (filter, errors_only) {
             self.data.filter = filter;
@@ -254,15 +230,6 @@ impl Dashboard {
     }
     fn modal_view(&self, cx: &mut Context<Self>) -> Option<Div> {
         let exiting = matches!(self.modal, Some(MainModal::ExitDuringExport));
-        if !exiting && let Some(notice) = &self.data.settings.notice {
-            let (message, failed) = match notice { Ok(message) => (message, false), Err(message) => (message, true) };
-            return Some(div().absolute().inset_0().occlude().bg(rgba(0x1f3445b0)).flex().items_center().justify_center()
-                .child(Self::card().w(px(500.)).gap_4()
-                    .child(Self::label(if failed { "操作未完成" } else { "提示" }).text_xl())
-                    .child(Self::label(message.clone()).text_color(rgb(if failed { ERROR } else { INK })))
-                    .child(div().flex().justify_end().child(Button::new("dismiss-settings-notice").label("知道了").primary()
-                        .on_click(cx.listener(|this, _, _, cx| { this.data.settings.notice = None; cx.notify(); }))))));
-        }
         let modal = self.modal?;
         let blocked = self.confirmation_blocked(modal);
         let (title, detail) = match modal {
@@ -359,17 +326,7 @@ impl Render for Dashboard {
                     .on_click(cx.listener(|this, _, window, cx| this.show_headset(window, cx)))))
             .child(tab(self.page == Page::Diagnostics)
                 .child(Button::new("diagnostics-tab").label("运行诊断").ghost()
-                    .on_click(cx.listener(|this, _, window, cx| this.show_diagnostics(window, cx)))))
-            .child(tab(self.page == Page::Settings)
-                .child(Button::new("settings-tab").label("其他设置").ghost()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.clear_headset_secrets(window, cx);
-                        this.modal = None;
-                        this.adapter_menu = false;
-                        this.page = Page::Settings;
-                        this.data.settings.start_multilink(None, this.data.demo);
-                        cx.notify();
-                    }))));
+                    .on_click(cx.listener(|this, _, window, cx| this.show_diagnostics(window, cx)))));
         let device = Self::card()
             .child(div().flex().justify_between().items_center()
                 .child(Self::label("USB 适配器").text_lg())
@@ -413,7 +370,6 @@ impl Render for Dashboard {
             Page::Local => content.into_any_element(),
             Page::Headset => self.frame.as_ref().expect("headset page initialized").clone().into_any_element(),
             Page::Diagnostics => self.diagnostics_page(cx).into_any_element(),
-            Page::Settings => self.settings_page(cx).into_any_element(),
         };
         self.close_blocked = self.close_blocked && self.operations_pending(cx);
         let mut view = div().size_full().relative().bg(rgb(0xf7fafc)).text_color(rgb(INK))
@@ -495,21 +451,21 @@ mod interaction_tests {
     static UI_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[gpui_kit::test]
-    fn settings_shows_multilink_without_external_links_or_version_check(cx: &mut TestAppContext) {
+    fn only_supported_tabs_are_shown(cx: &mut TestAppContext) {
         let _lock = UI_TEST_LOCK.lock().unwrap();
         cx.update(gpui_kit::init);
         let handle = cx.open_window(size(px(720.), px(840.)), |_, _| {
             let data = App::empty(true);
-            Dashboard { data, modal: None, page: Page::Settings, frame: None, adapter_menu: false, close_blocked: false, log_scroll: ScrollHandle::new() }
+            Dashboard { data, modal: None, page: Page::Local, frame: None, adapter_menu: false, close_blocked: false, log_scroll: ScrollHandle::new() }
         });
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             for id in ["language", "create-desktop", "create-start-menu", "remove-start-menu",
                 "settings-adapter-select", "read-power", "disable-power",
-                "github", "guide-tab", "check-updates", "settings-release"] {
+                "github", "guide-tab", "check-updates", "settings-release", "settings-tab"] {
                 assert!(window.try_find(id).is_none(), "{id} must be absent");
             }
-            for id in ["settings-tab", "refresh-multilink", "toggle-multilink"] {
+            for id in ["local-tab", "headset-tab", "diagnostics-tab"] {
                 let element = window.find(id);
                 assert!(element.visible(), "{id} must be visible");
                 assert!(element.bounds().right() <= px(720.), "{id} extends past the window");
@@ -743,7 +699,7 @@ mod interaction_tests {
     }
 
     #[gpui_kit::test]
-    fn short_window_scrolls_each_page_and_keeps_log_scrolling_independent(cx: &mut TestAppContext) {
+    fn short_window_scrolls_local_and_headset_pages_independently_of_the_log(cx: &mut TestAppContext) {
         let _lock = UI_TEST_LOCK.lock().unwrap();
         cx.update(gpui_kit::init);
         let window_size = size(px(640.), px(480.));
@@ -781,11 +737,6 @@ mod interaction_tests {
             window.click("headset-tab", cx);
             scroll(window, cx, page_margin, -2000.);
             assert!(window.find("export-headset-log").visible());
-
-            window.click("settings-tab", cx);
-            scroll(window, cx, page_margin, -2000.);
-            assert!(window.find("toggle-multilink").visible());
-            assert!(window.find("settings-tab").visible());
         }).unwrap();
     }
 

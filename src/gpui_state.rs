@@ -55,7 +55,6 @@ struct App {
     log_dir: Option<PathBuf>,
     export_receiver: Option<Receiver<logs::ExportResult>>,
     export_notice: Option<(String, Level)>,
-    settings: crate::settings::Settings,
     diagnostics: crate::diagnostics::Diagnostics,
     diagnosis_scroll: gpui_kit::ScrollHandle,
 }
@@ -100,7 +99,6 @@ impl App {
             log_dir: None,
             export_receiver: None,
             export_notice: None,
-            settings: Default::default(),
             diagnostics: Default::default(),
             diagnosis_scroll: gpui_kit::ScrollHandle::new(),
         }
@@ -415,9 +413,6 @@ impl App {
         let diagnosis_changed = self.diagnostics.poll();
         let export_changed = self.poll_export();
         self.poll_service();
-        if let Some(line) = self.settings.poll_multilink() {
-            self.record(&line);
-        }
         for line in crate::gpui_frame::take_shared_logs() {
             self.preview_record(&line);
         }
