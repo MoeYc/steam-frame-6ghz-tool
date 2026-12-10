@@ -14,7 +14,7 @@ use std::{
     ptr::{null, null_mut},
     sync::{Mutex, atomic::{AtomicPtr, Ordering}},
     thread,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 use windows_sys::{
     Win32::{
@@ -56,7 +56,8 @@ const UPDATE_START_PENDING: &str = "service-update.start-pending";
 const LOG: &str = "auto-apply.log";
 const PAUSED: &str = "auto-apply.paused";
 const LOG_CONFIG: &str = "log-directory.json";
-const DATA_ARCHIVE_PREFIX: &str = "Steam Frame 6 GHz Tool.logs-";
+const LOG_ARCHIVE_DIR: &str = "Steam Frame 6 GHz Tool Archives";
+const LEGACY_ARCHIVE_PREFIX: &str = "Steam Frame 6 GHz Tool.logs-";
 const STATE_FILES: [&str; 2] = [UPDATE_START_PENDING, PAUSED];
 const INSTALL_FILES: [&str; 7] = [
     EXE,
@@ -221,15 +222,27 @@ pub fn legacy_log_directories() -> Result<Vec<PathBuf>> {
 }
 
 pub fn archived_log_directories() -> Result<Vec<PathBuf>> {
-    let data = data_directory()?;
+    archived_log_directories_for(&data_directory()?)
+}
+
+fn archived_log_directories_for(data: &Path) -> Result<Vec<PathBuf>> {
     let parent = data.parent().ok_or("无法确定 ProgramData 路径")?;
-    let mut archives = Vec::new();
-    for entry in fs::read_dir(parent).map_err(|e| describe_error("列出服务日志归档", e))? {
-        let entry = entry.map_err(|e| describe_error("读取服务日志归档", e))?;
-        let name = entry.file_name();
-        if !name.to_str().and_then(|name| name.strip_prefix(DATA_ARCHIVE_PREFIX))
+    let mut archives = find_log_archives(parent, |name| {
+        name.strip_prefix(LEGACY_ARCHIVE_PREFIX)
             .is_some_and(|stamp| stamp.len() == 20 && stamp.bytes().all(|b| b.is_ascii_digit()))
-        {
+    })?;
+    let root = parent.join(LOG_ARCHIVE_DIR);
+    if let Some(_root) = open_log_archive_root(&root)? {
+        archives.extend(find_log_archives(&root, |_| true)?);
+    }
+    Ok(archives)
+}
+
+fn find_log_archives(dir: &Path, include: impl Fn(&str) -> bool) -> Result<Vec<PathBuf>> {
+    let mut archives = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|e| describe_error("列出服务日志归档", e))? {
+        let entry = entry.map_err(|e| describe_error("读取服务日志归档", e))?;
+        if !entry.file_name().to_str().is_some_and(&include) {
             continue;
         }
         let path = entry.path();
@@ -792,6 +805,17 @@ fn prepare_data_directory(data: &Path) -> Result<File> {
     open_data_directory(data)?.ok_or_else(|| format!("服务数据目录已不存在：{}", data.display()))
 }
 
+fn open_log_archive_root(root: &Path) -> Result<Option<File>> {
+    let Some(handle) = open_directory(root, FILE_GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE)?
+    else {
+        return Ok(None);
+    };
+    if !is_owned_install_directory(&handle)? {
+        return Err(format!("无法核验服务日志归档目录归属和 ACL：{}", root.display()));
+    }
+    Ok(Some(handle))
+}
+
 // Only call with the install lock held and no registered service. Archive the whole
 // directory because Explorer can change the ACL of existing files as well.
 fn archive_data_directory_if_needed(data: &Path) -> Result<Option<PathBuf>> {
@@ -810,9 +834,16 @@ fn archive_data_directory_if_needed(data: &Path) -> Result<Option<PathBuf>> {
     if directory_acl(&handle, false)? != DirectoryAcl::Recoverable {
         return Ok(None);
     }
-    let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)
-        .map_err(|e| format!("生成服务日志归档名称失败：{e}"))?.as_nanos();
-    let archive = data.with_file_name(format!("{DATA_ARCHIVE_PREFIX}{stamp:020}"));
+    let root = data.with_file_name(LOG_ARCHIVE_DIR);
+    let _root = match open_log_archive_root(&root)? {
+        Some(handle) => handle,
+        None => {
+            // Allow browsing the archive folder. Each moved directory keeps its own ACL.
+            create_secure_directory(&root, w!("O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;GRGX;;;BU)"))?;
+            open_log_archive_root(&root)?.ok_or("服务日志归档目录已不存在，请重试")?
+        }
+    };
+    let archive = root.join(backend::timestamp().replace(':', "-"));
     rename_directory(&handle, &archive)?;
     Ok(Some(archive))
 }
@@ -1863,12 +1894,16 @@ mod tests {
         ] {
             let parent = tempfile::tempdir().unwrap();
             let data = parent.path().join("data");
+            let legacy = parent.path().join(format!("{LEGACY_ARCHIVE_PREFIX}{:020}", 1));
+            create_secure_directory(&legacy, acl).unwrap();
             create_secure_directory(&data, acl).unwrap();
             fs::write(data.join(LOG), b"old log").unwrap();
             fs::write(data.join(PAUSED), b"old state").unwrap();
             assert!(open_data_directory(&data).is_err());
 
             let archive = archive_data_directory_if_needed(&data).unwrap().unwrap();
+            assert_eq!(archive.parent(), Some(parent.path().join(LOG_ARCHIVE_DIR).as_path()));
+            assert_eq!(archived_log_directories_for(&data).unwrap(), [legacy, archive.clone()]);
             let _directory = prepare_data_directory(&data).unwrap();
             assert_eq!(fs::read(archive.join(LOG)).unwrap(), b"old log");
             assert_eq!(fs::read(archive.join(PAUSED)).unwrap(), b"old state");
@@ -1890,6 +1925,21 @@ mod tests {
         assert!(archive_data_directory_if_needed(&data).unwrap().is_none());
         assert!(prepare_data_directory(&data).is_err());
         assert_eq!(fs::read(data.join(LOG)).unwrap(), b"keep");
+    }
+
+    #[test]
+    #[ignore = "Requires elevated Windows on NTFS to exercise directory ACLs"]
+    fn recovery_leaves_data_in_place_if_the_archive_root_is_untrusted() {
+        let parent = tempfile::tempdir().unwrap();
+        let data = parent.path().join("data");
+        let archive_root = parent.path().join(LOG_ARCHIVE_DIR);
+        create_secure_directory(&data, w!("O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;AU)")).unwrap();
+        fs::write(data.join(LOG), b"keep").unwrap();
+        fs::create_dir(&archive_root).unwrap();
+
+        assert!(archive_data_directory_if_needed(&data).is_err());
+        assert_eq!(fs::read(data.join(LOG)).unwrap(), b"keep");
+        assert_eq!(fs::read_dir(archive_root).unwrap().count(), 0);
     }
 
     fn report(uncertain: bool) -> backend::Report {
