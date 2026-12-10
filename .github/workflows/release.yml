@@ -99,7 +99,7 @@ jobs:
             }
           }
 
-          $exe = "dist/steam-frame-6ghz-tool-$tag.exe"
+          $exe = "dist/steam-frame-6ghz-defensive-dragon-$tag.exe"
           $releaseArgs = @('release', 'create', $tag, $exe, '--target', $env:GITHUB_SHA, '--title', $tag, '--notes=')
           if ($env:RELEASE_PRERELEASE -eq 'true') { $releaseArgs += '--prerelease' }
           gh @releaseArgs

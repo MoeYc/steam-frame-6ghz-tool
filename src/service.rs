@@ -932,7 +932,7 @@ fn install_locked() -> Result<String> {
             CreateServiceW(
                 manager.0,
                 NAME,
-                w!("Steam Frame 6 GHz 自动应用"),
+                wide(concat!(env!("CARGO_PKG_DESCRIPTION"), " 自动应用")).as_ptr(),
                 SERVICE_ALL_ACCESS,
                 SERVICE_WIN32_OWN_PROCESS,
                 SERVICE_DISABLED,

@@ -24,12 +24,12 @@ use windows_sys::Win32::{
             FLASHWINFO, FLASHW_TRAY, SW_RESTORE, SW_SHOWNORMAL}},
 };
 
-const WINDOW_TITLE: &str = "Steam Frame 6GHz Tool";
+const APP_NAME: &str = env!("CARGO_PKG_DESCRIPTION");
 const GUI_MUTEX: &str = "Local\\SteamFrame6GHzToolGuiV1";
 const DEMO_GUI_MUTEX: &str = "Local\\SteamFrame6GHzToolGuiDemoV1";
 
 fn window_title(demo: bool) -> &'static str {
-    if demo { "Steam Frame 6GHz Tool (Demo)" } else { WINDOW_TITLE }
+    GuiOptions { demo, portable_logs: false }.window_titles()[0]
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -51,11 +51,22 @@ impl GuiOptions {
         Some(options)
     }
 
-    fn window_title(self) -> &'static str {
+    fn window_titles(self) -> [&'static str; 2] {
+        // Earlier builds use the same mutex and can still own the running window.
         match (self.demo, self.portable_logs) {
-            (demo, false) => window_title(demo),
-            (false, true) => "Steam Frame 6GHz Tool (Portable Logs)",
-            (true, true) => "Steam Frame 6GHz Tool (Demo, Portable Logs)",
+            (false, false) => [APP_NAME, "Steam Frame 6GHz Tool"],
+            (true, false) => [
+                concat!(env!("CARGO_PKG_DESCRIPTION"), " (Demo)"),
+                "Steam Frame 6GHz Tool (Demo)",
+            ],
+            (false, true) => [
+                concat!(env!("CARGO_PKG_DESCRIPTION"), " (Portable Logs)"),
+                "Steam Frame 6GHz Tool (Portable Logs)",
+            ],
+            (true, true) => [
+                concat!(env!("CARGO_PKG_DESCRIPTION"), " (Demo, Portable Logs)"),
+                "Steam Frame 6GHz Tool (Demo, Portable Logs)",
+            ],
         }
     }
 
@@ -88,12 +99,16 @@ impl Drop for GuiInstance {
     fn drop(&mut self) { unsafe { CloseHandle(self.0); } }
 }
 
-fn activate_existing(title: &str, wait: bool) -> bool {
-    let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+fn activate_existing(options: GuiOptions, wait: bool) -> bool {
+    let titles = options.window_titles().map(|title| {
+        title.encode_utf16().chain(Some(0)).collect::<Vec<_>>()
+    });
     let deadline = Instant::now() + if wait { Duration::from_secs(5) } else { Duration::ZERO };
     loop {
-        let window = unsafe { FindWindowW(null(), title.as_ptr()) };
-        if !window.is_null() {
+        let window = titles.iter()
+            .map(|title| unsafe { FindWindowW(null(), title.as_ptr()) })
+            .find(|window| !window.is_null());
+        if let Some(window) = window {
             unsafe {
                 if IsIconic(window) != 0 { ShowWindow(window, SW_RESTORE); }
                 if SetForegroundWindow(window) == 0 {
@@ -183,9 +198,9 @@ fn main() {
             .show();
         return;
     };
-    let title = options.window_title();
+    let [title, _] = options.window_titles();
     if unsafe { IsUserAnAdmin() } == 0 {
-        if activate_existing(title, false) { return; }
+        if activate_existing(options, false) { return; }
         if let Err(error) = request_administrator(options) {
             rfd::MessageDialog::new().set_title(title)
                 .set_description(format!("无法申请管理员权限: {error}"))
@@ -197,14 +212,14 @@ fn main() {
         Ok(Some(instance)) => instance,
         Ok(None) => {
             let other = GuiOptions { portable_logs: !options.portable_logs, ..options };
-            if activate_existing(title, false) {
+            if activate_existing(options, false) {
                 return;
             }
-            if activate_existing(other.window_title(), false) {
+            if activate_existing(other, false) {
                 rfd::MessageDialog::new().set_title(title)
                     .set_description("请先关闭当前窗口，再切换日志存放模式。")
                     .show();
-            } else if !activate_existing(title, true) {
+            } else if !activate_existing(options, true) {
                 rfd::MessageDialog::new().set_title(title)
                     .set_description("程序已在运行，但未找到它的窗口。")
                     .show();

@@ -6,7 +6,11 @@ fn main() {
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=assets/icon.ico");
     let mut resource = winres::WindowsResource::new();
-    resource.set_icon("assets/icon.ico");
+    let app_name = env!("CARGO_PKG_DESCRIPTION");
+    resource
+        .set_icon("assets/icon.ico")
+        .set("ProductName", app_name)
+        .set("FileDescription", app_name);
 
     #[cfg(target_os = "macos")]
     compile_from_macos(&resource);

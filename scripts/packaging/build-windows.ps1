@@ -96,7 +96,7 @@ try {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     $dist = New-Item -ItemType Directory -Force -Path 'dist'
-    $destination = Join-Path $dist.FullName "steam-frame-6ghz-tool-v$($package.version).exe"
+    $destination = Join-Path $dist.FullName "steam-frame-6ghz-defensive-dragon-v$($package.version).exe"
     $staging = Join-Path $dist.FullName ('.' + [guid]::NewGuid().ToString() + '.tmp')
     try {
         Copy-Item -LiteralPath "target/$target/release/steam-frame-6ghz-tool.exe" -Destination $staging

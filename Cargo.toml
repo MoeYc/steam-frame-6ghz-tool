@@ -4,7 +4,7 @@ autobins = false
 version = "0.5.2"
 edition = "2024"
 rust-version = "1.98"
-description = "Steam Frame 6 GHz 设置工具"
+description = "Steam Frame 6GHz 防御龙版"
 license = "MIT"
 
 [[bin]]

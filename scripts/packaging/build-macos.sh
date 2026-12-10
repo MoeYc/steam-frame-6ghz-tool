@@ -18,7 +18,7 @@ for command in cargo-xwin python3 rustup xcrun x86_64-w64-mingw32-windres x86_64
     fi
 done
 if (("${#missing[@]}")); then
-    printf 'Missing build tools: %s. See the macOS requirements in README.md.\n' "${missing[*]}" >&2
+    printf 'Missing build tools: %s. See the macOS requirements in DEVELOPMENT.md.\n' "${missing[*]}" >&2
     exit 1
 fi
 if ! clang=$(xcrun --find clang 2>/dev/null) || ! xcrun --sdk macosx --show-sdk-path >/dev/null 2>&1; then
@@ -26,7 +26,7 @@ if ! clang=$(xcrun --find clang 2>/dev/null) || ! xcrun --sdk macosx --show-sdk-
     exit 1
 fi
 if ! cargo-xwin xwin --version >/dev/null 2>&1; then
-    printf 'cargo-xwin is installed but cannot run. See the macOS requirements in README.md.\n' >&2
+    printf 'cargo-xwin is installed but cannot run. See the macOS requirements in DEVELOPMENT.md.\n' >&2
     exit 1
 fi
 python3 "$packaging_dir/prepare-macos.py" "$cache" --check
@@ -75,7 +75,7 @@ export OPENSSL_DIR="$openssl_dir"
 
 "$cargo_xwin" xwin build --locked --release --target "$target"
 mkdir -p dist
-destination="dist/steam-frame-6ghz-tool-v$version.exe"
+destination="dist/steam-frame-6ghz-defensive-dragon-v$version.exe"
 staging=$(mktemp "dist/.steam-frame-6ghz-tool.XXXXXXXX")
 trap 'rm -f "$staging"' EXIT
 cp "$CARGO_TARGET_DIR/$target/release/steam-frame-6ghz-tool.exe" "$staging"

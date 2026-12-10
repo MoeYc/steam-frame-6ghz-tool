@@ -108,7 +108,7 @@ impl App {
         app.program_log = program_log;
         app.record(&format!(
             "{} {}",
-            "Steam Frame 6 GHz 设置工具",
+            crate::APP_NAME,
             env!("CARGO_PKG_VERSION")
         ));
         if demo {
@@ -356,7 +356,7 @@ impl App {
                 if let Some(dir) = &dir { dialog = dialog.set_directory(dir); }
                 let Some(path) = dialog.save_file() else { return Ok(None) };
                 let complete = logs::write_export(&path, |output| {
-                    writeln!(output, "\u{feff}Steam Frame 6 GHz 日志（UTC）")
+                    writeln!(output, "\u{feff}{} 日志（UTC）", crate::APP_NAME)
                         .map_err(|e| e.to_string())?;
                     writeln!(output, "程序日志")
                         .map_err(|e| e.to_string())?;
