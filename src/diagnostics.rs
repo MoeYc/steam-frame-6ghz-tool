@@ -343,7 +343,7 @@ impl Diagnostics {
         }
     }
 
-    fn poll_directory_open(&mut self) -> bool {
+    pub fn poll_directory_open(&mut self) -> bool {
         let Some(open) = &self.directory_open else { return false; };
         let result = match open.receiver.try_recv() {
             Ok(result) => result,
@@ -390,14 +390,13 @@ impl Diagnostics {
         });
     }
 
-    pub fn poll(&mut self) -> bool {
-        let directory_changed = self.poll_directory_open();
+    pub fn poll_logs(&mut self) -> bool {
         match self.receiver.as_ref().map(Receiver::try_recv) {
             Some(Ok(local)) => self.local = local,
             Some(Err(mpsc::TryRecvError::Disconnected)) => {
                 self.action_error = Some("诊断读取线程意外结束。".into());
             }
-            _ => return directory_changed,
+            _ => return false,
         }
         self.receiver = None;
         true

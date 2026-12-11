@@ -56,6 +56,7 @@ struct App {
     export_receiver: Option<Receiver<logs::ExportResult>>,
     export_notice: Option<(String, Level)>,
     diagnostics: crate::diagnostics::Diagnostics,
+    diagnosis_previews: [[Option<gpui_kit::base::TextView>; 2]; crate::diagnostics::Source::ALL.len()],
     diagnosis_scroll: gpui_kit::ScrollHandle,
 }
 impl App {
@@ -100,6 +101,7 @@ impl App {
             export_receiver: None,
             export_notice: None,
             diagnostics: Default::default(),
+            diagnosis_previews: Default::default(),
             diagnosis_scroll: gpui_kit::ScrollHandle::new(),
         }
     }
@@ -410,7 +412,11 @@ impl App {
         let previous_service_state = self.auto_state;
         let logs_were_dirty = self.logs_dirty;
         let device_changed = self.poll();
-        let diagnosis_changed = self.diagnostics.poll();
+        let diagnosis_directory_changed = self.diagnostics.poll_directory_open();
+        let diagnosis_changed = self.diagnostics.poll_logs();
+        if diagnosis_changed {
+            self.diagnosis_previews = Default::default();
+        }
         let export_changed = self.poll_export();
         self.poll_service();
         for line in crate::gpui_frame::take_shared_logs() {
@@ -422,7 +428,8 @@ impl App {
             return true;
         }
         let logs_changed = self.logs_dirty && !logs_were_dirty;
-        device_changed || diagnosis_changed || export_changed || logs_changed || self.auto_state != previous_service_state
+        device_changed || diagnosis_changed || diagnosis_directory_changed || export_changed || logs_changed
+            || self.auto_state != previous_service_state
     }
 
     fn poll(&mut self) -> bool {

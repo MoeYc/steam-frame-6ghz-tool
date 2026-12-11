@@ -1,6 +1,6 @@
 //! One selectable document per log pane; selection, copy and scrolling belong to GPUI Kit.
 use crate::ui_log::Level;
-use gpui_kit::{base::{InteractiveElementExt, TextView, TextViewStyle}, HighlightStyle, StyleRefinement, Styled, rgb};
+use gpui_kit::{base::{InteractiveElementExt, TextView, TextViewStyle, text::TextViewState}, App, AppContext, HighlightStyle, SharedString, StyleRefinement, Styled, rgb};
 use std::ops::Range;
 use gpui_kit::{Div, ParentElement, ScrollHandle, StatefulInteractiveElement, InteractiveElement, div, px};
 use gpui_kit::component::scroll::ScrollableElement;
@@ -28,12 +28,23 @@ pub fn pane(id: &'static str, scroll: &ScrollHandle, content: TextView) -> Div {
         .vertical_scrollbar(scroll)
 }
 
-fn document(rows: impl IntoIterator<Item = (impl AsRef<str>, Level)>) -> (String, Vec<(Range<usize>, HighlightStyle)>) {
+struct LogDocument {
+    source: SharedString,
+    body: Range<usize>,
+    highlights: Vec<(Range<usize>, HighlightStyle)>,
+}
+
+fn document(rows: impl IntoIterator<Item = (impl AsRef<str>, Level)>) -> LogDocument {
     let mut text = String::new();
     let mut highlights = Vec::new();
     for (line, level) in rows {
         let start = text.len();
-        text.push_str(line.as_ref());
+        let line = line.as_ref();
+        if line.contains('\r') {
+            text.push_str(&line.replace("\r\n", "\n").replace('\r', "\n"));
+        } else {
+            text.push_str(line);
+        }
         let color = match level {
             Level::Info => None,
             Level::Warning => Some(rgb(0x916000).into()),
@@ -46,19 +57,39 @@ fn document(rows: impl IntoIterator<Item = (impl AsRef<str>, Level)>) -> (String
     }
     // Fence literal log text, including arbitrary commands and markup, without interpreting it.
     let fence = "~".repeat(text.split(|c| c != '~').map(str::len).max().unwrap_or(0).max(2) + 1);
-    (format!("{fence}\n{text}{fence}"), highlights)
+    let start = fence.len() + 1;
+    let body = start..start + text.strip_suffix('\n').unwrap_or(&text).len();
+    LogDocument { source: format!("{fence}\n{text}{fence}").into(), body, highlights }
 }
 
-pub fn text(id: &'static str, rows: impl IntoIterator<Item = (impl AsRef<str>, Level)>) -> TextView {
-    let (source, highlights) = document(rows);
-    TextView::markdown(id, source)
+fn style(view: TextView, document: LogDocument) -> TextView {
+    view
         .selectable(true)
         .selection_format(gpui_kit::base::text::SelectionFormat::Plain)
         .style(TextViewStyle::default()
             .with_foreground(rgb(0x1f3445).into())
             .with_code_background(rgb(0xffffff).into())
             .with_code_block(StyleRefinement::default().p_0().text_sm()))
-        .code_block_highlighter(move |_| highlights.clone())
+        .code_block_highlighter(move |block| {
+            // TextView can render the previous block while it parses a long replacement.
+            // These byte offsets are only valid for the text they were computed from.
+            if block.code().as_ref() == &document.source[document.body.clone()] {
+                document.highlights.clone()
+            } else {
+                Vec::new()
+            }
+        })
+}
+
+pub fn text(id: &'static str, rows: impl IntoIterator<Item = (impl AsRef<str>, Level)>) -> TextView {
+    let document = document(rows);
+    style(TextView::markdown(id, document.source.clone()), document)
+}
+
+pub fn retained_text(cx: &mut App, rows: impl IntoIterator<Item = (impl AsRef<str>, Level)>) -> TextView {
+    let document = document(rows);
+    let state = cx.new(|cx| TextViewState::markdown(&document.source, cx));
+    style(TextView::new(&state), document)
 }
 
 #[cfg(test)]
@@ -67,13 +98,13 @@ mod tests {
     use gpui_kit::{AppContext, TestAppContext};
     #[test]
     fn logs_are_literal_and_severity_highlights_use_utf8_bytes() {
-        let (source, highlights) = document([
+        let LogDocument { source, body, highlights } = document([
             ("<tag> ~~~ `command`", Level::Info),
             ("[WARN] 警告", Level::Warning),
             ("[ERROR] 错误", Level::Error),
         ]);
         assert!(source.starts_with("~~~~\n<tag> ~~~ `command`\n"));
-        let body = source.strip_prefix("~~~~\n").unwrap();
+        let body = &source[body];
         assert_eq!(highlights.len(), 2);
         assert_eq!(&body[highlights[0].0.clone()], "[WARN] 警告");
         assert_eq!(highlights[0].1.color, Some(rgb(0x916000).into()));
@@ -85,8 +116,8 @@ mod tests {
     fn select_all_preserves_multiline_plain_text(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
-            let (source, _) = document([("first <&>", Level::Info), ("[ERROR] 中文", Level::Error)]);
-            let state = cx.new(|cx| gpui_kit::base::text::TextViewState::markdown(&source, cx)
+            let document = document([("first <&>", Level::Info), ("[ERROR] 中文", Level::Error)]);
+            let state = cx.new(|cx| gpui_kit::base::text::TextViewState::markdown(&document.source, cx)
                 .selection_format(gpui_kit::base::text::SelectionFormat::Plain));
             state.update(cx, |state, cx| {
                 state.select_all(cx);
@@ -113,6 +144,48 @@ mod tests {
         let copy_all = if cfg!(target_os = "macos") { "cmd-a cmd-c" } else { "ctrl-a ctrl-c" };
         cx.simulate_keystrokes(copy_all);
         assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).unwrap(), "first <&>\n[ERROR] 中文");
+    }
+
+    #[gpui_kit::test]
+    fn long_log_replacement_uses_highlights_for_the_parsed_text(cx: &mut TestAppContext) {
+        use gpui_kit::{Context, IntoElement, Modifiers, MouseButton, ParentElement, Render, Window, div, point};
+
+        struct Pane(bool);
+
+        impl Render for Pane {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let rows = if self.0 {
+                    // Force a background parse. The first highlight ends inside "中" in the old block.
+                    let mut rows = vec![("X", Level::Warning)];
+                    rows.extend(std::iter::repeat_n(("replacement log entry", Level::Info), 300));
+                    rows
+                } else {
+                    vec![("中文", Level::Info)]
+                };
+                div().size_full().child(gpui_kit::base::TextSelectionLayer)
+                    .child(super::text("switching-log", rows))
+            }
+        }
+
+        cx.update(gpui_kit::init);
+        let (pane, cx) = cx.add_window_view(|_, _| Pane(false));
+        cx.update(|window, cx| { let _ = window.draw(cx); });
+        cx.update(|window, cx| {
+            pane.update(cx, |pane, cx| {
+                pane.0 = true;
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| { let _ = window.draw(cx); });
+        cx.simulate_mouse_down(point(px(8.), px(8.)), MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(point(px(8.), px(8.)), MouseButton::Left, Modifiers::default());
+        let copy_all = if cfg!(target_os = "macos") { "cmd-a cmd-c" } else { "ctrl-a ctrl-c" };
+        cx.simulate_keystrokes(copy_all);
+        let copied = cx.read_from_clipboard().and_then(|item| item.text()).unwrap();
+        assert!(copied.starts_with("X\nreplacement log entry\n"));
+        assert_eq!(copied.lines().count(), 301);
     }
 
     #[gpui_kit::test]

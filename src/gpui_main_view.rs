@@ -364,10 +364,9 @@ impl Render for Dashboard {
             .overflow_y_scrollbar().id("local-content")
             .child(device.flex_shrink_0())
             .child(automation.flex_shrink_0())
-            .child(div().text_color(rgb(if self.data.status_level == Level::Error { ERROR } else { MUTED })).child(self.data.status.clone()))
-            .child(self.log_panel(cx).min_h(px(300.)).flex_1());
+            .child(div().text_color(rgb(if self.data.status_level == Level::Error { ERROR } else { MUTED })).child(self.data.status.clone()));
         let page = match self.page {
-            Page::Local => content.into_any_element(),
+            Page::Local => content.child(self.log_panel(cx).min_h(px(300.)).flex_1()).into_any_element(),
             Page::Headset => self.frame.as_ref().expect("headset page initialized").clone().into_any_element(),
             Page::Diagnostics => self.diagnostics_page(cx).into_any_element(),
         };
@@ -698,6 +697,46 @@ mod interaction_tests {
             assert_eq!(view.page, Page::Diagnostics);
             assert!(view.data.diagnostics.refreshing());
         }).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn diagnostic_sources_reuse_their_previews_during_rapid_switches(cx: &mut TestAppContext) {
+        use crate::diagnostics::Source;
+        use gpui_kit::Element;
+
+        let _lock = UI_TEST_LOCK.lock().unwrap();
+        cx.update(gpui_kit::init);
+        let handle = cx.open_window(size(px(720.), px(900.)), |_, _| Dashboard {
+            data: App::empty(true), modal: None, page: Page::Diagnostics, frame: None,
+            adapter_menu: false, close_blocked: false, log_scroll: ScrollHandle::new(),
+        });
+        let mut ids = std::collections::HashSet::new();
+        let mut previews: [[Option<_>; 2]; Source::ALL.len()] = Default::default();
+        for pass in 0..3 {
+            for source in Source::ALL {
+                let index = source as usize;
+                for (filter, button) in ["diagnostics-preview", "diagnostics-issues"].into_iter().enumerate() {
+                    cx.update_window(handle.into(), |_, window, cx| {
+                        window.render_frame(cx);
+                        window.click(("diagnostic-source", index), cx);
+                        window.render_frame(cx);
+                        window.click(button, cx);
+                        window.render_frame(cx);
+                    }).unwrap();
+                    handle.update(cx, |view, _, _| {
+                        assert!(view.data.diagnostics.source == source);
+                        assert_eq!(view.data.diagnostics.issues_only, filter == 1);
+                        let id = view.data.diagnosis_previews[index][filter].as_ref().unwrap().id().unwrap();
+                        if pass == 0 {
+                            assert!(ids.insert(id.clone()), "each source and filter needs its own document");
+                            previews[index][filter] = Some(id);
+                        } else {
+                            assert_eq!(previews[index][filter].as_ref(), Some(&id));
+                        }
+                    }).unwrap();
+                }
+            }
+        }
     }
 
     #[gpui_kit::test]

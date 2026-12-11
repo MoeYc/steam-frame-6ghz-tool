@@ -22,6 +22,7 @@ impl Dashboard {
             Ok(snapshot) => {
                 diagnostics.watcher = Some(snapshot);
                 diagnostics.watcher_error = None;
+                self.data.diagnosis_previews[DiagnosticSource::Watcher as usize] = Default::default();
             }
             Err(error) => diagnostics.watcher_error = Some(error),
         }
@@ -90,7 +91,7 @@ impl Dashboard {
         }
     }
 
-    fn diagnostics_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn diagnostics_page(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let state = &self.data.diagnostics;
         let source = state.source;
         let view = state.view();
@@ -111,6 +112,12 @@ impl Dashboard {
                 })));
         }
         let lines = if state.issues_only { &history.issues } else { &history.raw };
+        // Retain an independent parsed document for each source and filter across switches.
+        let preview = self.data.diagnosis_previews[source as usize][usize::from(state.issues_only)]
+            .get_or_insert_with(|| crate::gpui_log::retained_text(cx, lines.iter().map(|line| {
+                (line.as_str(), diagnostics::severity(line))
+            })))
+            .clone();
         let summary = if state.refreshing() {
             "正在读取本地日志…".into()
         } else if history.raw.is_empty() {
@@ -163,10 +170,7 @@ impl Dashboard {
                             cx.notify();
                         }))
                 })))
-            .child(crate::gpui_log::pane("diagnostics-log-scroll", scroll,
-                crate::gpui_log::text("diagnostics-log-text", lines.iter().map(|line| {
-                    (line.as_str(), diagnostics::severity(line))
-                }))));
+            .child(crate::gpui_log::pane("diagnostics-log-scroll", scroll, preview));
         div().size_full().p_4().flex().flex_col().gap_3().overflow_y_scrollbar().id("diagnostics-content")
             .child(Self::card().flex_shrink_0()
                 .child(div().flex().items_center().justify_between().gap_2()
