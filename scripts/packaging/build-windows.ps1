@@ -85,6 +85,8 @@ $env:GPUI_FXC_PATH = $fxc
 $env:OPENSSL_SRC_PERL = $perl
 $env:VCPKGRS_NO_LIBSSH2 = '1'
 $env:OPENSSL_NO_VENDOR = '0'
+$env:CARGO_PROFILE_RELEASE_DEBUG = 'line-tables-only'
+$env:CARGO_PROFILE_RELEASE_STRIP = 'none'
 
 Push-Location (Join-Path $PSScriptRoot '../..')
 try {
@@ -92,10 +94,16 @@ try {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     $package = ($metadata | ConvertFrom-Json).packages | Where-Object name -eq 'steam-frame-6ghz-tool'
 
+    if (Get-Command git -ErrorAction SilentlyContinue) {
+        $revision = git rev-parse --verify HEAD 2>$null
+        if ($LASTEXITCODE -eq 0) { $env:STEAM_FRAME_BUILD_COMMIT = $revision }
+    }
     cargo build --locked --release --target $target --target-dir target
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     $dist = New-Item -ItemType Directory -Force -Path 'dist'
+    $symbols = New-Item -ItemType Directory -Force -Path (Join-Path $dist.FullName "symbols-v$($package.version)")
+    Copy-Item -LiteralPath "target/$target/release/steam_frame_6ghz_tool.pdb" -Destination $symbols.FullName -Force -ErrorAction Stop
     $destination = Join-Path $dist.FullName "steam-frame-6ghz-defensive-dragon-v$($package.version).exe"
     $staging = Join-Path $dist.FullName ('.' + [guid]::NewGuid().ToString() + '.tmp')
     try {

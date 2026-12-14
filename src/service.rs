@@ -1,7 +1,13 @@
 //! Optional, device-triggered service. No installation or writes on normal UI startup.
-use crate::{backend::{self, Outcome}, logs, protocol::Result};
+mod diagnostics;
+mod journal;
+
+use crate::{backend::{self, Outcome, Recovery}, logs, protocol::{Result, SettingOutcome}};
+pub(crate) use diagnostics::{Stage as WorkerStage, stage as worker_stage};
+pub(crate) use journal::Stage as RecoveryStage;
 use sha2::{Digest, Sha256};
 use std::{
+    cell::Cell,
     ffi::{OsStr, OsString, c_void},
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, Write},
@@ -61,7 +67,7 @@ const PAUSED: &str = "auto-apply.paused";
 const LOG_CONFIG: &str = "log-directory.json";
 const LOG_ARCHIVE_DIR: &str = "Steam Frame 6 GHz Tool Archives";
 const LEGACY_ARCHIVE_PREFIX: &str = "Steam Frame 6 GHz Tool.logs-";
-const STATE_FILES: [&str; 2] = [UPDATE_START_PENDING, PAUSED];
+const STATE_FILES: [&str; 3] = [UPDATE_START_PENDING, PAUSED, journal::STAGING];
 const INSTALL_FILES: [&str; 7] = [
     EXE,
     UPDATE_STAGING,
@@ -72,6 +78,7 @@ const INSTALL_FILES: [&str; 7] = [
     LOG_CONFIG,
 ];
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
+const RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain(Some(0)).collect()
@@ -261,7 +268,23 @@ fn find_log_archives(dir: &Path, include: impl Fn(&str) -> bool) -> Result<Vec<P
 
 struct Run {
     state_dir: PathBuf,
-    logs: logs::Session,
+    logs: Option<logs::Session>,
+    log_failed: Cell<bool>,
+    id: String,
+}
+
+impl Run {
+    fn new(state_dir: PathBuf, log_dir: &Path) -> Self {
+        let id = diagnostics::run_id();
+        let logs = match logs::Session::new(log_dir) {
+            Ok(logs) => Some(logs),
+            Err(error) => {
+                report_event(&format!("run={id} 创建服务日志（{}）失败：{error}", log_dir.display()));
+                None
+            }
+        };
+        Self { state_dir, logs, log_failed: Cell::new(false), id }
+    }
 }
 
 fn query_service_config<'a>(service: &Sc, storage: &'a mut [usize]) -> Result<&'a QUERY_SERVICE_CONFIGW> {
@@ -521,7 +544,7 @@ fn start_service(service: &Sc, source: PCWSTR, context: &str) -> Result<()> {
 pub fn update() -> Result<String> {
     let _lock = InstallLock::acquire()?;
     let manager = Sc::manager(SC_MANAGER_CONNECT)?;
-    let Some(service) = manager.open(SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | SERVICE_START)?
+    let Some(service) = manager.open(SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_CHANGE_CONFIG)?
     else {
         return Err("自动应用未安装".into());
     };
@@ -529,6 +552,9 @@ pub fn update() -> Result<String> {
     let enabled = verify_service(&service, &dir)?;
     let data = data_directory()?;
     ensure_service_idle(&service, &dir, &data)?;
+    if enabled {
+        configure_recovery(&service);
+    }
     let install_dir = match open_install_directory(&dir, false)? {
         Some(handle) => handle,
         None => {
@@ -907,6 +933,25 @@ fn set_trigger(service: &Sc) -> Result<()> {
     )
 }
 
+fn configure_recovery(service: &Sc) {
+    let mut actions = [
+        SC_ACTION { Type: SC_ACTION_RESTART, Delay: 3_000 },
+        SC_ACTION { Type: SC_ACTION_RESTART, Delay: 12_000 },
+        SC_ACTION { Type: SC_ACTION_NONE, Delay: 0 },
+    ];
+    let info = SERVICE_FAILURE_ACTIONSW {
+        dwResetPeriod: 3600,
+        cActions: actions.len() as u32,
+        lpsaActions: actions.as_mut_ptr(),
+        ..Default::default()
+    };
+    if let Err(error) = check(unsafe {
+        ChangeServiceConfig2W(service.0, SERVICE_CONFIG_FAILURE_ACTIONS, (&raw const info).cast())
+    }, "配置服务异常退出后的有限重启") {
+        report_event(&error);
+    }
+}
+
 pub fn install() -> Result<String> {
     let _lock = InstallLock::acquire()?;
     install_locked()
@@ -925,7 +970,9 @@ fn install_locked() -> Result<String> {
         let data = data_directory()?;
         let archive = archive_data_directory_if_needed(&data)?;
         let _data = prepare_data_directory(&data)?;
-        logs::Session::new(&data)?.write("安装自动应用服务")?;
+        if let Err(error) = logs::Session::new(&data).and_then(|session| session.write("安装自动应用服务")) {
+            report_event(&format!("写入安装日志失败：{error}"));
+        }
         fs::copy(source, dir.join(EXE)).map_err(|e| e.to_string())?;
         // Disabled until trigger registration succeeds, so partial installation cannot run.
         let raw = unsafe {
@@ -955,6 +1002,7 @@ fn install_locked() -> Result<String> {
             }
             return Err(e);
         }
+        configure_recovery(&service);
         check(
             unsafe {
                 ChangeServiceConfigW(
@@ -1018,7 +1066,7 @@ fn uninstall_locked(remove_registered: bool) -> Result<String> {
     let archive = archive_data_directory_if_needed(&data)?;
     let mut cleaned_state = false;
     if archive.is_none() && (check_install_file(&data.join(UPDATE_START_PENDING))?
-        || check_install_file(&data.join(PAUSED))?)
+        || check_install_file(&data.join(PAUSED))? || check_install_file(&data.join(journal::STAGING))?)
     {
         let _data = open_data_directory(&data)?.ok_or("服务数据目录已不存在，请重试")?;
         for name in STATE_FILES {
@@ -1152,8 +1200,14 @@ fn remove_install_file(file: &Path) -> Result<bool> {
     }
 }
 
-fn log(run: &Run, text: &str) -> Result<()> {
-    run.logs.write(text)
+fn log(run: &Run, text: &str) {
+    if !run.log_failed.get()
+        && let Some(logs) = &run.logs
+        && let Err(error) = logs.write(text)
+    {
+        run.log_failed.set(true);
+        report_event(&format!("run={} 写入服务日志失败：{error}", run.id));
+    }
 }
 
 fn ensure_unpaused(run: &Run) -> Result<()> {
@@ -1171,20 +1225,56 @@ fn ensure_unpaused(run: &Run) -> Result<()> {
     Ok(())
 }
 
-fn create_pause_marker(marker: &Path) -> io::Result<()> {
-    // An existing marker is never overwritten, including after a process crash.
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(marker)?;
-    let result = file
-        .write_all("操作进行中；异常中断后需人工复查。\n".as_bytes())
-        .and_then(|()| file.sync_all());
-    drop(file);
-    if result.is_err() {
-        fs::remove_file(marker)?;
+pub(crate) fn mark_driver_write(dir: &Path, id: &str, pnp: &str) -> Result<()> {
+    journal::transition(dir, id, pnp, RecoveryStage::AwaitingPermit, RecoveryStage::Applying)
+}
+
+pub(crate) fn mark_driver_result(dir: &Path, id: &str, pnp: &str, outcome: SettingOutcome) -> Result<()> {
+    let stage = match outcome {
+        SettingOutcome::Applied => RecoveryStage::Verified,
+        SettingOutcome::Rejected | SettingOutcome::NotApplied => RecoveryStage::Rejected,
+        SettingOutcome::PartiallyApplied => RecoveryStage::Review,
+        SettingOutcome::Uncertain => return Ok(()),
+    };
+    journal::transition(dir, id, pnp, RecoveryStage::Applying, stage)
+}
+
+pub(crate) fn recovery_state(dir: &Path, id: &str, pnp: &str) -> Result<(RecoveryStage, bool)> {
+    match journal::read(dir)? {
+        Some(record) if record.id == id && record.pnp == pnp => {
+            // A lower system uptime proves the old kernel/driver instance is gone.
+            // A higher value provides no proof and keeps recovery conservative.
+            Ok((record.stage, (unsafe { GetTickCount64() }) < record.uptime_ms))
+        }
+        _ => Err("恢复目标与自动应用保护状态不符".into()),
     }
-    result
+}
+
+pub(crate) fn driver_worker(args: &[String]) -> Result<()> {
+    diagnostics::install_hook("service-driver-worker");
+    let result = std::panic::catch_unwind(|| {
+        let [run_id, parent, rest @ ..] = args else { return Err("缺少服务辅助进程参数".into()); };
+        let parent: u32 = parent.parse().map_err(|_| "服务父进程 ID 无效")?;
+        if run_id.is_empty() || run_id.len() > 32
+            || !run_id.bytes().all(|byte| byte.is_ascii_digit() || byte == b'-')
+            || !rest.first().is_some_and(|mode| matches!(mode.as_str(), "enumerate" | "automatic" | "recover"))
+        {
+            return Err("服务辅助进程参数无效".into());
+        }
+        let dir = data_directory()?;
+        // Inherited arguments carry correlation only. They never choose a privileged path.
+        let directory = open_data_directory(&dir)?.ok_or("服务数据目录不存在")?;
+        diagnostics::set_context(dir.clone(), directory, run_id.clone(), parent, "service-driver-worker");
+        backend::worker_inner(rest, Some(&dir))
+    });
+    match result {
+        Ok(result) => result,
+        Err(payload) => {
+            // A custom payload can panic on drop. This worker exits on Err.
+            std::mem::forget(payload);
+            Err("驱动辅助进程发生 Rust panic；详情见服务崩溃日志".into())
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1198,22 +1288,28 @@ enum Attempt {
 
 fn attempt_once(
     run: &Run,
+    adapter: &backend::Adapter,
     ready_deadline: Instant,
     attempt: impl FnOnce(&mut backend::AuthorizeCommit<'_>) -> Option<backend::Report>,
 ) -> Result<Attempt> {
     ensure_unpaused(run)?;
     let marker = run.state_dir.join(PAUSED);
     let mut requested_permit = false;
+    let mut storage_failed = false;
     let mut submitted = false;
     let report = attempt(&mut |submit| {
         requested_permit = true;
-        create_pause_marker(&marker)
-            .map_err(|e| io::Error::new(e.kind(), format!("无法建立执行保护标记：{e}")))?;
+        worker_stage(WorkerStage::AwaitPermit);
+        if let Err(error) = journal::arm(&run.state_dir, &adapter.id, &adapter.pnp, unsafe { GetTickCount64() }) {
+            storage_failed = true;
+            return Err(io::Error::new(error.kind(), format!("无法建立执行保护标记：{error}")));
+        }
         let result = authorize_commit(&mut || {
             if Instant::now() >= ready_deadline {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "等待适配器就绪超时，未提交设置"));
             }
             submitted = true;
+            worker_stage(WorkerStage::PermitSent);
             submit()
         });
         if !submitted {
@@ -1230,7 +1326,7 @@ fn attempt_once(
         Ok(())
     };
     for line in &report.logs {
-        log(run, line)?;
+        log(run, line);
     }
     log(
         run,
@@ -1239,7 +1335,7 @@ fn attempt_once(
             report.status,
             submitted && matches!(report.outcome, Outcome::Uncertain | Outcome::Cancelled)
         ),
-    )?;
+    );
     cleanup.map_err(|e| e.to_string())?;
     match report.outcome {
         Outcome::PartiallyApplied => return Err("设置部分生效，自动应用暂停；请查看前后状态".into()),
@@ -1249,6 +1345,7 @@ fn attempt_once(
     }
     match report.status {
         Ok(_) => Ok(Attempt::Complete),
+        Err(e) if storage_failed => Ok(Attempt::NotReady(e)),
         Err(e) if !requested_permit && report.outcome == Outcome::NotReady => Ok(Attempt::NotReady(e)),
         Err(e) if !requested_permit || (submitted && report.outcome == Outcome::ConfirmedFailure) => {
             Ok(Attempt::AdapterFailed(e))
@@ -1261,6 +1358,7 @@ fn attempt_once(
 #[derive(Default)]
 struct Control {
     stop: bool,
+    stop_reported: bool,
     pending: bool,
     finishing: bool,
 }
@@ -1272,13 +1370,6 @@ impl Control {
             self.pending = true;
             NO_ERROR
         }
-    }
-    fn request_stop(&mut self, report_pending: impl FnOnce() -> u32) -> u32 {
-        if self.stop {
-            return NO_ERROR;
-        }
-        self.stop = true;
-        report_pending()
     }
     fn authorize_commit(&self, submit: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
         if self.stop {
@@ -1298,6 +1389,7 @@ impl Control {
 }
 static CONTROL: Mutex<Control> = Mutex::new(Control {
     stop: false,
+    stop_reported: false,
     pending: false,
     finishing: false,
 });
@@ -1310,14 +1402,8 @@ unsafe extern "system" fn handler(code: u32, _: u32, _: *mut c_void, _: *mut c_v
     };
     match code {
         SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
-            let handle = STATUS_HANDLE.load(Ordering::Acquire);
-            if handle.is_null() {
-                return NO_ERROR;
-            }
-            control.request_stop(|| {
-                report_status(handle, SERVICE_STOP_PENDING, NO_ERROR, 0)
-                    .map_or(ERROR_GEN_FAILURE, |()| NO_ERROR)
-            })
+            control.stop = true;
+            NO_ERROR
         }
         SERVICE_CONTROL_TRIGGEREVENT => control.trigger(),
         SERVICE_CONTROL_INTERROGATE => NO_ERROR,
@@ -1325,7 +1411,20 @@ unsafe extern "system" fn handler(code: u32, _: u32, _: *mut c_void, _: *mut c_v
     }
 }
 fn stopping() -> bool {
-    CONTROL.lock().map_or(true, |s| s.stop)
+    let Ok(mut control) = CONTROL.lock() else { return true; };
+    let stop = control.stop;
+    let report = stop && !control.stop_reported;
+    control.stop_reported |= report;
+    drop(control);
+    if report {
+        let handle = STATUS_HANDLE.load(Ordering::Acquire);
+        if !handle.is_null()
+            && let Err(error) = report_status(handle, SERVICE_STOP_PENDING, NO_ERROR, 0)
+        {
+            report_event(&error);
+        }
+    }
+    stop
 }
 fn authorize_commit(submit: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
     // Serialize STOP with granting the one-byte permit, never with the driver call.
@@ -1351,13 +1450,52 @@ enum BatchCompletion {
     Cancelled { submitted: bool },
 }
 
+fn recover_pending(
+    run: &Run, deadline: Instant, trace: backend::ServiceTrace<'_>,
+) -> Result<Option<(journal::Record, Recovery)>> {
+    let Some(record) = journal::read(&run.state_dir)? else { return Ok(None); };
+    log(run, &format!("恢复上次自动应用 {} · {:?}", record.id, record.stage));
+    worker_stage(WorkerStage::Recovery);
+    let mut last_wait = None;
+    loop {
+        if stopping() || Instant::now() >= deadline {
+            return Err("自动应用暂停：未能在恢复期限内核验上次写入；未重发".into());
+        }
+        let outcome = backend::try_recover(
+            &record.id, &record.pnp, deadline.min(Instant::now() + Duration::from_secs(24)), stopping, trace,
+        ).map_err(|error| format!("自动应用暂停：{error}"))?;
+        let wait = match outcome {
+            None => "仍有实例持有驱动诊断锁".into(),
+            Some(Recovery::Waiting(reason)) => reason,
+            Some(outcome) => {
+                fs::remove_file(run.state_dir.join(PAUSED))
+                    .map_err(|error| format!("清除已核验的保护状态失败：{error}"))?;
+                log(run, &format!("恢复结果 {} · {outcome:?}", record.id));
+                return Ok(Some((record, outcome)));
+            }
+        };
+        if last_wait.as_ref() != Some(&wait) {
+            log(run, &format!("等待恢复：{wait}"));
+            last_wait = Some(wait);
+        }
+        readiness_delay(deadline, &stopping);
+    }
+}
+
+fn service_enumerate(deadline: Instant, trace: backend::ServiceTrace<'_>) -> Result<Vec<backend::Adapter>> {
+    worker_stage(WorkerStage::Enumerate);
+    backend::enumerate_until(deadline.min(Instant::now() + Duration::from_secs(24)), stopping, Some(trace))
+}
+
 fn apply_batch(dir: &Run) -> Result<BatchCompletion> {
     if stopping() {
         return Ok(BatchCompletion::Cancelled { submitted: false });
     }
-    ensure_unpaused(dir)?;
     let deadline = Instant::now() + READY_TIMEOUT;
-    let adapters = loop {
+    let log_worker = |text: &str| log(dir, text);
+    let trace = backend::ServiceTrace { run_id: &dir.id, log: &log_worker };
+    let recovered = recover_pending(dir, deadline, trace)?;
+    let mut adapters = loop {
         // Bounded readiness retries only. Never retry a submitted driver operation here.
         if !readiness_delay(deadline, &stopping) {
             return Ok(BatchCompletion::Cancelled { submitted: false });
@@ -1365,19 +1503,51 @@ fn apply_batch(dir: &Run) -> Result<BatchCompletion> {
         if Instant::now() >= deadline {
             return Err("等待适配器就绪超时；未发送设置".into());
         }
-        match backend::enumerate_until(deadline.min(Instant::now() + Duration::from_secs(24)), stopping) {
+        match service_enumerate(deadline, trace) {
             Ok(items) if !items.is_empty() => break items,
             Ok(_) => {}
             Err(_) if stopping() => return Ok(BatchCompletion::Cancelled { submitted: false }),
-            Err(e) => log(dir, &format!("[WARN] 等待无线接口：{e}"))?,
+            Err(e) => log(dir, &format!("[WARN] 等待无线接口：{e}")),
         }
         if Instant::now() >= deadline {
             return Err("等待适配器就绪超时；未发送设置".into());
         }
     };
-    apply_adapters(dir, adapters, deadline, stopping, |adapter, authorize| {
-        backend::try_auto_operate(adapter, deadline, stopping, authorize)
-    })
+    let mut rejected = None;
+    // An earlier durable verification still settles that write. The normal
+    // baseline check runs for this trigger because a reboot or replug can
+    // reset the adapter after that verification.
+    if let Some((record, recovery)) = recovered
+        && matches!(recovery, Recovery::Applied | Recovery::Rejected)
+    {
+        adapters.retain(|adapter| adapter.pnp != record.pnp);
+        if recovery == Recovery::Rejected {
+            rejected = Some(format!("{}：上次写入已被驱动拒绝或确认未生效；未重发", record.id));
+        }
+    }
+    let result = apply_adapters(
+        dir, adapters, deadline, stopping,
+        |adapter, authorize| {
+            worker_stage(WorkerStage::CheckDevice);
+            backend::try_auto_operate(adapter, deadline, stopping, authorize, trace)
+        },
+        || recover_pending(dir, Instant::now() + RECOVERY_TIMEOUT, trace)
+            .map(|recovered| recovered.map(|(_, outcome)| outcome)),
+        |pending| {
+            if let Ok(current) = service_enumerate(deadline, trace) {
+                for adapter in pending {
+                    let mut matches = current.iter().filter(|item| item.pnp == adapter.pnp);
+                    if let (Some(current), None) = (matches.next(), matches.next()) {
+                        *adapter = current.clone();
+                    }
+                }
+            }
+        },
+    )?;
+    if result == BatchCompletion::Finished && let Some(error) = rejected {
+        return Err(error);
+    }
+    Ok(result)
 }
 
 fn apply_adapters(
@@ -1386,32 +1556,50 @@ fn apply_adapters(
     deadline: Instant,
     stopping: impl Fn() -> bool,
     mut operate: impl FnMut(&backend::Adapter, &mut backend::AuthorizeCommit<'_>) -> Option<backend::Report>,
+    mut recover: impl FnMut() -> Result<Option<Recovery>>,
+    mut refresh: impl FnMut(&mut [backend::Adapter]),
 ) -> Result<BatchCompletion> {
     let mut failures = Vec::new();
     let mut pending = adapters;
     loop {
         let mut retry = Vec::new();
+        let mut needs_refresh = false;
         for adapter in pending {
             if stopping() {
                 return Ok(BatchCompletion::Cancelled { submitted: false });
             }
             if !adapter.driver_pending && let Err(reason) = &adapter.compatibility {
-                log(dir, &format!("[WARN] 跳过 {}：{reason}", adapter.id))?;
+                log(dir, &format!("[WARN] 跳过 {}：{reason}", adapter.id));
                 failures.push(format!("{}：{reason}", adapter.id));
                 continue;
             }
             if Instant::now() >= deadline {
                 return Err(format!("等待适配器 {} 就绪超时；未向该适配器提交设置", adapter.id));
             }
-            log(dir, &format!("自动检查 {} / {}", adapter.id, adapter.pnp))?;
-            match attempt_once(dir, deadline, |authorize| operate(&adapter, authorize))? {
+            log(dir, &format!("自动检查 {} / {}", adapter.id, adapter.pnp));
+            let attempt = match attempt_once(dir, &adapter, deadline, |authorize| operate(&adapter, authorize)) {
+                Ok(attempt) => attempt,
+                Err(_) if stopping() => return Ok(BatchCompletion::Cancelled {
+                    submitted: dir.state_dir.join(PAUSED).is_file(),
+                }),
+                Err(error) => match recover()? {
+                    Some(Recovery::Applied | Recovery::VerifiedEarlier) => Attempt::Complete,
+                    Some(Recovery::NotSubmitted | Recovery::SystemRestarted) => {
+                        Attempt::NotReady("先前命令已无进行中的写入；可重新准备".into())
+                    }
+                    Some(Recovery::Rejected) => Attempt::AdapterFailed(error),
+                    None | Some(Recovery::Waiting(_)) => return Err(error),
+                },
+            };
+            match attempt {
                 Attempt::Complete => {}
                 Attempt::Contended => {
-                    log(dir, "另一实例正在操作；仅等待互斥锁，尚未访问设备")?;
+                    log(dir, "另一实例正在操作；仅等待互斥锁，尚未访问设备");
                     retry.push(adapter);
                 }
                 Attempt::NotReady(error) => {
-                    log(dir, &format!("[WARN] 适配器 {} 尚未就绪：{error}", adapter.id))?;
+                    log(dir, &format!("[WARN] 适配器 {} 尚未就绪：{error}", adapter.id));
+                    needs_refresh = true;
                     retry.push(adapter);
                 }
                 Attempt::AdapterFailed(error) => failures.push(format!("{}：{error}", adapter.id)),
@@ -1423,6 +1611,9 @@ fn apply_adapters(
         }
         if !readiness_delay(deadline, &stopping) {
             return Ok(BatchCompletion::Cancelled { submitted: false });
+        }
+        if needs_refresh {
+            refresh(&mut retry);
         }
         pending = retry;
     }
@@ -1501,14 +1692,15 @@ unsafe fn service_start_source(argc: u32, argv: *const PWSTR) -> &'static str {
 fn initialize_run(
     state_dir: PathBuf, log_dir: &Path, source: &str, report_ready: impl FnOnce() -> Result<()>,
 ) -> Result<Run> {
-    let logs = logs::Session::new(log_dir)
-        .map_err(|error| format!("创建服务日志（{}）失败：{error}", log_dir.display()))?;
-    let run = Run { state_dir, logs };
+    let run = Run::new(state_dir, log_dir);
     // The device trigger is the same during boot enumeration and later device arrivals.
     let uptime = unsafe { GetTickCount64() } / 1000;
-    log(&run, &format!("自动应用服务启动 · 来源 {source} · 系统已运行 {uptime} 秒"))
-        .map_err(|error| format!("写入服务启动日志（{}）失败：{error}", log_dir.display()))?;
+    log(&run, &format!("自动应用服务启动 · 来源 {source} · 系统已运行 {uptime} 秒 · run={} · version={} · commit={}",
+        run.id, env!("CARGO_PKG_VERSION"), option_env!("STEAM_FRAME_BUILD_COMMIT").unwrap_or("unknown")));
     report_ready()?;
+    if let Err(error) = logs::prune_service_panic_logs(log_dir) {
+        log(&run, &format!("[WARN] 清理历史崩溃日志失败：{error}"));
+    }
     // StartServiceW only acknowledges the request. Leave the marker intact
     // until the service has initialized its logs and reported readiness.
     clear_pending_start(&run, &run.state_dir);
@@ -1519,16 +1711,19 @@ fn clear_pending_start(run: &Run, dir: &Path) {
     // A device trigger can start the new copy while the updater still denies
     // deletion. Retry briefly, then leave the marker for a later start.
     if let Err(error) = remove_install_file(&dir.join(UPDATE_START_PENDING)) {
-        let _ = log(run, &format!("暂未清除待启动状态：{error}"));
+        log(run, &format!("暂未清除待启动状态：{error}"));
     }
 }
 
 fn report_startup_failure(error: &str) {
-    let message = format!("自动应用服务启动失败：{error}");
+    report_event(&format!("自动应用服务启动失败：{error}"));
+}
+
+fn report_event(message: &str) {
     // The Application event can be written even when the configured log is unavailable.
     let source = unsafe { RegisterEventSourceW(null(), NAME) };
     if !source.is_null() {
-        let text = wide(&message);
+        let text = wide(message);
         let strings = [text.as_ptr()];
         let written = unsafe {
             let written = ReportEventW(source, EVENTLOG_ERROR_TYPE, 0, STARTUP_FAILURE,
@@ -1550,7 +1745,7 @@ fn run_service(dir: &Run) -> Result<()> {
             Ok(completion) => completion,
             Err(e) => {
                 failed = true;
-                log(dir, &format!("[ERROR] {e}"))?;
+                log(dir, &format!("[ERROR] {e}"));
                 BatchCompletion::Finished
             }
         };
@@ -1559,7 +1754,7 @@ fn run_service(dir: &Run) -> Result<()> {
         if CONTROL.lock().map_or(true, |mut s| s.finish_unless_pending()) {
             break completion;
         }
-        log(dir, "收到新的设备到达通知，再次检查状态")?;
+        log(dir, "收到新的设备到达通知，再次检查状态");
     };
     log(dir, match completion {
         BatchCompletion::Cancelled { submitted: true } => {
@@ -1569,7 +1764,7 @@ fn run_service(dir: &Run) -> Result<()> {
         BatchCompletion::Cancelled { submitted: false } => "收到停止请求，本次取消未提交设置",
         BatchCompletion::Finished if failed => "本次处理结束，存在失败，服务退出",
         BatchCompletion::Finished => "本次处理正常完成，服务退出",
-    })?;
+    });
     if failed {
         Err("本次存在失败，详情见执行日志".into())
     } else {
@@ -1578,6 +1773,14 @@ fn run_service(dir: &Run) -> Result<()> {
 }
 
 unsafe extern "system" fn service_main(argc: u32, argv: *mut PWSTR) {
+    if let Err(_payload) = std::panic::catch_unwind(|| unsafe { service_main_inner(argc, argv) }) {
+        // The hook recorded the first panic. Let SCM restart an abnormal exit
+        // from a clean process, without unwinding through the Win32 callback.
+        std::process::exit(ERROR_GEN_FAILURE as i32);
+    }
+}
+
+unsafe fn service_main_inner(argc: u32, argv: *mut PWSTR) {
     let source = unsafe { service_start_source(argc, argv) };
     let handle = unsafe { RegisterServiceCtrlHandlerExW(NAME, Some(handler), null()) };
     if handle.is_null() {
@@ -1585,12 +1788,13 @@ unsafe extern "system" fn service_main(argc: u32, argv: *mut PWSTR) {
         return;
     }
     STATUS_HANDLE.store(handle, Ordering::Release);
-    let started = std::panic::catch_unwind(|| -> Result<Run> {
+    let started = (|| -> Result<Run> {
         report_status(handle, SERVICE_START_PENDING, NO_ERROR, 0)?;
         let installed = directory()?;
         let data = data_directory()?;
-        let _data = open_data_directory(&data)?
+        let data_handle = open_data_directory(&data)?
             .ok_or_else(|| format!("服务数据目录不存在：{}", data.display()))?;
+        diagnostics::set_context(data.clone(), data_handle, diagnostics::run_id(), 0, "service");
         if check_install_file(&installed.join(PAUSED))? {
             return Err("旧版服务处于暂停状态，请复查后卸载并重新开启".into());
         }
@@ -1600,12 +1804,10 @@ unsafe extern "system" fn service_main(argc: u32, argv: *mut PWSTR) {
         // Old pending state survives a failed update until the new copy is ready.
         clear_pending_start(&run, &installed);
         Ok(run)
-    }).unwrap_or_else(|_| Err("初始化时发生内部错误".into()));
+    })();
     let (exit, startup_error) = match started {
-        Ok(run) => match std::panic::catch_unwind(move || run_service(&run)) {
-            Ok(Ok(())) => (NO_ERROR, None),
-            _ => (ERROR_GEN_FAILURE, None),
-        },
+        Ok(run) if run_service(&run).is_ok() => (NO_ERROR, None),
+        Ok(_) => (ERROR_GEN_FAILURE, None),
         Err(error) => (ERROR_SERVICE_SPECIFIC_ERROR, Some(error)),
     };
     let service_exit = if let Some(error) = startup_error {
@@ -1615,15 +1817,20 @@ unsafe extern "system" fn service_main(argc: u32, argv: *mut PWSTR) {
         0
     };
     // Serialize with the handler so STOP_PENDING cannot follow STOPPED.
+    worker_stage(WorkerStage::Shutdown);
+    stopping();
     {
         let mut control = CONTROL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         control.finishing = true;
         STATUS_HANDLE.store(null_mut(), Ordering::Release);
     }
-    let _ = report_status(handle, SERVICE_STOPPED, exit, service_exit);
+    if let Err(error) = report_status(handle, SERVICE_STOPPED, exit, service_exit) {
+        report_event(&error);
+    }
 }
 
 pub fn dispatch() -> Result<()> {
+    diagnostics::install_hook("service");
     // This entry point does nothing unless launched by the Service Control Manager.
     let table = [
         SERVICE_TABLE_ENTRYW {
@@ -1681,12 +1888,10 @@ mod tests {
 
         let bad_log_dir = dir.path().join("not-a-directory");
         fs::write(&bad_log_dir, []).unwrap();
-        let error = initialize_run(dir.path().into(), &bad_log_dir, "安装后由程序主动启动", || {
-            panic!("failed log initialization reported the service ready");
-        }).err().unwrap();
-        assert!(error.contains("创建服务日志"));
-        assert!(error.contains("not-a-directory"));
-        assert!(marker.exists());
+        let run = initialize_run(dir.path().into(), &bad_log_dir, "安装后由程序主动启动", || Ok(())).unwrap();
+        assert!(run.logs.is_none());
+        assert!(!marker.exists(), "a log failure must not prevent readiness");
+        fs::write(&marker, []).unwrap();
 
         let log_dir = dir.path().join("logs");
         assert!(initialize_run(dir.path().into(), &log_dir, "安装后由程序主动启动", || Err("SCM failure".into())).is_err());
@@ -1697,7 +1902,7 @@ mod tests {
             Ok(())
         }).unwrap();
         assert!(!marker.exists());
-        assert!(logs::read(&run.logs.dir).unwrap().contains("来源 安装后由程序主动启动 · 系统已运行"));
+        assert!(logs::read(&log_dir).unwrap().contains("来源 安装后由程序主动启动 · 系统已运行"));
         drop(run);
     }
 
@@ -1716,7 +1921,7 @@ mod tests {
         let run = initialize_run(dir.path().into(), &dir.path().join("logs"), "程序重试更新后的启动", || Ok(()))
             .unwrap();
         assert!(marker.exists(), "the updater still holds the marker open");
-        assert!(logs::read(&run.logs.dir).unwrap().contains("暂未清除待启动状态"));
+        assert!(logs::read(&dir.path().join("logs")).unwrap().contains("暂未清除待启动状态"));
 
         drop(update_handle);
         clear_pending_start(&run, dir.path());
@@ -1791,18 +1996,12 @@ mod tests {
             submissions += 1;
             Ok(())
         };
-        let mut reports = 0;
-        assert_eq!(control.request_stop(|| {
-            reports += 1;
-            let status = service_status(SERVICE_STOP_PENDING, NO_ERROR, 0);
-            assert_eq!(status.dwCurrentState, SERVICE_STOP_PENDING);
-            assert_eq!(status.dwControlsAccepted, 0);
-            assert!(status.dwCheckPoint > 0);
-            assert!(status.dwWaitHint > 0);
-            NO_ERROR
-        }), NO_ERROR);
-        assert_eq!(control.request_stop(|| panic!("STOP_PENDING already reported")), NO_ERROR);
-        assert_eq!(reports, 1);
+        control.stop = true;
+        let status = service_status(SERVICE_STOP_PENDING, NO_ERROR, 0);
+        assert_eq!(status.dwCurrentState, SERVICE_STOP_PENDING);
+        assert_eq!(status.dwControlsAccepted, 0);
+        assert!(status.dwCheckPoint > 0);
+        assert!(status.dwWaitHint > 0);
         assert_eq!(control.authorize_commit(&mut submit).unwrap_err().kind(), io::ErrorKind::Interrupted);
         control.stop = false;
         control.authorize_commit(&mut submit).unwrap();
@@ -2036,21 +2235,20 @@ mod tests {
     #[test]
     fn automatic_execution_logs_and_never_retries_uncertain_or_interrupted_operations() {
         let dir = TestDir::new();
-        let run = Run {
-            state_dir: dir.0.clone(),
-            logs: logs::Session::new(&dir.0.join("logs")).unwrap(),
-        };
+        let log_dir = dir.0.join("logs");
+        let run = Run::new(dir.0.clone(), &log_dir);
+        let adapter = test_adapter("first", false);
         let marker = dir.0.join(PAUSED);
         let deadline = Instant::now() + READY_TIMEOUT;
         assert_eq!(
-            attempt_once(&run, deadline, |_| {
+            attempt_once(&run, &adapter, deadline, |_| {
                 assert!(!marker.exists());
                 None
             }).unwrap(),
             Attempt::Contended,
         );
         assert_eq!(
-            attempt_once(&run, deadline, |_| {
+            attempt_once(&run, &adapter, deadline, |_| {
                 assert!(!marker.exists());
                 Some(backend::Report {
                     status: Err("无法取得诊断互斥锁".into()),
@@ -2063,13 +2261,13 @@ mod tests {
         assert!(!marker.exists());
 
         let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            attempt_once(&run, deadline, |_| panic!("simulate interrupted baseline query"))
+            attempt_once(&run, &adapter, deadline, |_| panic!("simulate interrupted baseline query"))
         }));
         assert!(interrupted.is_err());
         assert!(!marker.exists());
 
         assert_eq!(
-            attempt_once(&run, deadline, |authorize| {
+            attempt_once(&run, &adapter, deadline, |authorize| {
                 authorize(&mut || {
                     assert!(marker.exists());
                     Ok(())
@@ -2079,36 +2277,91 @@ mod tests {
             Attempt::Complete,
         );
         assert!(!marker.exists());
-        let text = logs::read(&run.logs.dir).unwrap();
+        let text = logs::read(&log_dir).unwrap();
         assert!(text.contains("模拟请求和复查"));
         assert!(text.contains("REGU_RSN_MANUAL"));
         assert!(text.contains("uncertain=false"));
 
-        assert!(attempt_once(&run, deadline, |authorize| {
+        assert!(attempt_once(&run, &adapter, deadline, |authorize| {
             authorize(&mut || Ok(())).unwrap();
             Some(report(true))
         }).is_err());
         assert!(marker.exists());
-        assert!(attempt_once(&run, deadline, |_| panic!("must not retry an uncertain operation")).is_err());
+        assert!(attempt_once(&run, &adapter, deadline, |_| panic!("must not retry an uncertain operation")).is_err());
         fs::remove_file(&marker).unwrap();
         let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            attempt_once(&run, deadline, |authorize| {
+            attempt_once(&run, &adapter, deadline, |authorize| {
                 authorize(&mut || Ok(())).unwrap();
                 panic!("simulate interruption after submitting the write permit")
             })
         }));
         assert!(interrupted.is_err());
         assert!(marker.exists());
-        assert!(attempt_once(&run, deadline, |_| panic!("must not retry an interrupted operation")).is_err());
+        assert!(attempt_once(&run, &adapter, deadline, |_| panic!("must not retry an interrupted operation")).is_err());
+    }
+
+    #[test]
+    fn durable_stages_distinguish_no_driver_call_from_verified_success() {
+        let dir = TestDir::new();
+        let log_dir = dir.0.join("not-a-directory");
+        fs::write(&log_dir, []).unwrap();
+        let run = Run::new(dir.0.clone(), &log_dir);
+        assert!(run.logs.is_none());
+        let adapter = test_adapter("first", false);
+        let result = attempt_once(&run, &adapter, Instant::now() + READY_TIMEOUT, |authorize| {
+            authorize(&mut || {
+                assert_eq!(recovery_state(&dir.0, &adapter.id, &adapter.pnp).unwrap(), (RecoveryStage::AwaitingPermit, false));
+                Ok(())
+            }).unwrap();
+            mark_driver_write(&dir.0, &adapter.id, &adapter.pnp).unwrap();
+            assert_eq!(recovery_state(&dir.0, &adapter.id, &adapter.pnp).unwrap(), (RecoveryStage::Applying, false));
+            mark_driver_result(&dir.0, &adapter.id, &adapter.pnp, SettingOutcome::Applied).unwrap();
+            // Lose the terminal worker response after the driver was verified.
+            Some(report(true))
+        });
+        assert!(result.is_err());
+        assert_eq!(recovery_state(&dir.0, &adapter.id, &adapter.pnp).unwrap(), (RecoveryStage::Verified, false));
+        assert!(recovery_state(&dir.0, "wrong", &adapter.pnp).is_err());
+    }
+
+    #[test]
+    fn confirmed_recovery_continues_the_batch_without_reissuing_the_first_write() {
+        let dir = TestDir::new();
+        let run = Run::new(dir.0.clone(), &dir.0.join("logs"));
+        let adapters = vec![test_adapter("first", false), test_adapter("second", false)];
+        let mut submissions = Vec::new();
+        let result = apply_adapters(&run, adapters, Instant::now() + READY_TIMEOUT, || false,
+            |adapter, authorize| {
+                authorize(&mut || {
+                    submissions.push(adapter.id.clone());
+                    Ok(())
+                }).unwrap();
+                Some(report(adapter.id == "first"))
+            },
+            || {
+                fs::remove_file(dir.0.join(PAUSED)).unwrap();
+                Ok(Some(Recovery::Applied))
+            },
+            |_| panic!("the recovered adapter must not be retried"),
+        ).unwrap();
+        assert_eq!(result, BatchCompletion::Finished);
+        assert_eq!(submissions, ["first", "second"]);
+        assert!(!dir.0.join(PAUSED).exists());
+    }
+
+    #[test]
+    fn legacy_pause_record_never_authorizes_recovery_or_a_new_write() {
+        let dir = TestDir::new();
+        fs::write(dir.0.join(PAUSED), "legacy pause").unwrap();
+        assert!(journal::read(&dir.0).unwrap_err().contains("旧版本"));
+        assert!(journal::arm(&dir.0, "id", "pnp", 0).is_err());
+        assert_eq!(fs::read_to_string(dir.0.join(PAUSED)).unwrap(), "legacy pause");
     }
     #[test]
     fn batch_continues_after_unplugging_and_verified_rejection_but_stops_on_uncertainty() {
         for uncertain in [false, true] {
             let dir = TestDir::new();
-            let run = Run {
-                state_dir: dir.0.clone(),
-                logs: logs::Session::new(&dir.0.join("logs")).unwrap(),
-            };
+            let run = Run::new(dir.0.clone(), &dir.0.join("logs"));
             let adapters = ["blocked", "removed", "second", "third"]
                 .map(|id| backend::Adapter {
                     id: id.into(),
@@ -2142,7 +2395,7 @@ mod tests {
                     });
                 }
                 Some(report(uncertain))
-            }).unwrap_err();
+            }, || Ok(None), |_| {}).unwrap_err();
 
             if uncertain {
                 assert_eq!(attempted, ["removed", "second"]);
@@ -2175,10 +2428,7 @@ mod tests {
     #[test]
     fn readiness_retry_rechecks_only_pending_adapters_before_a_single_submission() {
         let dir = TestDir::new();
-        let run = Run {
-            state_dir: dir.0.clone(),
-            logs: logs::Session::new(&dir.0.join("logs")).unwrap(),
-        };
+        let run = Run::new(dir.0.clone(), &dir.0.join("logs"));
         let deadline = Instant::now() + READY_TIMEOUT;
         let adapters = vec![test_adapter("pending", true), test_adapter("ready", false)];
         let mut checks = Vec::new();
@@ -2197,7 +2447,7 @@ mod tests {
                 Ok(())
             }).unwrap();
             Some(report(false))
-        }).unwrap();
+        }, || Ok(None), |_| {}).unwrap();
         assert_eq!(result, BatchCompletion::Finished);
         assert_eq!(checks, ["pending", "ready", "pending"]);
         assert_eq!(submissions, ["ready", "pending"]);
@@ -2206,6 +2456,7 @@ mod tests {
         let expired = apply_adapters(
             &run, vec![test_adapter("pending", true)], Instant::now(), || false,
             |_, _| panic!("readiness budget has expired"),
+            || Ok(None), |_| {},
         );
         assert!(expired.unwrap_err().contains("就绪超时"));
     }
@@ -2213,12 +2464,11 @@ mod tests {
     #[test]
     fn partial_application_keeps_the_marker_and_logs_both_states() {
         let dir = TestDir::new();
-        let run = Run {
-            state_dir: dir.0.clone(),
-            logs: logs::Session::new(&dir.0.join("logs")).unwrap(),
-        };
+        let log_dir = dir.0.join("logs");
+        let run = Run::new(dir.0.clone(), &log_dir);
+        let adapter = test_adapter("first", false);
         let deadline = Instant::now() + READY_TIMEOUT;
-        let result = attempt_once(&run, deadline, |authorize| {
+        let result = attempt_once(&run, &adapter, deadline, |authorize| {
             authorize(&mut || Ok(())).unwrap();
             Some(backend::Report {
                 status: Err("设置部分生效".into()),
@@ -2228,8 +2478,8 @@ mod tests {
         });
         assert!(result.unwrap_err().contains("设置部分生效"));
         assert!(run.state_dir.join(PAUSED).exists());
-        assert!(attempt_once(&run, deadline, |_| panic!("partial result requires review")).is_err());
-        let text = logs::read(&run.logs.dir).unwrap();
+        assert!(attempt_once(&run, &adapter, deadline, |_| panic!("partial result requires review")).is_err());
+        let text = logs::read(&log_dir).unwrap();
         assert!(text.contains("修改前 / 当前国家=CN"));
         assert!(text.contains("自动复查国家=US"));
     }
@@ -2238,10 +2488,7 @@ mod tests {
     fn cancellation_records_whether_the_write_permit_was_issued() {
         for submitted in [false, true] {
             let dir = TestDir::new();
-            let run = Run {
-                state_dir: dir.0.clone(),
-                logs: logs::Session::new(&dir.0.join("logs")).unwrap(),
-            };
+            let run = Run::new(dir.0.clone(), &dir.0.join("logs"));
             let adapters = vec![test_adapter("first", false), test_adapter("untouched", false)];
             let completion = apply_adapters(&run, adapters, Instant::now() + READY_TIMEOUT, || false, |adapter, authorize| {
                 assert_eq!(adapter.id, "first");
@@ -2253,7 +2500,7 @@ mod tests {
                     outcome: Outcome::Cancelled,
                     logs: vec![],
                 })
-            }).unwrap();
+            }, || Ok(None), |_| {}).unwrap();
             assert_eq!(completion, BatchCompletion::Cancelled { submitted });
             assert_eq!(run.state_dir.join(PAUSED).exists(), submitted);
         }
@@ -2262,20 +2509,17 @@ mod tests {
     #[test]
     fn automatic_log_rotates_and_keeps_latest_error() {
         let dir = TestDir::new();
-        let run = Run {
-            state_dir: dir.0.clone(),
-            logs: logs::Session::new(&dir.0.join("logs")).unwrap(),
-        };
-        log(&run, &"x".repeat(1_048_576)).unwrap();
-        log(&run, "错误：模拟失败，无密码").unwrap();
-        let files: Vec<_> = fs::read_dir(&run.logs.dir).unwrap().map(|file| file.unwrap()).collect();
+        let log_dir = dir.0.join("logs");
+        let run = Run::new(dir.0.clone(), &log_dir);
+        log(&run, &"x".repeat(1_048_576));
+        log(&run, "错误：模拟失败，无密码");
+        let files: Vec<_> = fs::read_dir(&log_dir).unwrap().map(|file| file.unwrap()).collect();
         assert_eq!(files.len(), 2);
         assert!(files.iter().all(|file| file.metadata().unwrap().len() <= 1_048_576));
-        let current = logs::read(&run.logs.dir).unwrap();
+        let current = logs::read(&log_dir).unwrap();
         assert!(current.contains("日志记录已截断"));
         assert!(current.contains("错误：模拟失败"));
         assert!(current.contains("Z]"));
-        let log_dir = run.logs.dir.clone();
         drop(run);
         fs::write(log_dir.join("notes.txt"), "keep").unwrap();
         for index in 0..25 {

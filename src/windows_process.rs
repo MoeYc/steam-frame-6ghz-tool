@@ -179,6 +179,10 @@ pub(crate) struct Output {
 }
 
 impl Process {
+    pub(crate) fn pid(&self) -> u32 {
+        self.pid
+    }
+
     pub(crate) fn spawn(
         path: &Path,
         args: &[&str],
@@ -304,6 +308,7 @@ impl Process {
                         let mut status = 0;
                         check(unsafe { GetExitCodeProcess(self.process.0, &mut status) })?;
                         code = Some(status);
+                        self.input.take();
                         // A descendant can inherit the writers even after the direct child exits.
                         self.terminate_job()?;
                         if self.job.is_none() {

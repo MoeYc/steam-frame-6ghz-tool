@@ -27,6 +27,7 @@ const LOG_DIR: &str = "logs";
 const MAX_SIZE: u64 = 1_048_576;
 const RETAINED_FILES: usize = 16;
 const LOG_FAMILIES: [&str; 5] = ["program", "receiver", "headset", "watcher", "auto"];
+const SERVICE_PANIC_LOG: &str = "auto-panic";
 const LEGACY_SERVICE_LOGS: [&str; 2] = ["auto-apply.previous.log", "auto-apply.log"];
 const KEEP_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(60 * 60);
@@ -238,6 +239,17 @@ fn file_stem(prefix: &str) -> String {
     let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let stamp = backend::timestamp().replace([':', '.'], "");
     format!("{prefix}-{stamp}-{}-{sequence:020}", std::process::id())
+}
+
+// The caller pins the verified service directory. The panic hook never opens
+// a pre-existing log or touches the normal session's buffer.
+pub(crate) fn new_service_panic_file(dir: &Path) -> io::Result<File> {
+    OpenOptions::new().write(true).create_new(true).share_mode(FILE_SHARE_READ)
+        .open(dir.join(format!("{}.log", file_stem(SERVICE_PANIC_LOG))))
+}
+
+pub(crate) fn prune_service_panic_logs(dir: &Path) -> Result<()> {
+    Session::prune(dir, SERVICE_PANIC_LOG, RETAINED_FILES)
 }
 
 #[derive(Clone, Debug)]
@@ -523,7 +535,11 @@ fn note_missing_service_log(output: &mut impl Write, error: &str) -> Result<bool
 
 pub fn stream_service(dir: Result<PathBuf>, output: &mut impl Write) -> Result<bool> {
     match dir {
-        Ok(dir) => stream_files(&dir, "auto", true, output),
+        Ok(dir) => {
+            let regular = stream_files(&dir, "auto", true, output)?;
+            let panic = stream_files(&dir, SERVICE_PANIC_LOG, true, output)?;
+            Ok(regular && panic)
+        }
         Err(error) => note_missing_service_log(output, &error),
     }
 }
@@ -928,6 +944,15 @@ fn write_gui_logs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crash_record_in_the_existing_service_directory_is_exported() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = new_service_panic_file(dir.path()).unwrap();
+        writeln!(file, "first panic record").unwrap();
+        drop(file);
+        assert!(read(dir.path()).unwrap().contains("first panic record"));
+    }
 
     #[test]
     fn desktop_log_directory_defaults_to_user_data_and_portable_skips_that_lookup() {

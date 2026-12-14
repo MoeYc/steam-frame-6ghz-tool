@@ -1,10 +1,11 @@
 use crate::protocol::{self, Command, Result, SettingOutcome, Status, Transport};
+use crate::service::{self, WorkerStage};
 use crate::windows_process::{self, Process};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::Cell,
     io::{self, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     ptr::{null, null_mut},
     time::{Duration, Instant},
 };
@@ -288,31 +289,41 @@ impl Drop for DiagnosticLock {
     }
 }
 
-struct Driver {
+struct Driver<'a> {
     wlan: Wlan,
     guid: GUID,
     logs: Vec<String>,
     last_error: Option<u32>,
     write_permitted: bool,
+    service_state: Option<(&'a Path, &'a str, &'a str)>,
 }
-impl Transport for Driver {
+impl Transport for Driver<'_> {
     fn exchange(&mut self, command: Command) -> Result<Vec<u8>> {
         let request = protocol::packet(command);
         let mut response = request.clone();
         let mut returned = 0;
+        if self.write_permitted && self.service_state.is_some() && command == Command::Country {
+            service::worker_stage(WorkerStage::Readback);
+        }
         if command == Command::ManualUs {
             // This runs after the protocol reads the last completion flag, immediately before IHV.
-            let mut stdout = io::stdout().lock();
-            stdout
-                .write_all(READY)
-                .and_then(|_| stdout.flush())
-                .map_err(|e| e.to_string())?;
+            if self.service_state.is_some() {
+                service::worker_stage(WorkerStage::AwaitPermit);
+            }
+            {
+                let mut stdout = io::stdout().lock();
+                stdout.write_all(READY).and_then(|_| stdout.flush()).map_err(|e| e.to_string())?;
+            }
             let mut permit = [0];
             io::stdin()
                 .read_exact(&mut permit)
                 .map_err(|e| e.to_string())?;
             if permit != [1] {
                 return Err("未取得写入许可".into());
+            }
+            if let Some((dir, id, pnp)) = self.service_state {
+                service::mark_driver_write(dir, id, pnp)?;
+                service::worker_stage(WorkerStage::DriverWrite);
             }
             self.write_permitted = true;
         }
@@ -377,16 +388,16 @@ impl Report {
 }
 
 pub fn enumerate() -> Result<Vec<Adapter>> {
-    enumerate_until(Instant::now() + Duration::from_secs(24), || false)
+    enumerate_until(Instant::now() + Duration::from_secs(24), || false, None)
 }
 
 pub(crate) fn enumerate_until(
     deadline: Instant,
     stopping: impl Fn() -> bool,
+    service: Option<ServiceTrace<'_>>,
 ) -> Result<Vec<Adapter>> {
-    let exe = crate::worker_executable().map_err(|e| e.to_string())?;
-    let output = Process::spawn(&exe, &["--driver-worker", "enumerate"], &[], false)
-        .and_then(|process| process.wait(deadline, (OUTPUT_LIMIT, 4096), stopping, |_, _| Ok(())))
+    let process = spawn_worker(&["enumerate"], false, service).map_err(|e| format!("设备枚举未开始：{e}"))?;
+    let output = wait_worker(process, deadline, stopping, |_, _| Ok(()), service)
         .map_err(|e| format!("设备枚举未完成：{e}"))?;
     decode_worker_output::<Result<Vec<Adapter>>>(&output)?
 }
@@ -398,6 +409,7 @@ pub fn operate(selected: &Adapter, set_us: bool) -> Report {
         None,
         || false,
         |submit| submit(),
+        None,
     )
     .unwrap_or_else(|| {
         Report::failure(
@@ -416,8 +428,49 @@ pub fn try_auto_operate(
     ready_deadline: Instant,
     stopping: impl Fn() -> bool,
     authorize: &mut AuthorizeCommit<'_>,
+    service: ServiceTrace<'_>,
 ) -> Option<Report> {
-    supervise(selected, "automatic", Some(ready_deadline), stopping, authorize)
+    supervise(selected, "automatic", Some(ready_deadline), stopping, authorize, Some(service))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ServiceTrace<'a> {
+    pub run_id: &'a str,
+    pub log: &'a dyn Fn(&str),
+}
+
+fn spawn_worker(args: &[&str], input: bool, service: Option<ServiceTrace<'_>>) -> io::Result<Process> {
+    let exe = crate::worker_executable()?;
+    let parent = std::process::id().to_string();
+    let mut command = match service {
+        Some(trace) => vec!["--service-driver-worker", trace.run_id, &parent],
+        None => vec!["--driver-worker"],
+    };
+    command.extend_from_slice(args);
+    let process = Process::spawn(&exe, &command, &[], input)?;
+    if let Some(trace) = service {
+        (trace.log)(&format!("驱动辅助进程启动 run={} pid={} mode={}", trace.run_id, process.pid(), args[0]));
+    }
+    Ok(process)
+}
+
+fn wait_worker(
+    process: Process,
+    deadline: Instant,
+    stopping: impl Fn() -> bool,
+    on_output: impl FnMut(&[u8], &mut Option<std::fs::File>) -> io::Result<()>,
+    service: Option<ServiceTrace<'_>>,
+) -> io::Result<windows_process::Output> {
+    let pid = process.pid();
+    let result = process.wait(deadline, (OUTPUT_LIMIT, 4096), stopping, on_output);
+    if let Some(trace) = service {
+        match &result {
+            Ok(output) if output.code != 0 => (trace.log)(&format!("驱动辅助进程 pid={pid} exit={:#010x}", output.code)),
+            Err(error) => (trace.log)(&format!("驱动辅助进程 pid={pid} 等待结束：{error}")),
+            Ok(_) => {}
+        }
+    }
+    result
 }
 
 fn supervise(
@@ -426,19 +479,17 @@ fn supervise(
     ready_deadline: Option<Instant>,
     stopping: impl Fn() -> bool,
     authorize: impl FnOnce(&mut dyn FnMut() -> io::Result<()>) -> io::Result<()>,
+    service: Option<ServiceTrace<'_>>,
 ) -> Option<Report> {
     let deadline = Instant::now() + Duration::from_secs(45);
-    let process = crate::worker_executable().and_then(|exe| {
-        Process::spawn(
-            &exe,
-            &["--driver-worker", mode, &selected.id, &selected.pnp],
-            &[],
-            mode != "status",
-        )
-    });
+    let process = spawn_worker(&[mode, &selected.id, &selected.pnp], mode != "status", service);
     let process = match process {
         Ok(process) => process,
-        Err(e) => return Some(Report::failure(format!("无法启动驱动辅助进程：{e}"), Outcome::Normal)),
+        Err(e) => {
+            let retry = service.is_some() && e.raw_os_error().is_some_and(|code| retryable_status_error(code as u32));
+            return Some(Report::failure(format!("无法启动驱动辅助进程：{e}"),
+                if retry { Outcome::NotReady } else { Outcome::Normal }));
+        }
     };
     let mut authorize = Some(authorize);
     let committed = Cell::new(false);
@@ -446,9 +497,9 @@ fn supervise(
     let readiness_expired = || {
         !committed.get() && ready_deadline.is_some_and(|end| Instant::now() >= end)
     };
-    let output = process.wait(
+    let output = wait_worker(
+        process,
         deadline,
-        (OUTPUT_LIMIT, 4096),
         || {
             let stop = stopping();
             cancelled.set(stop);
@@ -474,6 +525,7 @@ fn supervise(
             }
             Ok(())
         },
+        service,
     );
     let committed = committed.get();
     match output {
@@ -484,7 +536,7 @@ fn supervise(
             match decode_worker_output::<Option<Report>>(&output) {
                 Ok(Some(mut report)) => {
                     if !committed && report.outcome == Outcome::Uncertain {
-                        report.outcome = Outcome::Normal;
+                        report.outcome = if service.is_some() { Outcome::NotReady } else { Outcome::Normal };
                     }
                     Some(report)
                 }
@@ -495,7 +547,7 @@ fn supervise(
                 )),
                 Err(e) => Some(Report::failure(
                     e,
-                    if committed { Outcome::Uncertain } else { Outcome::Normal },
+                    if committed { Outcome::Uncertain } else if service.is_some() { Outcome::NotReady } else { Outcome::Normal },
                 )),
             }
         }
@@ -508,6 +560,8 @@ fn supervise(
                 (format!("已停止驱动操作，未提交设置：{e}"), Outcome::Cancelled)
             } else if readiness_expired() {
                 (format!("等待适配器就绪超时，未提交设置：{e}"), Outcome::Normal)
+            } else if service.is_some() {
+                (format!("驱动辅助进程中断，未提交设置：{e}"), Outcome::NotReady)
             } else {
                 (format!("驱动操作未完成，未提交设置：{e}"), Outcome::Normal)
             };
@@ -530,19 +584,35 @@ fn decode_worker_output<T: serde::de::DeserializeOwned>(
 }
 
 pub(crate) fn worker(args: &[String]) -> Result<()> {
+    worker_inner(args, None)
+}
+
+pub(crate) fn worker_inner(args: &[String], state_dir: Option<&Path>) -> Result<()> {
     let response = match args {
         [mode] if mode == "enumerate" => {
+            if state_dir.is_some() {
+                service::worker_stage(WorkerStage::Enumerate);
+            }
             let results = enumerate_local()
                 .map(|items| items.into_iter().map(|(a, _)| a).collect::<Vec<_>>());
             serde_json::to_vec(&results)
         }
         [mode, id, pnp] if matches!(mode.as_str(), "status" | "manual" | "automatic") => {
             let report = match DiagnosticLock::try_acquire() {
-                Ok(Some(_guard)) => Some(operate_local(id, pnp, mode)),
+                Ok(Some(_guard)) => Some(operate_local(id, pnp, mode, state_dir)),
                 Ok(None) => None,
                 Err(e) => Some(Report::failure(e, Outcome::Normal)),
             };
             serde_json::to_vec(&report)
+        }
+        [mode, id, pnp] if mode == "recover" && state_dir.is_some() => {
+            let dir = state_dir.ok_or("缺少自动应用保护状态目录")?;
+            let recovery = match DiagnosticLock::try_acquire() {
+                Ok(Some(_guard)) => recover_local(dir, id, pnp).map(Some),
+                Ok(None) => Ok(None),
+                Err(error) => Err(error),
+            };
+            serde_json::to_vec(&recovery)
         }
         _ => return Err("驱动辅助进程参数无效".into()),
     }
@@ -554,8 +624,11 @@ pub(crate) fn worker(args: &[String]) -> Result<()> {
         .map_err(|e| e.to_string())
 }
 
-fn operate_local(id: &str, pnp: &str, mode: &str) -> Report {
+fn operate_local(id: &str, pnp: &str, mode: &str, state_dir: Option<&Path>) -> Report {
     let set_us = mode != "status";
+    if state_dir.is_some() {
+        service::worker_stage(WorkerStage::CheckDevice);
+    }
     let mut driver = None;
     let mut lines = vec![format!(
         "{} target={id} hardware={pnp} action={}",
@@ -565,20 +638,29 @@ fn operate_local(id: &str, pnp: &str, mode: &str) -> Report {
     let mut outcome = Outcome::Normal;
     let result = (|| {
         // Re-enumerate immediately before IHV calls; do not trust an old UI selection.
-        let (current, guid) = enumerate_local()?
+        let (current, guid) = enumerate_local().inspect_err(|_| {
+            if state_dir.is_some() { outcome = Outcome::NotReady; }
+        })?
             .into_iter()
             .find(|(a, _)| a.id == id && a.pnp == pnp)
-            .ok_or("适配器已移除或替换，请刷新列表")?;
+            .ok_or_else(|| {
+                if state_dir.is_some() { outcome = Outcome::NotReady; }
+                "适配器已移除或替换，请刷新列表"
+            })?;
         if current.driver_pending {
             outcome = Outcome::NotReady;
         }
         lines.push(current.compatibility?);
+        let wlan = Wlan::open().inspect_err(|_| {
+            if state_dir.is_some() { outcome = Outcome::NotReady; }
+        })?;
         driver = Some(Driver {
-            wlan: Wlan::open()?,
+            wlan,
             guid,
             logs: vec![],
             last_error: None,
             write_permitted: false,
+            service_state: state_dir.map(|dir| (dir, id, pnp)),
         });
         let d = driver.as_mut().unwrap();
         let before = protocol::status(d).map_err(|error| {
@@ -598,6 +680,12 @@ fn operate_local(id: &str, pnp: &str, mode: &str) -> Report {
             lines.push("已经是 US/MANUAL 且 6 GHz 支持；未重复发送设置。".into());
             return Ok(before);
         };
+        if d.write_permitted && let Some(dir) = state_dir {
+            service::worker_stage(WorkerStage::Readback);
+            if let Err(error) = service::mark_driver_result(dir, id, pnp, setting.outcome) {
+                lines.push(format!("[WARN] 未能记录驱动结果供恢复使用：{error}"));
+            }
+        }
         lines.push(format!("设置请求返回：{:?}", setting.reply));
         match &setting.after {
             Ok(state) => lines.push(format!("自动复查国家={}\n{}", state.country, state.info)),
@@ -638,6 +726,64 @@ fn operate_local(id: &str, pnp: &str, mode: &str) -> Report {
         status: result,
         logs: lines,
         outcome,
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) enum Recovery {
+    NotSubmitted,
+    Applied,
+    VerifiedEarlier,
+    SystemRestarted,
+    Rejected,
+    Waiting(String),
+}
+
+pub(crate) fn try_recover(
+    id: &str, pnp: &str, deadline: Instant, stopping: impl Fn() -> bool, trace: ServiceTrace<'_>,
+) -> Result<Option<Recovery>> {
+    let process = spawn_worker(&["recover", id, pnp], false, Some(trace)).map_err(|error| error.to_string())?;
+    let output = wait_worker(process, deadline, stopping, |_, _| Ok(()), Some(trace))
+        .map_err(|error| error.to_string())?;
+    decode_worker_output::<Result<Option<Recovery>>>(&output)?
+}
+
+fn recover_local(dir: &Path, id: &str, pnp: &str) -> Result<Recovery> {
+    service::worker_stage(WorkerStage::Recovery);
+    let (stage, system_restarted) = service::recovery_state(dir, id, pnp)?;
+    match stage {
+        service::RecoveryStage::AwaitingPermit => return Ok(Recovery::NotSubmitted),
+        service::RecoveryStage::Rejected => return Ok(Recovery::Rejected),
+        service::RecoveryStage::Verified => return Ok(Recovery::VerifiedEarlier),
+        service::RecoveryStage::Review => return Err("上次写入部分生效，请人工复查；未重发".into()),
+        service::RecoveryStage::Applying if system_restarted => return Ok(Recovery::SystemRestarted),
+        service::RecoveryStage::Applying => {}
+    }
+    let devices = match enumerate_local() {
+        Ok(devices) => devices,
+        Err(error) => return Ok(Recovery::Waiting(error)),
+    };
+    let Some((adapter, guid)) = devices.into_iter().find(|(adapter, _)| adapter.id == id && adapter.pnp == pnp) else {
+        return Ok(Recovery::Waiting("原适配器不在当前 WLAN 清单中".into()));
+    };
+    if adapter.driver_pending {
+        return Ok(Recovery::Waiting("等待原适配器驱动就绪".into()));
+    }
+    adapter.compatibility?;
+    let mut driver = Driver {
+        wlan: Wlan::open()?, guid, logs: Vec::new(), last_error: None,
+        write_permitted: false, service_state: None,
+    };
+    if !protocol::done(&mut driver)? {
+        return Ok(Recovery::Waiting("等待原命令完成，尚不能发起状态诊断".into()));
+    }
+    // Once the previous command has completed, it is safe to run the normal
+    // status diagnostic under the same mutex. This path has no write permit.
+    if protocol::status(&mut driver)?.manual_us_supported() {
+        service::mark_driver_result(dir, id, pnp, SettingOutcome::Applied)?;
+        Ok(Recovery::Applied)
+    } else {
+        Err("回读未达到 US / MANUAL 且 6 GHz 可用，保留保护状态".into())
     }
 }
 

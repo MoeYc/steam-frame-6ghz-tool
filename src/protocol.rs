@@ -95,7 +95,7 @@ fn known_country(bytes: &[u8]) -> bool {
     bytes == b"00" || (bytes.len() == 2 && bytes.iter().all(u8::is_ascii_uppercase))
 }
 
-fn done(t: &mut impl Transport) -> Result<bool> {
+pub(crate) fn done(t: &mut impl Transport) -> Result<bool> {
     let b = t.exchange(Command::Done)?;
     if b.len() != 4 || word(&b, 0)? > 1 {
         return Err("完成标志无效".into());

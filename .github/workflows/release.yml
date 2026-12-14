@@ -78,6 +78,15 @@ jobs:
       - name: Build Windows x64
         run: just build
 
+      - name: Keep matching Windows executable and symbols
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-symbols-v${{ inputs.version }}-${{ github.sha }}
+          path: |
+            dist/steam-frame-6ghz-defensive-dragon-v${{ inputs.version }}.exe
+            dist/symbols-v${{ inputs.version }}/steam_frame_6ghz_tool.pdb
+          if-no-files-found: error
+
       - name: Test SSH handshake with a modern OpenSSH server
         run: ./scripts/test-ssh-handshake.ps1
 

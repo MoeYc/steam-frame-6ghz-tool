@@ -72,10 +72,17 @@ if ! openssl_dir=$("$conan" cache path "$openssl_ref" 2>/dev/null); then
     openssl_dir=$("$conan" cache path "$openssl_ref")
 fi
 export OPENSSL_DIR="$openssl_dir"
+export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_STRIP=none
+if revision=$(git rev-parse --verify HEAD 2>/dev/null); then
+    export STEAM_FRAME_BUILD_COMMIT="$revision"
+fi
 
 "$cargo_xwin" xwin build --locked --release --target "$target"
 mkdir -p dist
 destination="dist/steam-frame-6ghz-defensive-dragon-v$version.exe"
+symbols="dist/symbols-v$version"
+mkdir -p "$symbols"
+cp "$CARGO_TARGET_DIR/$target/release/steam_frame_6ghz_tool.pdb" "$symbols/"
 staging=$(mktemp "dist/.steam-frame-6ghz-tool.XXXXXXXX")
 trap 'rm -f "$staging"' EXIT
 cp "$CARGO_TARGET_DIR/$target/release/steam-frame-6ghz-tool.exe" "$staging"

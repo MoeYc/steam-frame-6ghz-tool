@@ -165,6 +165,16 @@ fn request_administrator(options: GuiOptions) -> Result<(), String> {
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [mode, rest @ ..] = args.as_slice()
+        && mode == "--service-driver-worker"
+    {
+        if let Err(error) = service::driver_worker(rest) {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let [mode, rest @ ..] = args.as_slice() {
         let result = match mode.as_str() {
             "--driver-worker" => Some(backend::worker(rest)),
