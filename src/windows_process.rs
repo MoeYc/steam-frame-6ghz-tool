@@ -3,9 +3,10 @@ use std::{
     ffi::{OsStr, c_void},
     fs::File,
     io::{self, ErrorKind},
-    os::windows::{ffi::OsStrExt, io::FromRawHandle},
+    os::windows::{ffi::OsStrExt, io::{AsRawHandle, FromRawHandle}},
     path::Path,
     ptr::{null, null_mut},
+    sync::{Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -30,6 +31,60 @@ use windows_sys::Win32::{
 
 const POLL: Duration = Duration::from_millis(10);
 const CLEANUP: Duration = Duration::from_millis(250);
+pub(crate) const WATCH_SERVICE_PARENT: &str = "--watch-service-parent";
+
+struct ServiceParent {
+    process: File,
+    child_creation: Mutex<()>,
+}
+
+static SERVICE_PARENT: OnceLock<ServiceParent> = OnceLock::new();
+
+pub(crate) fn watch_service_parent(pid: u32, started: u64) -> io::Result<()> {
+    let current = unsafe { GetCurrentProcess() };
+    if !in_job(current)? {
+        return Err(io::Error::new(ErrorKind::PermissionDenied, "服务辅助进程不在受控 Job 中"));
+    }
+    let parent = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if parent.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let parent = Handle(parent);
+    if creation_time(parent.0)? != started {
+        return Err(io::Error::new(ErrorKind::NotFound, "服务父进程已更换"));
+    }
+    check_parent_alive(parent.0)?;
+    let child_started = creation_time(current)?;
+    let parent = SERVICE_PARENT.get_or_init(|| ServiceParent {
+        process: parent.into_file(),
+        child_creation: Mutex::new(()),
+    });
+    thread::Builder::new().name("service-parent-watch".into()).spawn(move || {
+        let _ = unsafe { WaitForSingleObject(parent.process.as_raw_handle(), u32::MAX) };
+        // No new CIM child may be created after this point. A restricted host
+        // Job can keep us alive after the service has exited.
+        let _creation = parent.child_creation.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = reap_children(std::process::id(), child_started, Instant::now() + CLEANUP);
+        unsafe { TerminateProcess(GetCurrentProcess(), 1) };
+        std::process::exit(1);
+    })?;
+    Ok(())
+}
+
+fn check_parent_alive(process: HANDLE) -> io::Result<()> {
+    match unsafe { WaitForSingleObject(process, 0) } {
+        WAIT_TIMEOUT => Ok(()),
+        WAIT_FAILED => Err(io::Error::last_os_error()),
+        _ => Err(io::Error::new(ErrorKind::BrokenPipe, "服务父进程已退出")),
+    }
+}
+
+pub(crate) fn check_service_parent() -> io::Result<()> {
+    if let Some(parent) = SERVICE_PARENT.get() {
+        check_parent_alive(parent.process.as_raw_handle())?;
+    }
+    Ok(())
+}
 
 struct Handle(HANDLE);
 impl Handle {
@@ -190,7 +245,12 @@ impl Process {
         input: bool,
     ) -> io::Result<Self> {
         let job = if host_job_has_ui_limits() { None } else { Some(kill_on_close_job()?) };
-        Self::spawn_with_job(path, args, env, input, job)
+        Self::spawn_with_job(path, args, env, input, job, false)
+    }
+
+    pub(crate) fn spawn_service_worker(path: &Path, args: &[&str], input: bool) -> io::Result<Self> {
+        let job = if host_job_has_ui_limits() { None } else { Some(kill_on_close_job()?) };
+        Self::spawn_with_job(path, args, &[], input, job, true)
     }
 
     fn spawn_with_job(
@@ -199,7 +259,11 @@ impl Process {
         env: &[(&str, String)],
         input: bool,
         job: Option<Handle>,
+        watch_parent_on_fallback: bool,
     ) -> io::Result<Self> {
+        let _creation = SERVICE_PARENT.get().map(|parent|
+            parent.child_creation.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        check_service_parent()?;
         let (stdin, child_in) = pipe(true)?;
         let (stdout, child_out) = pipe(false)?;
         let (stderr, child_err) = pipe(false)?;
@@ -214,6 +278,7 @@ impl Process {
         command.push(0);
         let env = (!env.is_empty()).then(|| environment(env));
         let create = |job: Option<&Handle>| {
+            let watch_parent = watch_parent_on_fallback && job.is_none();
             let jobs = [job.map_or(null_mut(), |job| job.0)];
             let attributes = Attributes::new(1 + u32::from(job.is_some()))?;
             attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?;
@@ -229,6 +294,12 @@ impl Process {
             startup.lpAttributeList = attributes.ptr;
             let mut process = PROCESS_INFORMATION::default();
             let mut command = command.clone(); // CreateProcessW can modify its input.
+            if watch_parent {
+                command.pop();
+                command.push(32);
+                quote(&mut command, WATCH_SERVICE_PARENT)?;
+                command.push(0);
+            }
             check(unsafe {
                 CreateProcessW(
                     app.as_ptr(),
@@ -236,7 +307,8 @@ impl Process {
                     null(),
                     null(),
                     1,
-                    EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
+                    EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT
+                        | if watch_parent { 0 } else { CREATE_SUSPENDED },
                     env.as_ref().map_or(null(), |block| block.as_ptr().cast::<c_void>()),
                     null(),
                     &startup.StartupInfo,
@@ -267,6 +339,12 @@ impl Process {
             stdout,
             stderr,
         };
+        if watch_parent_on_fallback && process.job.is_none() {
+            // The worker checks Job membership and parent identity before any
+            // operation. Starting it suspended here could leave it stuck if
+            // the service dies before ResumeThread in the restricted Job case.
+            return Ok(process);
+        }
         // A host with silent breakaway must not leave this helper outside a Job.
         if process.job.is_none() && !in_job(process.process.0)? {
             return Err(io::Error::new(ErrorKind::PermissionDenied, "子进程未继承宿主 Job"));
@@ -312,7 +390,7 @@ impl Process {
                         // A descendant can inherit the writers even after the direct child exits.
                         self.terminate_job()?;
                         if self.job.is_none() {
-                            self.reap_children(deadline.min(Instant::now() + CLEANUP))?;
+                            reap_children(self.pid, creation_time(self.process.0)?, deadline.min(Instant::now() + CLEANUP))?;
                         }
                     }
                     _ => {}
@@ -386,7 +464,7 @@ impl Process {
             // Let the worker finish exiting before taking the snapshot so it cannot
             // start a CIM query after we've taken it.
             wait_for_exit(&self.process, deadline)?;
-            return self.reap_children(deadline);
+            return reap_children(self.pid, creation_time(self.process.0)?, deadline);
         }
         self.terminate_job()?;
         loop {
@@ -408,51 +486,49 @@ impl Process {
             thread::sleep(POLL.min(remaining));
         }
     }
+}
 
-    fn reap_children(&self, deadline: Instant) -> io::Result<()> {
-        // The restricted Job fallback has one level of subprocesses: the driver's
-        // PowerShell CIM query. The retained worker handle keeps its PID reserved.
-        let ids = child_ids(self.pid)?;
-        if ids.is_empty() {
-            return Ok(());
-        }
-        let parent_created = creation_time(&self.process)?;
-        let mut children = Vec::new();
-        for pid in ids {
-            let child = unsafe {
-                OpenProcess(
-                    PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
-                    0,
-                    pid,
-                )
-            };
-            if child.is_null() {
-                let error = io::Error::last_os_error();
-                if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
-                    continue; // The child exited before we could open a handle.
-                }
-                return Err(error);
-            }
-            let child = Handle(child);
-            if creation_time(&child)? >= parent_created {
-                children.push((pid, child));
-            }
-        }
-        if children.is_empty() {
-            return Ok(());
-        }
-        // Verify parentage with the child handles held, in case a PID was reused
-        // between the first snapshot and OpenProcess.
-        let confirmed = child_ids(self.pid)?;
-        children.retain(|(pid, _)| confirmed.contains(pid));
-        for (_, child) in &children {
-            terminate_process(child)?;
-        }
-        for (_, child) in &children {
-            wait_for_exit(child, deadline)?;
-        }
-        Ok(())
+fn reap_children(parent: u32, parent_created: u64, deadline: Instant) -> io::Result<()> {
+    // The caller holds the worker's process handle or is the worker itself.
+    let ids = child_ids(parent)?;
+    if ids.is_empty() {
+        return Ok(());
     }
+    let mut children = Vec::new();
+    for pid in ids {
+        let child = unsafe {
+            OpenProcess(
+                PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            )
+        };
+        if child.is_null() {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                continue; // The child exited before we could open a handle.
+            }
+            return Err(error);
+        }
+        let child = Handle(child);
+        if creation_time(child.0)? >= parent_created {
+            children.push((pid, child));
+        }
+    }
+    if children.is_empty() {
+        return Ok(());
+    }
+    // Verify parentage with the child handles held, in case a PID was reused
+    // between the first snapshot and OpenProcess.
+    let confirmed = child_ids(parent)?;
+    children.retain(|(pid, _)| confirmed.contains(pid));
+    for (_, child) in &children {
+        terminate_process(child)?;
+    }
+    for (_, child) in &children {
+        wait_for_exit(child, deadline)?;
+    }
+    Ok(())
 }
 
 impl Drop for Process {
@@ -488,7 +564,7 @@ fn child_ids(parent: u32) -> io::Result<Vec<u32>> {
     Ok(children)
 }
 
-fn creation_time(process: &Handle) -> io::Result<u64> {
+fn creation_time(process: HANDLE) -> io::Result<u64> {
     let (mut created, mut exited, mut kernel, mut user) = (
         FILETIME::default(),
         FILETIME::default(),
@@ -496,7 +572,7 @@ fn creation_time(process: &Handle) -> io::Result<u64> {
         FILETIME::default(),
     );
     check(unsafe {
-        GetProcessTimes(process.0, &mut created, &mut exited, &mut kernel, &mut user)
+        GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user)
     })?;
     Ok((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
 }
@@ -643,6 +719,17 @@ mod tests {
     fn helper_runs_inside_a_host_job_with_ui_limits() {
         const MARKER: &str = "STEAM_FRAME_RESTRICTED_JOB_TEST";
         const TEST: &str = "windows_process::tests::helper_runs_inside_a_host_job_with_ui_limits";
+        const OWNER: &str = "STEAM_FRAME_RESTRICTED_JOB_OWNER";
+        if let Ok(identity) = std::env::var(OWNER) {
+            use std::io::Write as _;
+            let (pid, started) = identity.split_once('-').unwrap();
+            watch_service_parent(pid.parse().unwrap(), started.parse().unwrap()).unwrap();
+            let cim = spawn_powershell("Start-Sleep -Seconds 60", &[]).unwrap();
+            writeln!(std::io::stdout(), "watch-child={}", cim.pid()).unwrap();
+            std::io::stdout().flush().unwrap();
+            thread::sleep(Duration::from_secs(20));
+            panic!("the service worker should have exited with its owner");
+        }
         if std::env::var_os(MARKER).is_some() {
             assert!(in_job(unsafe { GetCurrentProcess() }).unwrap());
             assert!(host_job_has_ui_limits());
@@ -684,6 +771,32 @@ $child.WaitForExit()"#;
                 unsafe { WaitForSingleObject(child.unwrap().0, 0) },
                 WAIT_OBJECT_0
             );
+
+            let owner = spawn_powershell("Start-Sleep -Seconds 60", &[]).unwrap();
+            let started = creation_time(owner.process.0).unwrap();
+            let worker = Process::spawn_with_job(
+                &std::env::current_exe().unwrap(), &["--exact", TEST, "--nocapture"],
+                &[(OWNER, format!("{}-{started}", owner.pid()))], false, None, false,
+            ).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut stdout = Vec::new();
+            let cim = loop {
+                assert!(Instant::now() < deadline, "watchdog test worker did not start");
+                read_chunk(&worker.stdout, &mut stdout, 4096).unwrap();
+                if let Some(pid) = String::from_utf8_lossy(&stdout).lines()
+                    .find_map(|line| line.strip_prefix("watch-child=")?.parse().ok())
+                {
+                    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+                    assert!(!handle.is_null(), "{}", io::Error::last_os_error());
+                    break Handle(handle);
+                }
+                thread::sleep(POLL);
+            };
+            terminate_process(&owner.process).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            // Check before Process::wait or Drop can clean either target.
+            wait_for_exit(&worker.process, deadline).unwrap();
+            wait_for_exit(&cim, deadline).unwrap();
             return;
         }
         if in_job(unsafe { GetCurrentProcess() }).unwrap() {
@@ -702,9 +815,10 @@ $child.WaitForExit()"#;
             &[(MARKER, "1".into())],
             false,
             Some(host_job),
+            false,
         )
         .unwrap()
-        .capture(Instant::now() + Duration::from_secs(25), (4096, 4096))
+        .capture(Instant::now() + Duration::from_secs(40), (4096, 4096))
         .unwrap();
         assert_eq!(output.code, 0, "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
         assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));

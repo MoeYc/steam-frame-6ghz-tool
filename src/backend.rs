@@ -322,7 +322,9 @@ impl Transport for Driver<'_> {
                 return Err("未取得写入许可".into());
             }
             if let Some((dir, id, pnp)) = self.service_state {
+                windows_process::check_service_parent().map_err(|error| error.to_string())?;
                 service::mark_driver_write(dir, id, pnp)?;
+                windows_process::check_service_parent().map_err(|error| error.to_string())?;
                 service::worker_stage(WorkerStage::DriverWrite);
             }
             self.write_permitted = true;
@@ -447,7 +449,11 @@ fn spawn_worker(args: &[&str], input: bool, service: Option<ServiceTrace<'_>>) -
         None => vec!["--driver-worker"],
     };
     command.extend_from_slice(args);
-    let process = Process::spawn(&exe, &command, &[], input)?;
+    let process = if service.is_some() {
+        Process::spawn_service_worker(&exe, &command, input)?
+    } else {
+        Process::spawn(&exe, &command, &[], input)?
+    };
     if let Some(trace) = service {
         (trace.log)(&format!("驱动辅助进程启动 run={} pid={} mode={}", trace.run_id, process.pid(), args[0]));
     }

@@ -34,7 +34,7 @@ use windows_sys::{
             WinBuiltinUsersSid, WinLocalSystemSid,
         },
         Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, DELETE, FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT,
+            BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, DELETE, DeleteFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT,
             FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
             FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_SHARE_DELETE,
             FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo, FileDispositionInfo, FileRenameInfo,
@@ -119,11 +119,20 @@ impl Sc {
         if !h.is_null() {
             return Ok(Some(Self(h)));
         }
-        if unsafe { GetLastError() } == ERROR_SERVICE_DOES_NOT_EXIST {
-            Ok(None)
-        } else {
-            Err(win_error("读取自动应用服务"))
+        match unsafe { GetLastError() } {
+            ERROR_SERVICE_DOES_NOT_EXIST => Ok(None),
+            ERROR_SERVICE_MARKED_FOR_DELETE => Err("服务已标记删除，等待其他程序关闭服务句柄".into()),
+            _ => Err(win_error("读取自动应用服务")),
         }
+    }
+
+    fn service_removed(&self) -> bool {
+        let handle = unsafe { OpenServiceW(self.0, NAME, SERVICE_QUERY_STATUS) };
+        if !handle.is_null() {
+            drop(Sc(handle));
+            return false;
+        }
+        unsafe { GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST }
     }
 }
 impl Drop for Sc {
@@ -444,11 +453,7 @@ fn state_with_cache(cache: &mut CopyCache) -> Result<State> {
         let needs_cleanup = match open_install_directory(&directory()?, false)? {
             Some(dir) => is_owned_install_directory(&dir)?,
             None => false,
-        } || {
-            let data = data_directory()?;
-            check_install_file(&data.join(UPDATE_START_PENDING))?
-                || check_install_file(&data.join(PAUSED))?
-        };
+        } || has_runtime_state(&data_directory()?)?;
         return Ok(State { needs_cleanup, ..State::default() });
     };
     let dir = directory()?;
@@ -553,7 +558,7 @@ pub fn update() -> Result<String> {
     let data = data_directory()?;
     ensure_service_idle(&service, &dir, &data)?;
     if enabled {
-        configure_recovery(&service);
+        configure_recovery(&service, true);
     }
     let install_dir = match open_install_directory(&dir, false)? {
         Some(handle) => handle,
@@ -933,7 +938,7 @@ fn set_trigger(service: &Sc) -> Result<()> {
     )
 }
 
-fn configure_recovery(service: &Sc) {
+fn configure_recovery(service: &Sc, enable: bool) {
     let mut actions = [
         SC_ACTION { Type: SC_ACTION_RESTART, Delay: 3_000 },
         SC_ACTION { Type: SC_ACTION_RESTART, Delay: 12_000 },
@@ -941,13 +946,14 @@ fn configure_recovery(service: &Sc) {
     ];
     let info = SERVICE_FAILURE_ACTIONSW {
         dwResetPeriod: 3600,
-        cActions: actions.len() as u32,
+        // With a non-null action pointer and zero actions, SCM clears the configuration.
+        cActions: if enable { actions.len() as u32 } else { 0 },
         lpsaActions: actions.as_mut_ptr(),
         ..Default::default()
     };
     if let Err(error) = check(unsafe {
         ChangeServiceConfig2W(service.0, SERVICE_CONFIG_FAILURE_ACTIONS, (&raw const info).cast())
-    }, "配置服务异常退出后的有限重启") {
+    }, if enable { "配置服务异常退出后的有限重启" } else { "清除服务异常重启配置" }) {
         report_event(&error);
     }
 }
@@ -1002,7 +1008,7 @@ fn install_locked() -> Result<String> {
             }
             return Err(e);
         }
-        configure_recovery(&service);
+        configure_recovery(&service, true);
         check(
             unsafe {
                 ChangeServiceConfigW(
@@ -1062,19 +1068,24 @@ fn uninstall_locked(remove_registered: bool) -> Result<String> {
         }
         unregister_service(service, &dir)?;
     }
+    // If a worker still has the installed image locked, leave its recovery
+    // state on disk for the next cleanup attempt.
+    let cleaned_install = cleanup_install_directory(&dir)?;
     let data = data_directory()?;
     let archive = archive_data_directory_if_needed(&data)?;
     let mut cleaned_state = false;
-    if archive.is_none() && (check_install_file(&data.join(UPDATE_START_PENDING))?
-        || check_install_file(&data.join(PAUSED))? || check_install_file(&data.join(journal::STAGING))?)
-    {
+    if archive.is_none() && has_runtime_state(&data)? {
         let _data = open_data_directory(&data)?.ok_or("服务数据目录已不存在，请重试")?;
         for name in STATE_FILES {
             cleaned_state |= remove_install_file(&data.join(name))?;
         }
     }
-    if cleanup_install_directory(&dir)? || was_installed || cleaned_state || archive.is_some() {
-        let mut message = String::from("自动应用已关闭并卸载，服务日志已保留。适配器当前运行时设置继续生效。");
+    if cleaned_install || was_installed || cleaned_state || archive.is_some() {
+        let mut message = if was_installed && !manager.service_removed() {
+            String::from("自动应用已禁用，安装副本已清理。Windows 服务注册仍在等待删除确认。")
+        } else {
+            String::from("自动应用已关闭并卸载，服务日志已保留。适配器当前运行时设置继续生效。")
+        };
         if let Some(archive) = archive {
             message.push_str(&format!("\n旧日志已归档：{}", archive.display()));
         }
@@ -1104,6 +1115,7 @@ fn unregister_service(service: Sc, dir: &Path) -> Result<()> {
         },
         "禁用自动应用",
     )?;
+    configure_recovery(&service, false);
     let deadline = Instant::now() + Duration::from_secs(90);
     wait_for_service_stop(
         || Ok(query_service_status(&service)?.dwCurrentState),
@@ -1123,7 +1135,12 @@ fn unregister_service(service: Sc, dir: &Path) -> Result<()> {
             true
         },
     )?;
-    check(unsafe { DeleteService(service.0) }, "删除自动应用服务")
+    if unsafe { DeleteService(service.0) } == 0
+        && unsafe { GetLastError() } != ERROR_SERVICE_MARKED_FOR_DELETE
+    {
+        return Err(win_error("删除自动应用服务"));
+    }
+    Ok(())
 }
 
 fn wait_for_service_stop(
@@ -1161,6 +1178,15 @@ fn check_install_file(path: &Path) -> Result<bool> {
     }
 }
 
+fn has_runtime_state(data: &Path) -> Result<bool> {
+    for name in STATE_FILES {
+        if check_install_file(&data.join(name))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn cleanup_install_directory(dir: &Path) -> Result<bool> {
     let Some(handle) = open_install_directory(dir, true)? else {
         return Ok(false);
@@ -1189,9 +1215,17 @@ fn remove_install_file(file: &Path) -> Result<bool> {
     if !check_install_file(file)? {
         return Ok(false);
     }
+    // A service image that is still mapped must fail deletion. A POSIX
+    // unlink of its directory entry would not establish that the worker exited.
+    let image_path = (file.file_name() == Some(OsStr::new(EXE))).then(|| wide(file));
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        match fs::remove_file(file) {
+        let removed = match &image_path {
+            Some(path) if unsafe { DeleteFileW(path.as_ptr()) } == 0 => Err(io::Error::last_os_error()),
+            Some(_) => Ok(()),
+            None => fs::remove_file(file),
+        };
+        match removed {
             Ok(()) => return Ok(true),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(200)),
@@ -1261,6 +1295,20 @@ pub(crate) fn driver_worker(args: &[String]) -> Result<()> {
         {
             return Err("服务辅助进程参数无效".into());
         }
+        let (owner, started) = run_id.split_once('-').ok_or("缺少服务父进程创建时间")?;
+        let started = started.parse::<u64>().map_err(|_| "服务父进程创建时间无效")?;
+        if owner.parse::<u32>().ok() != Some(parent) || started == 0 {
+            return Err("服务父进程与运行 ID 不符".into());
+        }
+        let rest = if let Some((watch, args)) = rest.split_last()
+            && watch == crate::windows_process::WATCH_SERVICE_PARENT
+        {
+            crate::windows_process::watch_service_parent(parent, started)
+                .map_err(|error| format!("无法监控服务父进程：{error}"))?;
+            args
+        } else {
+            rest
+        };
         let dir = data_directory()?;
         // Inherited arguments carry correlation only. They never choose a privileged path.
         let directory = open_data_directory(&dir)?.ok_or("服务数据目录不存在")?;
