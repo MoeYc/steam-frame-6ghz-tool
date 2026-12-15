@@ -47,6 +47,25 @@ class FrameRegdomWatchTest(unittest.TestCase):
         self.assertIn(f"{INVOCATION} 2 REQUEST_US global=US phy#1=CN", history)
         self.assertIn(f"{INVOCATION} 3 REPAIRED global=US phy#1=US", history)
 
+    def test_consecutive_repairs_log_each_request_and_readback(self):
+        drift = ("US", "phy#1", "CN")
+        repaired = ("US", "phy#1", "US")
+        with patch.object(watch, "regions", side_effect=[drift, repaired] * 2), \
+                patch.object(watch, "iw") as iw, patch.object(watch, "uptime") as uptime:
+            for now in (10, 20):
+                uptime.return_value = now
+                self.assertEqual(self.watcher.check(False), (watch.CHECK_INTERVAL, False))
+                uptime.return_value += watch.CHECK_INTERVAL
+                self.assertEqual(self.watcher.check(False), (float("inf"), False))
+        self.assertEqual(iw.call_args_list, [call("set", "US")] * 2)
+        history = (self.logs / "watcher.log").read_text().splitlines()
+        self.assertEqual([line.split(f"{INVOCATION} ")[1] for line in history], [
+            "1 REQUEST_US global=US phy#1=CN",
+            "2 REPAIRED global=US phy#1=US",
+            "3 REQUEST_US global=US phy#1=CN",
+            "4 REPAIRED global=US phy#1=US",
+        ])
+
     def test_read_failures_back_off_and_recover_without_writes(self):
         with patch.object(watch, "iw", return_value="global\ncountry US:") as iw:
             retries = [self.watcher.check(False) for _ in range(7)]

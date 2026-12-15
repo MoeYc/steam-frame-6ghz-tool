@@ -471,11 +471,15 @@ impl App {
                         match result {
                             Ok(message) => {
                                 self.record(&message);
-                                self.busy_status(if self.auto_state.is_some_and(|s| s.installed) {
-                                    "自动应用已安装，启动和运行状态见上方。"
-                                } else {
-                                    "自动应用已关闭，日志已保留。"
-                                });
+                                match self.auto_state {
+                                    Some(state) if state.installed =>
+                                        self.busy_status("自动应用已安装，启动和运行状态见上方。"),
+                                    Some(_) => self.busy_status("自动应用已关闭，日志已保留。"),
+                                    None => {
+                                        self.status = "操作已完成，但服务状态读取失败，请查看上方状态。".into();
+                                        self.status_level = Level::Warning;
+                                    }
+                                }
                             }
                             Err(e) => {
                                 let summary = if e.starts_with("权限不足") {
@@ -679,6 +683,21 @@ mod state_tests {
         app.poll();
         assert_eq!(app.selected, Some(0));
         assert!(app.receiver.is_some(), "selection should launch exactly one status query");
+    }
+
+    #[test]
+    fn successful_service_operation_with_failed_readback_keeps_state_unknown() {
+        let mut app = App::empty(true);
+        app.auto_state = Some(service::State::default());
+        let (tx, rx) = mpsc::channel();
+        app.receiver = Some(rx);
+        tx.send(Event::AutoApply(Ok("installed".into()), Err("query failed".into()))).unwrap();
+        assert!(app.poll());
+        assert!(app.auto_state.is_none());
+        assert_eq!(app.auto_error.as_deref(), Some("query failed"));
+        assert_eq!(app.status_level, ui_log::Level::Warning);
+        assert!(app.status.contains("状态读取失败"));
+        assert!(!app.status.contains("已关闭"));
     }
 
     #[test]

@@ -292,9 +292,9 @@ class Watcher:
             print(f"{stamp} [WARN] watcher log write failed ({self.invocation} "
                   f"#{self.sequence} {event}): {error}", file=sys.stderr)
 
-    def report(self, level, event, detail, periodic=False):
+    def report(self, level, event, detail, force=False):
         key = (event, detail)
-        if self.last != key or periodic:
+        if self.last != key or force:
             self.log(level, event, detail)
         self.last = key
 
@@ -331,7 +331,7 @@ class Watcher:
             self.report("WARN", "LIMITED", f"{detail}; retry in {delay}s", periodic)
             self.write_at = uptime() + delay
             return delay, False
-        self.log("INFO", "REQUEST_US", detail)
+        self.report("INFO", "REQUEST_US", detail, force=True)
         try:
             iw("set", "US")
             self.readback = True

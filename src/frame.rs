@@ -47,6 +47,9 @@ const WATCH_LEGACY_SCRIPT_PATH: &str = "/var/lib/steam-frame-6ghz-tool/regdom-wa
 const WATCH_UNIT_PATH: &str = "/etc/systemd/system/steam-frame-regdom-watch.service";
 const WATCH_APPLIED: &str = "/var/lib/steam-frame-6ghz-tool/regdom-watch.applied";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+// libssh2 rejects packets >= MAX_SSH_PACKET_LEN - 256. An exec request
+// adds 10 bytes of channel fields, "exec" and the command length prefix.
+const SSH_EXEC_MAX_BYTES: usize = 35_000 - 256 - (10 + 4 + 4) - 1;
 const COMMAND_OUTPUT_LIMIT: usize = 64 * 1024;
 const WATCH_LOG_EXPORT_LIMIT: usize = 516 * 1024;
 
@@ -1386,11 +1389,24 @@ fn apply_settings(run: &mut impl FnMut(&str) -> Result<String, String>, changed:
         let plan = config_plan(before.as_deref())?;
         *abnormal = plan.abnormal;
         if !plan.changed && reg_is_us(&run(GET_REGDOM)?) { return Ok(()); }
+        let write_command = if plan.changed {
+            let script = write_script(before.as_deref(), &plan.content);
+            let code = format!("sudo -S -p '' sh -c {}", shell_quote(&script));
+            if code.len() > SSH_EXEC_MAX_BYTES {
+                return Err("头显配置过大，写入命令超过 SSH 长度限制，未修改头显设置。".into());
+            }
+            if code.contains('\0') {
+                return Err("头显配置包含空字节，未修改头显设置。".into());
+            }
+            Some(code)
+        } else {
+            None
+        };
         // From this point a disconnect may leave a runtime change, even if no reply arrives.
         *changed = true;
         run("sudo -S -p '' sh -c 'iw reg set US'")?;
-        if plan.changed {
-            run(&format!("sudo -S -p '' sh -c {}", shell_quote(&write_script(before.as_deref(), &plan.content))))?;
+        if let Some(code) = write_command {
+            run(&code)?;
         }
         let after = run(GET_CONFIG)?;
         if after != plan.content { return Err("配置写入复查失败".into()); }
@@ -1621,6 +1637,26 @@ mod tests {
         assert!(script.find("cp -p").unwrap() < script.find("mv -f").unwrap());
         assert!(script.contains("set -eu"));
         assert!(write_script(None, "x").contains("Original file was absent"));
+    }
+
+    #[test]
+    fn oversized_config_stops_before_runtime_or_file_changes() {
+        for comment in ["#".repeat(16_383), format!("#{}", "'".repeat(2_500))] {
+            let original = format!("{comment}\nWIRELESS_REGDOM=\"CN\"\n");
+            let mut changed = false;
+            let mut abnormal = false;
+            let error = apply_settings(&mut |code| {
+                match code {
+                    "sudo -S -p '' true" => Ok(String::new()),
+                    _ if code.contains(PREFLIGHT) => Ok(String::new()),
+                    _ if code.contains("printf present") => Ok("present".into()),
+                    GET_CONFIG => Ok(original.clone()),
+                    _ => panic!("unexpected command after config read"),
+                }
+            }, &mut changed, &mut abnormal).unwrap_err();
+            assert!(error.contains("过大"));
+            assert!(!changed);
+        }
     }
 
     #[test]
@@ -1934,6 +1970,9 @@ mod tests {
         assert!(watcher_probe().contains("tr -d '\\r'"));
         let preflight = watcher_preflight();
         let install = watcher_install();
+        for script in [&preflight, &install] {
+            assert!(format!("sudo -S -p '' sh -c {}", shell_quote(script)).len() <= SSH_EXEC_MAX_BYTES);
+        }
         let payload = STANDARD.encode(watcher_content(WATCH_SCRIPT));
         assert!(preflight.contains(&shell_quote(&payload)));
         assert!(install.contains(&shell_quote(&payload)));

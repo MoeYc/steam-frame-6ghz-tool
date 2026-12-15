@@ -19,7 +19,7 @@ pub(crate) struct Dashboard {
     log_scroll: ScrollHandle,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum MainModal { SetUs, EnableAuto, DisableAuto, CleanupAuto, UpdateService, ExitDuringExport }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page { Local, Headset, Diagnostics }
@@ -98,8 +98,11 @@ impl Dashboard {
     fn confirmation_blocked(&self, modal: MainModal) -> bool {
         match modal {
             MainModal::SetUs => !self.data.can_set_us(),
-            MainModal::EnableAuto | MainModal::DisableAuto | MainModal::CleanupAuto
-            | MainModal::UpdateService => self.data.receiver.is_some(),
+            MainModal::EnableAuto | MainModal::DisableAuto | MainModal::CleanupAuto =>
+                self.data.receiver.is_some() || self.data.auto_state.is_none_or(|auto| Self::auto_toggle(auto).1 != modal),
+            MainModal::UpdateService => self.data.receiver.is_some() || self.data.auto_state.is_none_or(|auto| {
+                !auto.needs_update && !auto.needs_repair && !auto.needs_start
+            }),
             MainModal::ExitDuringExport => false,
         }
     }
@@ -202,6 +205,56 @@ impl Dashboard {
         }
     }
 
+    fn auto_toggle(auto: service::State) -> (&'static str, MainModal) {
+        if auto.needs_cleanup {
+            ("清理残留", MainModal::CleanupAuto)
+        } else if auto.installed {
+            ("关闭并卸载", MainModal::DisableAuto)
+        } else {
+            ("开启自动应用", MainModal::EnableAuto)
+        }
+    }
+
+    fn automation_card(&self, cx: &mut Context<Self>) -> Div {
+        let heading = div().flex().items_center().gap_3()
+            .child(Self::label("自动应用").text_lg());
+        let Some(auto) = self.data.auto_state else {
+            let (label, detail, color) = if self.data.auto_error.is_some() {
+                ("状态读取失败", "将自动重试。可在运行诊断中查看服务错误。", ERROR)
+            } else {
+                ("正在读取状态…", "正在查询 Windows 服务，请稍候。", MUTED)
+            };
+            return Self::card()
+                .child(heading
+                    .child(Self::label(label).text_color(rgb(color)))
+                    .child(div().flex_1())
+                    .child(Button::new("toggle-auto").label("开启自动应用").disabled(true)))
+                .child(Self::muted(detail));
+        };
+        let (auto_label, service_detail) = Self::automation_status(auto);
+        let service_error_code = match auto.startup_failure {
+            Some(service::StartupFailure::Scm(code)) => Some(code),
+            None if !matches!(auto.exit_code, 0 | ERROR_SERVICE_NEVER_STARTED) => Some(auto.exit_code),
+            _ => None,
+        };
+        let worker_busy = self.data.receiver.is_some();
+        let (auto_button, auto_modal) = Self::auto_toggle(auto);
+        let service_update_label = if auto.needs_repair { "修复服务" }
+            else if auto.needs_start { "重试启动" }
+            else { "更新服务" };
+        Self::card()
+            .child(heading
+                .child(Self::label(auto_label).text_color(rgb(if auto.paused || auto.needs_repair || auto.needs_start || auto.needs_cleanup || auto.startup_failure.is_some() { ERROR } else { INK })))
+                .child(div().flex_1())
+                .child(Button::new("toggle-auto").label(auto_button).disabled(worker_busy)
+                    .on_click(cx.listener(move |this, _, _, cx| { this.modal = Some(auto_modal); cx.notify(); })))
+                .when(auto.needs_update || auto.needs_repair || auto.needs_start, |row| row.child(Button::new("update-service").label(service_update_label).primary().disabled(worker_busy)
+                    .on_click(cx.listener(|this, _, _, cx| { this.modal = Some(MainModal::UpdateService); cx.notify(); })))))
+            .child(Self::muted(service_detail))
+            .when_some(service_error_code, |card, code| card.child(Self::muted(format!("Windows 错误码 {code}"))))
+            .when(auto.paused, |card| card.child(div().text_color(rgb(ERROR)).child("已暂停，请查看日志。")))
+    }
+
     fn log_panel(&self, cx: &mut Context<Self>) -> Div {
         let log_rows = self.data.visible_rows.iter().map(|&index| {
             let row = &self.data.rows[index];
@@ -249,6 +302,8 @@ impl Dashboard {
                 .when(blocked, |card| card.child(Self::muted(if matches!(modal, MainModal::SetUs)
                     && self.data.receiver.is_none() {
                     "当前设备状态无法设置，请关闭对话框并刷新设备。"
+                } else if self.data.receiver.is_none() {
+                    "服务状态已变化或无法读取，请取消后重新确认。"
                 } else {
                     "当前操作尚未完成，请稍候再确认。"
                 }).id("confirm-wait").test_support()))
@@ -280,24 +335,6 @@ impl Render for Dashboard {
             (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default().as_millis() % 840) as f32 * std::f32::consts::TAU / 840.0
         } else { 0.0 };
-        let auto = self.data.auto_state.unwrap_or_default();
-        let (auto_label, service_detail) = Self::automation_status(auto);
-        let service_error_code = match auto.startup_failure {
-            Some(service::StartupFailure::Scm(code)) => Some(code),
-            None if !matches!(auto.exit_code, 0 | ERROR_SERVICE_NEVER_STARTED) => Some(auto.exit_code),
-            _ => None,
-        };
-        let worker_busy = self.data.receiver.is_some();
-        let (auto_button, auto_modal) = if auto.needs_cleanup {
-            ("清理残留", MainModal::CleanupAuto)
-        } else if auto.installed {
-            ("关闭并卸载", MainModal::DisableAuto)
-        } else {
-            ("开启自动应用", MainModal::EnableAuto)
-        };
-        let service_update_label = if auto.needs_repair { "修复服务" }
-            else if auto.needs_start { "重试启动" }
-            else { "更新服务" };
         let titlebar = div().w_full().h(px(58.)).flex_shrink_0().bg(rgb(0xffffff))
             .flex().items_center()
             .child(div().id("chrome-drag").h_full().flex_1().flex().items_center().gap_3().pl_5()
@@ -348,22 +385,10 @@ impl Render for Dashboard {
                     .on_click(cx.listener(|this, _, _, cx| {
                         if this.data.can_set_us() { this.modal = Some(MainModal::SetUs); cx.notify(); }
                     }))));
-        let automation = Self::card()
-            .child(div().flex().items_center().gap_3()
-                .child(Self::label("自动应用").text_lg())
-                .child(Self::label(auto_label).text_color(rgb(if auto.paused || auto.needs_repair || auto.needs_start || auto.needs_cleanup || auto.startup_failure.is_some() { ERROR } else { INK })))
-                .child(div().flex_1())
-                .child(Button::new("toggle-auto").label(auto_button).disabled(worker_busy)
-                    .on_click(cx.listener(move |this, _, _, cx| { this.modal = Some(auto_modal); cx.notify(); })))
-                .when(auto.needs_update || auto.needs_repair || auto.needs_start, |row| row.child(Button::new("update-service").label(service_update_label).primary().disabled(worker_busy)
-                    .on_click(cx.listener(|this, _, _, cx| { this.modal = Some(MainModal::UpdateService); cx.notify(); })))))
-            .child(Self::muted(service_detail))
-            .when_some(service_error_code, |card, code| card.child(Self::muted(format!("Windows 错误码 {code}"))))
-            .when(auto.paused, |card| card.child(div().text_color(rgb(ERROR)).child("已暂停，请查看日志。")));
         let content = div().size_full().p_4().flex().flex_col().gap_3()
             .overflow_y_scrollbar().id("local-content")
             .child(device.flex_shrink_0())
-            .child(automation.flex_shrink_0())
+            .child(self.automation_card(cx).flex_shrink_0())
             .child(div().text_color(rgb(if self.data.status_level == Level::Error { ERROR } else { MUTED })).child(self.data.status.clone()));
         let page = match self.page {
             Page::Local => content.child(self.log_panel(cx).min_h(px(300.)).flex_1()).into_any_element(),
@@ -472,6 +497,30 @@ mod interaction_tests {
                 assert!(element.bounds().right() <= px(720.), "{id} extends past the window");
                 assert!(element.bounds().bottom() <= px(840.), "{id} extends below the window");
             }
+        }).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn unknown_service_state_blocks_install_until_a_successful_read(cx: &mut TestAppContext) {
+        let _lock = UI_TEST_LOCK.lock().unwrap();
+        cx.update(gpui_kit::init);
+        let handle = cx.open_window(size(px(720.), px(840.)), |_, _| {
+            let mut data = App::empty(true);
+            data.update_auto_state(Err("query failed".into()));
+            Dashboard { data, modal: None, page: Page::Local, frame: None, adapter_menu: false, close_blocked: false, log_scroll: ScrollHandle::new() }
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("toggle-auto").disabled(), Some(true));
+        }).unwrap();
+        handle.update(cx, |view, window, cx| {
+            view.modal = Some(MainModal::EnableAuto);
+            view.confirm(window, cx);
+            assert!(view.data.receiver.is_none());
+            view.data.update_auto_state(Ok(crate::service::State { installed: true, ..Default::default() }));
+            assert!(view.confirmation_blocked(MainModal::EnableAuto));
+            view.data.update_auto_state(Ok(Default::default()));
+            assert!(!view.confirmation_blocked(MainModal::EnableAuto));
         }).unwrap();
     }
 
