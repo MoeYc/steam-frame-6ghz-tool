@@ -369,14 +369,7 @@ impl App {
                         service_preview.write_to(output).map_err(|e| e.to_string())?;
                         true
                     } else {
-                        let mut complete = true;
-                        match service::archived_log_directories() {
-                            Ok(dirs) => for dir in dirs {
-                                complete &= logs::stream_service(Ok(dir), output)?;
-                            },
-                            Err(error) => complete &= logs::stream_service(Err(error), output)?,
-                        }
-                        complete & logs::stream_service(service::log_directory(), output)?
+                        service::LogDirectories::resolve().export(output)?
                     };
                     Ok(program_complete && service_complete)
                 })?;
@@ -772,6 +765,44 @@ mod state_tests {
         view.modal = None;
         assert!(view.data.receiver.is_none());
         assert!(view.data.device_status.is_none());
+    }
+
+    #[test]
+    fn watcher_result_refreshes_local_logs_only_when_entering_diagnostics() {
+        use crate::diagnostics::{Source, WatcherResult};
+
+        let mut view = Dashboard {
+            data: App::empty(true), modal: None, page: Page::Headset, frame: None,
+            adapter_menu: false, close_blocked: false, log_scroll: gpui_kit::ScrollHandle::new(),
+        };
+        view.data.log.push("local program entry");
+        view.apply_watcher_diagnosis(Ok(WatcherResult {
+            target: "192.0.2.1".into(), checked_at: String::new(), status: "ready".into(), view: Default::default(),
+        }));
+        assert_eq!(view.page, Page::Diagnostics);
+        assert!(view.data.diagnostics.source == Source::Watcher);
+        assert!(view.data.diagnostics.refreshing());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !view.data.diagnostics.poll_logs() {
+            assert!(Instant::now() < deadline, "local diagnostic refresh timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(view.data.diagnostics.watcher.as_ref().unwrap().status, "ready");
+        view.data.diagnostics.source = Source::Program;
+        assert!(view.data.diagnostics.view().history.raw.iter().any(|line| line == "local program entry"));
+
+        view.apply_watcher_diagnosis(Err("connection lost".into()));
+        assert!(!view.data.diagnostics.refreshing());
+        assert!(view.data.diagnostics.source == Source::Watcher);
+        view.page = Page::Local;
+        view.apply_watcher_diagnosis(Err("late reply".into()));
+        assert_eq!(view.page, Page::Local);
+        assert!(!view.data.diagnostics.refreshing());
+        view.page = Page::Headset;
+        view.apply_watcher_diagnosis(Err("offline".into()));
+        assert_eq!(view.page, Page::Diagnostics);
+        assert!(view.data.diagnostics.refreshing());
+        assert_eq!(view.data.diagnostics.watcher_error.as_deref(), Some("offline"));
     }
 
     #[test]

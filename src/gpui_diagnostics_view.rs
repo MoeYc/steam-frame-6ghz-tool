@@ -3,11 +3,15 @@ use crate::diagnostics::{self, Source as DiagnosticSource};
 impl Dashboard {
     fn show_diagnostics(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_headset_secrets(window, cx);
-        self.page = Page::Diagnostics;
         self.adapter_menu = false;
         self.modal = None;
-        self.data.refresh_diagnostics();
+        self.enter_diagnostics();
         cx.notify();
+    }
+
+    fn enter_diagnostics(&mut self) {
+        self.page = Page::Diagnostics;
+        self.data.refresh_diagnostics();
     }
 
     fn poll_watcher_diagnosis(&mut self, cx: &mut Context<Self>) -> bool {
@@ -17,6 +21,14 @@ impl Dashboard {
         let Some(result) = frame.update(cx, |view, _| view.take_diagnosis()) else {
             return false;
         };
+        self.apply_watcher_diagnosis(result);
+        true
+    }
+
+    fn apply_watcher_diagnosis(&mut self, result: Result<diagnostics::WatcherResult, String>) {
+        if self.page == Page::Headset {
+            self.enter_diagnostics();
+        }
         let diagnostics = &mut self.data.diagnostics;
         match result {
             Ok(snapshot) => {
@@ -26,14 +38,10 @@ impl Dashboard {
             }
             Err(error) => diagnostics.watcher_error = Some(error),
         }
-        if matches!(self.page, Page::Headset | Page::Diagnostics) {
-            self.page = Page::Diagnostics;
-            if diagnostics.source != DiagnosticSource::Watcher {
-                diagnostics.source = DiagnosticSource::Watcher;
-                self.data.diagnosis_scroll.scroll_to_bottom();
-            }
+        if self.page == Page::Diagnostics && diagnostics.source != DiagnosticSource::Watcher {
+            diagnostics.source = DiagnosticSource::Watcher;
+            self.data.diagnosis_scroll.scroll_to_bottom();
         }
-        true
     }
 
     fn diagnostic_status(&self, source: DiagnosticSource, cx: &Context<Self>) -> String {

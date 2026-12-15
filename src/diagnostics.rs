@@ -164,33 +164,23 @@ impl LogView {
 
     fn windows_service() -> Self {
         let mut view = Self::default();
-        let primary = match service::log_directory() {
-            Ok(dir) => Some(dir),
-            Err(error) => {
-                view.history.notes.push(error);
-                None
+        let directories = service::LogDirectories::resolve();
+        for source in directories.previous {
+            match source {
+                Ok(dir) => {
+                    if view.scan(&dir, "auto") {
+                        view.legacy_directories.push(dir);
+                    }
+                }
+                Err(error) => view.history.notes.push(error),
             }
-        };
-        match service::legacy_log_directories() {
-            Ok(dirs) => for dir in dirs {
-                if primary.as_ref() == Some(&dir) || view.legacy_directories.contains(&dir) { continue; }
-                if view.scan(&dir, "auto") {
-                    view.legacy_directories.push(dir);
-                }
-            },
-            Err(error) => view.history.notes.push(format!("无法定位旧版日志：{error}")),
         }
-        match service::archived_log_directories() {
-            Ok(dirs) => for dir in dirs {
-                if view.scan(&dir, "auto") {
-                    view.legacy_directories.push(dir);
-                }
-            },
+        match directories.current {
+            Ok(dir) => {
+                view.scan(&dir, "auto");
+                if dir.is_dir() { view.directory = Some(dir); }
+            }
             Err(error) => view.history.notes.push(error),
-        }
-        if let Some(dir) = primary {
-            view.scan(&dir, "auto");
-            if dir.is_dir() { view.directory = Some(dir); }
         }
         if view.directory.is_none() && !view.legacy_directories.is_empty() {
             view.directory = view.legacy_directories.pop();

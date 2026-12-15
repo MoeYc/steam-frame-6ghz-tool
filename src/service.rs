@@ -224,7 +224,46 @@ pub fn log_directory() -> Result<PathBuf> {
     }
 }
 
-pub fn legacy_log_directories() -> Result<Vec<PathBuf>> {
+// Use the same ordered sources for diagnostics and full exports. Keep lookup
+// failures alongside readable directories so a partial export stays visible.
+pub struct LogDirectories {
+    pub previous: Vec<Result<PathBuf>>,
+    pub current: Result<PathBuf>,
+}
+
+impl LogDirectories {
+    pub fn resolve() -> Self {
+        Self::from_locations(log_directory(), legacy_log_directories(), archived_log_directories())
+    }
+
+    fn from_locations(
+        current: Result<PathBuf>, legacy: Result<Vec<PathBuf>>, archives: Result<Vec<PathBuf>>,
+    ) -> Self {
+        let mut previous = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for source in [legacy.map_err(|e| format!("无法定位旧版日志：{e}")), archives] {
+            match source {
+                Ok(dirs) => for dir in dirs {
+                    if current.as_ref().ok() != Some(&dir) && seen.insert(dir.clone()) {
+                        previous.push(Ok(dir));
+                    }
+                },
+                Err(error) => previous.push(Err(error)),
+            }
+        }
+        Self { previous, current }
+    }
+
+    pub fn export(self, output: &mut impl Write) -> Result<bool> {
+        let mut complete = true;
+        for dir in self.previous.into_iter().chain([self.current]) {
+            complete &= logs::stream_service(dir, output)?;
+        }
+        Ok(complete)
+    }
+}
+
+fn legacy_log_directories() -> Result<Vec<PathBuf>> {
     let installed = directory()?;
     let mut dirs = Vec::new();
     if check_install_file(&installed.join(LOG_CONFIG))? {
@@ -240,7 +279,7 @@ pub fn legacy_log_directories() -> Result<Vec<PathBuf>> {
     Ok(dirs)
 }
 
-pub fn archived_log_directories() -> Result<Vec<PathBuf>> {
+fn archived_log_directories() -> Result<Vec<PathBuf>> {
     archived_log_directories_for(&data_directory()?)
 }
 
@@ -2552,6 +2591,44 @@ mod tests {
             assert_eq!(completion, BatchCompletion::Cancelled { submitted });
             assert_eq!(run.state_dir.join(PAUSED).exists(), submitted);
         }
+    }
+
+    #[test]
+    fn service_export_includes_each_legacy_archive_and_current_directory_once() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("old");
+        let archive = root.path().join("archive");
+        let current = root.path().join("current");
+        for dir in [&legacy, &archive, &current] {
+            fs::create_dir(dir).unwrap();
+        }
+        fs::write(legacy.join("auto-apply.log"), "legacy entry\n").unwrap();
+        fs::write(legacy.join("program-1.log"), "other entry\n").unwrap();
+        fs::write(archive.join("auto-1.log"), "archive entry\n").unwrap();
+        fs::write(current.join("auto-2.log"), "current entry\n").unwrap();
+
+        let dirs = LogDirectories::from_locations(
+            Ok(current.clone()), Ok(vec![legacy.clone(), current, legacy.clone()]), Ok(vec![legacy, archive]),
+        );
+        let mut output = Vec::new();
+        assert!(dirs.export(&mut output).unwrap());
+        let report = String::from_utf8(output).unwrap();
+        let entries: Vec<_> = report.lines().filter(|line| line.ends_with(" entry")).collect();
+        assert_eq!(entries, ["legacy entry", "archive entry", "current entry"]);
+    }
+
+    #[test]
+    fn service_export_reports_failed_legacy_lookup_and_continues() {
+        let current = tempfile::tempdir().unwrap();
+        fs::write(current.path().join("auto-1.log"), "current entry\n").unwrap();
+        let dirs = LogDirectories::from_locations(
+            Ok(current.path().to_owned()), Err("invalid config".into()), Ok(vec![]),
+        );
+        let mut output = Vec::new();
+        assert!(!dirs.export(&mut output).unwrap());
+        let report = String::from_utf8(output).unwrap();
+        assert!(report.contains("无法定位旧版日志：invalid config"));
+        assert!(report.contains("current entry"));
     }
 
     #[test]
