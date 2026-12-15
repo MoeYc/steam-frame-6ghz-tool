@@ -511,15 +511,28 @@ mod interaction_tests {
         });
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            assert_eq!(window.find("toggle-auto").disabled(), Some(true));
+            // GPUI's accessibility snapshot can omit the disabled flag.
+            window.click("toggle-auto", cx);
         }).unwrap();
         handle.update(cx, |view, window, cx| {
+            assert!(view.modal.is_none());
+            assert!(view.data.receiver.is_none());
+
+            // A confirmation opened before the failed read must also be blocked.
             view.modal = Some(MainModal::EnableAuto);
             view.confirm(window, cx);
             assert!(view.data.receiver.is_none());
             view.data.update_auto_state(Ok(crate::service::State { installed: true, ..Default::default() }));
             assert!(view.confirmation_blocked(MainModal::EnableAuto));
+            view.modal = None;
             view.data.update_auto_state(Ok(Default::default()));
+            cx.notify();
+        }).unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("toggle-auto", cx);
+        }).unwrap();
+        handle.update(cx, |view, _, _| {
+            assert!(matches!(view.modal, Some(MainModal::EnableAuto)));
             assert!(!view.confirmation_blocked(MainModal::EnableAuto));
         }).unwrap();
     }
