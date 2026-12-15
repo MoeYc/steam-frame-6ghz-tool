@@ -28,7 +28,7 @@ const MAX_SIZE: u64 = 1_048_576;
 const RETAINED_FILES: usize = 16;
 const LOG_FAMILIES: [&str; 5] = ["program", "receiver", "headset", "watcher", "auto"];
 const SERVICE_PANIC_LOG: &str = "auto-panic";
-const LEGACY_SERVICE_LOGS: [&str; 2] = ["auto-apply.previous.log", "auto-apply.log"];
+pub(crate) const LEGACY_SERVICE_LOGS: [&str; 2] = ["auto-apply.previous.log", "auto-apply.log"];
 const KEEP_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const PREVIEW_BYTES: usize = 256 * 1024;
@@ -556,25 +556,45 @@ pub fn write_service_log_copy(destination: &Path, sources: Vec<PathBuf>) -> Resu
     })
 }
 
+fn recent_files(dir: &Path, family: &str, limit: usize) -> Result<(Vec<PathBuf>, bool)> {
+    let mut paths = Vec::new();
+    let mut older = false;
+    // Panic logs rotate independently. Merge by the timestamp after the prefix,
+    // so an old panic cannot displace recent service activity in the preview.
+    let panic = (family == "auto").then_some(SERVICE_PANIC_LOG);
+    for prefix in std::iter::once(family).chain(panic) {
+        let mut newest = BTreeSet::new();
+        for_each_file(dir, prefix, |path| {
+            newest.insert(path);
+            if newest.len() > limit {
+                newest.pop_first();
+                older = true;
+            }
+        })?;
+        paths.extend(newest);
+    }
+    if family == "auto" {
+        fn stamp(path: &Path) -> &str {
+            // for_each_file accepts only ASCII filenames with a known prefix.
+            let name = path.file_name().unwrap().to_str().unwrap();
+            name.strip_prefix(SERVICE_PANIC_LOG).or_else(|| name.strip_prefix("auto")).unwrap()
+        }
+        paths.sort_by(|a, b| stamp(a).cmp(stamp(b)));
+    }
+    Ok((paths, older))
+}
+
 pub fn scan_history(dir: &Path, family: &str, mut visit: impl FnMut(&str)) -> Result<Vec<String>> {
     if !dir.try_exists().map_err(|error| error.to_string())? {
         return Ok(Vec::new());
     }
     let _directories = lock_directories(dir)?;
-    let mut newest = BTreeSet::new();
     let mut notes = Vec::new();
-    let mut older = false;
     // Each watcher snapshot contains all retained remote logs at collection time.
     let file_limit = if family == "watcher" { 1 } else { RETAINED_FILES };
-    for_each_file(dir, family, |path| {
-        newest.insert(path);
-        if newest.len() > file_limit {
-            newest.pop_first();
-            older = true;
-        }
-    })?;
+    let (newest, older) = recent_files(dir, family, file_limit)?;
     if older && family != "watcher" {
-        notes.push(format!("仅扫描最近 {file_limit} 个轮转文件。"));
+        notes.push(format!("每类日志仅扫描最近 {file_limit} 个轮转文件。"));
     }
     let mut paths = Vec::new();
     if family == "auto" {
@@ -652,14 +672,9 @@ pub fn service_preview(dir: &Path, previous: Option<u64>) -> Result<(u64, Option
         return Ok((revision, (previous != Some(revision)).then(RecentLines::default)));
     }
     let _directories = lock_directories(dir)?;
-    let mut newest = BTreeSet::new();
-    for_each_file(dir, "auto", |path| {
-        newest.insert(path);
-        if newest.len() > PREVIEW_FILES {
-            newest.pop_first();
-        }
-    })?;
-    for path in &newest {
+    let (paths, _) = recent_files(dir, "auto", PREVIEW_FILES)?;
+    let newest = &paths[paths.len().saturating_sub(PREVIEW_FILES)..];
+    for path in newest {
         let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
         path.hash(&mut hash);
         metadata.len().hash(&mut hash);

@@ -268,6 +268,10 @@ impl App {
     fn update_auto_state(&mut self, result: protocol::Result<service::State>) {
         match result {
             Ok(state) => {
+                if state.paused {
+                    self.device_status = None;
+                    self.confirm = None;
+                }
                 self.auto_state = Some(state);
                 self.auto_error = None;
             }
@@ -282,11 +286,17 @@ impl App {
     }
     fn can_set_us(&self) -> bool {
         self.receiver.is_none()
+            && !self.auto_state.is_some_and(|state| state.paused)
             && self.selected.is_some()
             && self.device_status.as_ref().is_some_and(|status| !status.manual_us_supported())
     }
     fn start(&mut self, adapter: Adapter, set_us: bool) {
         if self.receiver.is_some() || (set_us && !self.can_set_us()) {
+            return;
+        }
+        if self.auto_state.is_some_and(|state| state.paused) {
+            self.status = "自动应用已暂停，暂不查询设备。请查看服务日志。".into();
+            self.status_level = Level::Warning;
             return;
         }
         self.confirm = None;
@@ -533,7 +543,7 @@ impl App {
             return;
         }
         let finished = self.auto_state.is_some_and(|s| s.running)
-            && snapshot.state.as_ref().is_ok_and(|s| !s.running && s.startup_failure.is_none());
+            && snapshot.state.as_ref().is_ok_and(|s| !s.running && !s.paused && s.startup_failure.is_none());
         self.update_auto_state(snapshot.state);
         match snapshot.logs {
             Ok((revision, text, dir)) => {
@@ -676,6 +686,28 @@ mod state_tests {
         app.poll();
         assert_eq!(app.selected, Some(0));
         assert!(app.receiver.is_some(), "selection should launch exactly one status query");
+    }
+
+    #[test]
+    fn only_normal_service_completion_refreshes_the_selected_adapter() {
+        for paused in [true, false] {
+            let mut app = App::empty(true);
+            app.adapters.push(demo_adapter());
+            app.selected = Some(0);
+            let state = service::State { installed: true, enabled: true, ..Default::default() };
+            app.auto_state = Some(service::State { running: true, ..state });
+            app.apply_snapshot(ServiceSnapshot {
+                epoch: app.service_epoch,
+                state: Ok(service::State { paused, ..state }),
+                logs: Ok((1, None, Default::default())),
+            });
+            assert_eq!(app.receiver.is_some(), !paused);
+            if paused {
+                app.selected = None;
+                app.select(Some(0));
+                assert!(app.receiver.is_none());
+            }
+        }
     }
 
     #[test]

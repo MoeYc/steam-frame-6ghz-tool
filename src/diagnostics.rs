@@ -443,6 +443,25 @@ mod tests {
     }
 
     #[test]
+    fn service_panic_is_visible_and_counted_once_in_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        std::fs::write(path.join("auto-1.log"), "before").unwrap();
+        std::fs::write(path.join("auto-3.log"), "after").unwrap();
+        let (revision, _) = logs::service_preview(path, None).unwrap();
+        let panic = "[2026-12-10T00:00:01.000Z] panic role=service-driver-worker run=1-2";
+        std::fs::write(path.join("auto-panic-2.log"), panic).unwrap();
+        let (_, preview) = logs::service_preview(path, Some(revision)).unwrap();
+        assert_eq!(preview.unwrap().iter().map(String::as_str).collect::<Vec<_>>(), ["before", panic, "after"]);
+
+        let mut view = LogView::default();
+        assert!(view.scan(path, "auto"));
+        assert_eq!(view.history.errors, 1);
+        assert_eq!(view.history.issues.iter().next().unwrap(), panic);
+        assert!(view.history.raw.iter().any(|line| line.contains("auto-panic-2.log")));
+    }
+
+    #[test]
     fn diagnostics_recognize_remote_and_local_failures_without_flagging_success() {
         let mut history = History::default();
         history.add_lines(concat!(

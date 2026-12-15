@@ -47,7 +47,8 @@ pub fn level(text: &str) -> Level {
     if text.starts_with("[WARN]") || text.starts_with("[WARNING]") {
         return Level::Warning;
     }
-    if text.contains("[ERROR]")
+    if text.starts_with("panic role=")
+        || text.contains("[ERROR]")
         || text.strip_prefix("[exit ").and_then(|s| s.strip_suffix(']'))
             .and_then(|s| s.parse::<i32>().ok()).is_some_and(|code| code != 0)
         || text.contains("Err(")

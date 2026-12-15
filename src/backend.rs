@@ -643,6 +643,9 @@ fn operate_local(id: &str, pnp: &str, mode: &str, state_dir: Option<&Path>) -> R
     )];
     let mut outcome = Outcome::Normal;
     let result = (|| {
+        // Check under DiagnosticLock, before even the initial status query consumes Done.
+        // Only recover_local may inspect the buffer while a service write is pending.
+        service::ensure_diagnostics_allowed()?;
         // Re-enumerate immediately before IHV calls; do not trust an old UI selection.
         let (current, guid) = enumerate_local().inspect_err(|_| {
             if state_dir.is_some() { outcome = Outcome::NotReady; }

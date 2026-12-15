@@ -39,7 +39,7 @@ use windows_sys::{
             FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_SHARE_DELETE,
             FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo, FileDispositionInfo, FileRenameInfo,
             GetFileInformationByHandle, GetFileInformationByHandleEx, MOVEFILE_REPLACE_EXISTING,
-            MoveFileExW, SetFileInformationByHandle,
+            MOVEFILE_COPY_ALLOWED, MOVEFILE_WRITE_THROUGH, MoveFileExW, SetFileInformationByHandle,
         },
         System::{
             Com::CoTaskMemFree,
@@ -62,18 +62,17 @@ const STARTUP_FAILURE: u32 = 1;
 const EXE: &str = "steam-frame-6ghz-tool.exe";
 const UPDATE_STAGING: &str = "service-update.tmp";
 const UPDATE_START_PENDING: &str = "service-update.start-pending";
+#[cfg(test)]
 const LOG: &str = "auto-apply.log";
 const PAUSED: &str = "auto-apply.paused";
 const LOG_CONFIG: &str = "log-directory.json";
 const LOG_ARCHIVE_DIR: &str = "Steam Frame 6 GHz Tool Archives";
 const LEGACY_ARCHIVE_PREFIX: &str = "Steam Frame 6 GHz Tool.logs-";
 const STATE_FILES: [&str; 3] = [UPDATE_START_PENDING, PAUSED, journal::STAGING];
-const INSTALL_FILES: [&str; 7] = [
+const INSTALL_FILES: [&str; 5] = [
     EXE,
     UPDATE_STAGING,
     UPDATE_START_PENDING,
-    LOG,
-    "auto-apply.previous.log",
     PAUSED,
     LOG_CONFIG,
 ];
@@ -305,7 +304,7 @@ fn find_log_archives(dir: &Path, include: impl Fn(&str) -> bool) -> Result<Vec<P
         }
         let path = entry.path();
         if let Ok(Some(handle)) = open_directory(&path, FILE_GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE)
-            && matches!(directory_acl(&handle, false), Ok(DirectoryAcl::Recoverable))
+            && matches!(directory_acl(&handle, false), Ok(DirectoryAcl::Recoverable | DirectoryAcl::Protected))
         {
             archives.push(path);
         }
@@ -560,6 +559,13 @@ fn query_service_status(service: &Sc) -> Result<SERVICE_STATUS> {
 
 fn service_paused(installed: &Path, data: &Path) -> Result<bool> {
     Ok(check_install_file(&data.join(PAUSED))? || check_install_file(&installed.join(PAUSED))?)
+}
+
+pub(crate) fn ensure_diagnostics_allowed() -> Result<()> {
+    if service_paused(&directory()?, &data_directory()?)? {
+        return Err("自动应用有待核验的写入，已阻止新的驱动诊断。请查看服务日志。".into());
+    }
+    Ok(())
 }
 
 fn ensure_service_idle(service: &Sc, dir: &Path, data: &Path) -> Result<()> {
@@ -872,11 +878,13 @@ fn open_data_directory(data: &Path) -> Result<Option<File>> {
     Ok(Some(handle))
 }
 
+const DATA_ACL: PCWSTR = w!("O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+
 fn prepare_data_directory(data: &Path) -> Result<File> {
     if let Some(handle) = open_data_directory(data)? {
         return Ok(handle);
     }
-    create_secure_directory(data, w!("O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"))?;
+    create_secure_directory(data, DATA_ACL)?;
     open_data_directory(data)?.ok_or_else(|| format!("服务数据目录已不存在：{}", data.display()))
 }
 
@@ -889,6 +897,15 @@ fn open_log_archive_root(root: &Path) -> Result<Option<File>> {
         return Err(format!("无法核验服务日志归档目录归属和 ACL：{}", root.display()));
     }
     Ok(Some(handle))
+}
+
+fn prepare_log_archive_root(root: &Path) -> Result<File> {
+    if let Some(handle) = open_log_archive_root(root)? {
+        return Ok(handle);
+    }
+    // Allow browsing the archive folder. Each subdirectory keeps its own ACL.
+    create_secure_directory(root, w!("O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;GRGX;;;BU)"))?;
+    open_log_archive_root(root)?.ok_or_else(|| "服务日志归档目录已不存在，请重试".into())
 }
 
 // Only call with the install lock held and no registered service. Archive the whole
@@ -910,14 +927,7 @@ fn archive_data_directory_if_needed(data: &Path) -> Result<Option<PathBuf>> {
         return Ok(None);
     }
     let root = data.with_file_name(LOG_ARCHIVE_DIR);
-    let _root = match open_log_archive_root(&root)? {
-        Some(handle) => handle,
-        None => {
-            // Allow browsing the archive folder. Each moved directory keeps its own ACL.
-            create_secure_directory(&root, w!("O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;GRGX;;;BU)"))?;
-            open_log_archive_root(&root)?.ok_or("服务日志归档目录已不存在，请重试")?
-        }
-    };
+    let _root = prepare_log_archive_root(&root)?;
     let archive = root.join(backend::timestamp().replace(':', "-"));
     rename_directory(&handle, &archive)?;
     Ok(Some(archive))
@@ -1109,8 +1119,8 @@ fn uninstall_locked(remove_registered: bool) -> Result<String> {
     }
     // If a worker still has the installed image locked, leave its recovery
     // state on disk for the next cleanup attempt.
-    let cleaned_install = cleanup_install_directory(&dir)?;
     let data = data_directory()?;
+    let cleaned_install = cleanup_install_directory(&dir, &data)?;
     let archive = archive_data_directory_if_needed(&data)?;
     let mut cleaned_state = false;
     if archive.is_none() && has_runtime_state(&data)? {
@@ -1226,7 +1236,37 @@ fn has_runtime_state(data: &Path) -> Result<bool> {
     Ok(false)
 }
 
-fn cleanup_install_directory(dir: &Path) -> Result<bool> {
+fn archive_install_logs(dir: &Path, data: &Path) -> Result<()> {
+    let mut names = Vec::new();
+    for name in logs::LEGACY_SERVICE_LOGS {
+        if check_install_file(&dir.join(name))? {
+            names.push(name);
+        }
+    }
+    if names.is_empty() {
+        return Ok(());
+    }
+    let root = data.with_file_name(LOG_ARCHIVE_DIR);
+    let _root = prepare_log_archive_root(&root)?;
+    let archive = root.join(format!("{}-legacy", backend::timestamp().replace(':', "-")));
+    create_secure_directory(&archive, DATA_ACL)?;
+    let _archive = open_data_directory(&archive)?.ok_or("旧日志归档目录已不存在，请重试")?;
+    for name in names {
+        let source = dir.join(name);
+        // Never replace an existing file. On different volumes Windows can
+        // report a successful copy even if it couldn't remove the source.
+        check(unsafe {
+            MoveFileExW(wide(&source).as_ptr(), wide(archive.join(name)).as_ptr(),
+                MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH)
+        }, &format!("归档旧服务日志 {}", source.display()))?;
+        if check_install_file(&source)? {
+            return Err(format!("旧日志已复制，但原文件仍在，请重试清理：{}", source.display()));
+        }
+    }
+    Ok(())
+}
+
+fn cleanup_install_directory(dir: &Path, data: &Path) -> Result<bool> {
     let Some(handle) = open_install_directory(dir, true)? else {
         return Ok(false);
     };
@@ -1234,6 +1274,7 @@ fn cleanup_install_directory(dir: &Path) -> Result<bool> {
         return Err(format!("无法核验服务安装目录归属，已保留：{}", dir.display()));
     }
 
+    archive_install_logs(dir, data)?;
     for name in INSTALL_FILES {
         remove_install_file(&dir.join(name))?;
     }
@@ -2205,6 +2246,21 @@ mod tests {
         }
     }
     #[test]
+    fn pending_write_blocks_diagnostics_in_either_state_directory() {
+        let install = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let paused = || service_paused(install.path(), data.path());
+        assert!(!paused().unwrap());
+        for dir in [data.path(), install.path()] {
+            fs::write(dir.join(PAUSED), b"legacy or incomplete record").unwrap();
+            assert!(paused().unwrap());
+            fs::remove_file(dir.join(PAUSED)).unwrap();
+        }
+        fs::create_dir(data.path().join(PAUSED)).unwrap();
+        assert!(paused().is_err());
+    }
+
+    #[test]
     fn only_an_empty_orphan_install_directory_can_be_cleared() {
         let parent = TestDir::new();
         let install = parent.0.join("install");
@@ -2223,9 +2279,10 @@ mod tests {
         let install = parent.path().join("install");
         fs::create_dir(&install).unwrap();
         fs::write(install.join(EXE), b"keep").unwrap();
-        assert!(cleanup_install_directory(&install).is_err());
+        let data = parent.path().join("data");
+        assert!(cleanup_install_directory(&install, &data).is_err());
         assert_eq!(fs::read(install.join(EXE)).unwrap(), b"keep");
-        assert!(!cleanup_install_directory(&parent.path().join("missing")).unwrap());
+        assert!(!cleanup_install_directory(&parent.path().join("missing"), &data).unwrap());
     }
 
     #[test]
@@ -2233,19 +2290,46 @@ mod tests {
     fn cleanup_resumes_when_only_some_install_files_remain() {
         let parent = tempfile::tempdir().unwrap();
         let install = parent.path().join("install");
+        let data = parent.path().join("data");
         secure_directory(&install).unwrap();
         fs::write(install.join(LOG_CONFIG), b"config").unwrap();
         fs::write(install.join("unrelated"), b"keep").unwrap();
 
-        assert!(cleanup_install_directory(&install).is_err());
+        assert!(cleanup_install_directory(&install, &data).is_err());
         assert!(!install.join(LOG_CONFIG).exists());
         assert_eq!(fs::read(install.join("unrelated")).unwrap(), b"keep");
         assert!(is_owned_install_directory(&open_install_directory(&install, false)
             .unwrap().unwrap()).unwrap());
 
         fs::remove_file(install.join("unrelated")).unwrap();
-        assert!(cleanup_install_directory(&install).unwrap());
-        assert!(!cleanup_install_directory(&install).unwrap());
+        assert!(cleanup_install_directory(&install, &data).unwrap());
+        assert!(!cleanup_install_directory(&install, &data).unwrap());
+    }
+
+    #[test]
+    #[ignore = "Requires elevated Windows on NTFS to exercise directory ACLs"]
+    fn cleanup_archives_both_legacy_logs_and_stops_if_the_archive_is_untrusted() {
+        let parent = tempfile::tempdir().unwrap();
+        let install = parent.path().join("install");
+        let data = parent.path().join("data");
+        let root = parent.path().join(LOG_ARCHIVE_DIR);
+        secure_directory(&install).unwrap();
+        for name in logs::LEGACY_SERVICE_LOGS {
+            fs::write(install.join(name), name).unwrap();
+        }
+        fs::create_dir(&root).unwrap();
+        assert!(cleanup_install_directory(&install, &data).is_err());
+        for name in logs::LEGACY_SERVICE_LOGS {
+            assert_eq!(fs::read_to_string(install.join(name)).unwrap(), name);
+        }
+        fs::remove_dir(root).unwrap();
+        assert!(cleanup_install_directory(&install, &data).unwrap());
+        assert!(!install.exists());
+        let archives = archived_log_directories_for(&data).unwrap();
+        assert_eq!(archives.len(), 1);
+        for name in logs::LEGACY_SERVICE_LOGS {
+            assert_eq!(fs::read_to_string(archives[0].join(name)).unwrap(), name);
+        }
     }
 
     #[test]

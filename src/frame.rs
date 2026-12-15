@@ -609,7 +609,7 @@ printf '\n--- invocation after iw ---\n'
 timeout -k 1s 3s systemctl show -p InvocationID --value -- {WATCH_SERVICE}
 test "$?" -eq 0 || printf unknown
 exit "$reg_exit""#);
-    let live = command(session, &read_status, None, COMMAND_OUTPUT_LIMIT, &mut |_| {});
+    let live = command(session, &read_status, None, COMMAND_OUTPUT_LIMIT, &mut |_| {}, None);
     summarize_watcher(independent, journal, live, credentials)
 }
 
@@ -825,7 +825,7 @@ impl From<CommandError> for String {
         match error {
             CommandError::Failed(message) => message,
             CommandError::TimedOutBeforeExec => "SSH 命令超时，尚未发送给头显。".into(),
-            CommandError::Unconfirmed => "SSH 命令超时，远端结果待确认，请在头显上复查。".into(),
+            CommandError::Unconfirmed => "SSH 超时或通信中断，远端结果待确认，请在头显上复查后再操作。".into(),
         }
     }
 }
@@ -839,11 +839,13 @@ impl CommandDeadline {
     fn wait<T>(&self, mut operation: impl FnMut() -> io::Result<T>) -> Result<T, CommandError> {
         while Instant::now() < self.expires_at {
             match operation() {
-                Ok(value) => return Ok(value),
+                Ok(value) if Instant::now() < self.expires_at => return Ok(value),
+                Ok(_) => break,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     let remaining = self.expires_at.saturating_duration_since(Instant::now());
                     thread::sleep(remaining.min(Duration::from_millis(10)));
                 }
+                Err(_) if self.may_have_run => return Err(CommandError::Unconfirmed),
                 Err(error) => return Err(CommandError::Failed(error.to_string())),
             }
         }
@@ -859,6 +861,7 @@ fn command(
     session: &Session, code: &str, sudo_password: Option<&str>,
     limit: usize,
     log: &mut impl FnMut(String),
+    expires_at: Option<Instant>,
 ) -> Result<(i32, String), CommandError> {
     // Log the command header and its results. Embedded scripts are source code, not events.
     let first = code.lines().next().unwrap_or(code);
@@ -868,9 +871,10 @@ fn command(
     // Use one deadline for the command without changing the session's login timeout.
     let blocking = session.is_blocking();
     session.set_blocking(false);
-    let result = command_until(session, code, sudo_password, limit, log, Instant::now() + COMMAND_TIMEOUT);
+    let expires_at = expires_at.unwrap_or_else(|| Instant::now() + COMMAND_TIMEOUT);
+    let result = command_until(session, code, sudo_password, limit, log, expires_at);
     if matches!(result, Err(CommandError::TimedOutBeforeExec | CommandError::Unconfirmed)) {
-        // The session owns this socket. Shut it down so a timed-out channel
+        // The session owns this socket. Shut it down so an interrupted channel
         // cannot keep waiting for the peer during session cleanup.
         unsafe { shutdown(session.as_raw_socket() as _, SD_BOTH); }
     }
@@ -898,7 +902,7 @@ fn command_until(
         while written < secret.len() {
             let count = deadline.wait(|| channel.write(&secret[written..]))?;
             if count == 0 {
-                return Err(CommandError::Failed("无法向头显命令写入 sudo 输入。".into()));
+                return Err(CommandError::Unconfirmed);
             }
             written += count;
         }
@@ -922,8 +926,8 @@ fn command_until(
     }
     if !pending.is_empty() { log(String::from_utf8_lossy(&pending).into_owned()); }
     deadline.wait(|| channel.wait_close().map_err(io::Error::from))?;
-    let status = channel.exit_status().map_err(|e| CommandError::Failed(e.to_string()))?;
-    let signal = channel.exit_signal().map_err(|e| CommandError::Failed(e.to_string()))?;
+    let status = deadline.wait(|| channel.exit_status().map_err(io::Error::from))?;
+    let signal = deadline.wait(|| channel.exit_signal().map_err(io::Error::from))?;
     deadline.wait(|| channel.close().map_err(io::Error::from))?;
     if let Some(signal) = signal.exit_signal {
         return Err(CommandError::Failed(format!("头显命令被信号 {signal} 终止，执行结果需复查。")));
@@ -1058,17 +1062,18 @@ fn regdom_regions(output: &str) -> (Option<&str>, Option<(&str, &str)>) {
     (global, phy)
 }
 fn confirm_regdom(
-    run: &mut impl FnMut(&str) -> Result<String, String>,
+    run: &mut impl FnMut(&str, Option<Instant>) -> Result<String, String>,
     window: Duration,
 ) -> Result<(), String> {
     let deadline = Instant::now() + window;
-    while !reg_is_us(&run(GET_REGDOM)?) {
-        thread::sleep(REGDOM_VERIFY_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
-        if Instant::now() >= deadline {
-            return Err("配置已写入，但在复查时限内未确认全局及无线设备区域均为 US".into());
+    while Instant::now() < deadline {
+        let output = run(GET_REGDOM, Some(deadline))?;
+        if reg_is_us(&output) && Instant::now() < deadline {
+            return Ok(());
         }
+        thread::sleep(REGDOM_VERIFY_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
     }
-    Ok(())
+    Err("配置已写入，但在复查时限内未确认全局及无线设备区域均为 US".into())
 }
 fn watcher_content(content: &str) -> String { content.replace("\r\n", "\n") }
 fn watcher_hash(content: &str) -> String { format!("{:x}", Sha256::digest(watcher_content(content).as_bytes())) }
@@ -1351,7 +1356,7 @@ done"#, directory_guard = watcher_directory_guard())
 
 fn watcher_command(session: &Session, credentials: &Credentials, script: &str, limit: usize) -> Result<String, CommandError> {
     let code = format!("sudo -S -p '' sh -c {}", shell_quote(script));
-    let (status, output) = command(session, &code, Some(credentials.sudo()), limit, &mut |_| {})?;
+    let (status, output) = command(session, &code, Some(credentials.sudo()), limit, &mut |_| {}, None)?;
     if status != 0 {
         let output = credentials.redact(output);
         let detail = output.trim();
@@ -1360,8 +1365,8 @@ fn watcher_command(session: &Session, credentials: &Credentials, script: &str, l
     }
     Ok(output)
 }
-fn setup(run: &mut impl FnMut(&str) -> Result<String, String>, changed: &mut bool, abnormal: &mut bool) -> Result<(), String> {
-    let mut state = run(&format!("sudo -S -p '' sh -c {}", shell_quote(&watcher_preflight())))?;
+fn setup(run: &mut impl FnMut(&str, Option<Instant>) -> Result<String, String>, changed: &mut bool, abnormal: &mut bool) -> Result<(), String> {
+    let mut state = run(&format!("sudo -S -p '' sh -c {}", shell_quote(&watcher_preflight())), None)?;
     if !matches!(state.as_str(), "ready" | "install") {
         return Err("自动维护状态无法确认；未安装。".into());
     }
@@ -1369,19 +1374,20 @@ fn setup(run: &mut impl FnMut(&str) -> Result<String, String>, changed: &mut boo
     // The installer probes again under its lock. Recheck here when setup
     // might otherwise skip installation based on the earlier state.
     if state == "ready" {
-        state = run(&format!("sudo -S -p '' sh -c {}", shell_quote(&watcher_probe())))?;
+        state = run(&format!("sudo -S -p '' sh -c {}", shell_quote(&watcher_probe())), None)?;
     }
     match state.as_str() {
         "ready" => Ok(()),
         "install" => {
             *changed = true;
-            run(&format!("sudo -S -p '' sh -c {}", shell_quote(&watcher_install())))?;
+            run(&format!("sudo -S -p '' sh -c {}", shell_quote(&watcher_install())), None)?;
             Ok(())
         }
         _ => Err("自动维护状态无法确认；未安装。".into()),
     }
 }
-fn apply_settings(run: &mut impl FnMut(&str) -> Result<String, String>, changed: &mut bool, abnormal: &mut bool) -> Result<(), String> {
+fn apply_settings(execute: &mut impl FnMut(&str, Option<Instant>) -> Result<String, String>, changed: &mut bool, abnormal: &mut bool) -> Result<(), String> {
+        let mut run = |code: &str| execute(code, None);
         run("sudo -S -p '' true")?;
         run(&format!("sudo -S -p '' sh -c {}", shell_quote(PREFLIGHT)))?;
         let exists = run("sudo -S -p '' sh -c 'if test -e /etc/conf.d/wireless-regdom; then printf present; else printf absent; fi'")?;
@@ -1410,7 +1416,7 @@ fn apply_settings(run: &mut impl FnMut(&str) -> Result<String, String>, changed:
         }
         let after = run(GET_CONFIG)?;
         if after != plan.content { return Err("配置写入复查失败".into()); }
-        confirm_regdom(run, REGDOM_VERIFY_WINDOW)
+        confirm_regdom(execute, REGDOM_VERIFY_WINDOW)
 }
 pub(crate) enum HostTrust<'a> {
     Confirmed { expected: &'a str, previous: Option<&'a str> },
@@ -1459,8 +1465,8 @@ pub fn execute(session: Result<Session, String>, credentials: &Credentials, mut 
         let session = session?;
 
         log("SSH 登录成功；检查环境…".into());
-        let mut run = |code: &str| -> Result<String, String> {
-            let (status, output) = command(&session, code, Some(credentials.sudo()), COMMAND_OUTPUT_LIMIT, &mut log)
+        let mut run = |code: &str, deadline| -> Result<String, String> {
+            let (status, output) = command(&session, code, Some(credentials.sudo()), COMMAND_OUTPUT_LIMIT, &mut log, deadline)
                 .map_err(|error| {
                     unconfirmed = matches!(error, CommandError::Unconfirmed);
                     String::from(error)
@@ -1645,7 +1651,7 @@ mod tests {
             let original = format!("{comment}\nWIRELESS_REGDOM=\"CN\"\n");
             let mut changed = false;
             let mut abnormal = false;
-            let error = apply_settings(&mut |code| {
+            let error = apply_settings(&mut |code, _| {
                 match code {
                     "sudo -S -p '' true" => Ok(String::new()),
                     _ if code.contains(PREFLIGHT) => Ok(String::new()),
@@ -1668,7 +1674,7 @@ mod tests {
             let mut step = 0;
             let mut changed = false;
             let mut abnormal = false;
-            let result = apply_settings(&mut |_| {
+            let result = apply_settings(&mut |_, _| {
                 let current = step;
                 step += 1;
                 if current == fail { return Err("injected failure".into()); }
@@ -1687,7 +1693,7 @@ mod tests {
             let mut runtime_sets = 0;
             let mut changed = false;
             let mut abnormal = false;
-            apply_settings(&mut |code| {
+            apply_settings(&mut |code, _| {
                 if code.contains("printf present") { return Ok(if before.is_some() { "present" } else { "absent" }.into()); }
                 if code == GET_CONFIG {
                     reads += 1;
@@ -1706,7 +1712,7 @@ mod tests {
         let mut runtime_sets = 0;
         let mut changed = false;
         let mut abnormal = false;
-        apply_settings(&mut |code| {
+        apply_settings(&mut |code, _| {
             if code.contains("printf present") { return Ok("present".into()); }
             if code == GET_CONFIG { return Ok(updated.into()); }
             if code.contains("iw reg set US") { runtime_sets += 1; }
@@ -1727,7 +1733,14 @@ mod tests {
         let mut polls = 0;
         let mut installs = 0;
         let mut preflights = 0;
-        let mut run = |code: &str| {
+        let mut verification_deadline = None;
+        let mut run = |code: &str, deadline: Option<Instant>| {
+            if code == GET_REGDOM {
+                let end = deadline.expect("readback must be bounded");
+                assert_eq!(*verification_deadline.get_or_insert(end), end);
+            } else {
+                assert!(deadline.is_none());
+            }
             Ok(match code {
                 GET_CONFIG => "WIRELESS_REGDOM=\"US\"\n",
                 "sudo -S -p '' sh -c 'iw reg set US'" => {
@@ -1772,7 +1785,7 @@ mod tests {
         let mut changed = false;
         let mut abnormal = false;
         let mut calls = 0;
-        let error = setup(&mut |code| {
+        let error = setup(&mut |code, _| {
             assert!(code.contains("--check-listener"));
             calls += 1;
             Err("incompatible SteamOS environment".into())
@@ -1784,14 +1797,15 @@ mod tests {
 
     #[test]
     fn regdom_readback_stops_at_the_deadline() {
-        let mut polls = 0;
-        let error = confirm_regdom(&mut |code| {
-            assert_eq!(code, GET_REGDOM);
-            polls += 1;
-            Ok("global\ncountry US:\nphy#0\ncountry CN:".into())
-        }, Duration::ZERO).unwrap_err();
+        let error = confirm_regdom(&mut |_, _| panic!("expired before polling"), Duration::ZERO).unwrap_err();
         assert!(error.contains("复查时限内"));
-        assert_eq!(polls, 1);
+
+        let error = confirm_regdom(&mut |code, deadline| {
+            assert_eq!(code, GET_REGDOM);
+            thread::sleep(deadline.unwrap().saturating_duration_since(Instant::now()) + Duration::from_millis(1));
+            Ok("global\ncountry US:\nphy#0\ncountry US:".into())
+        }, Duration::from_millis(5)).unwrap_err();
+        assert!(error.contains("复查时限内"));
     }
 
     #[test]
@@ -1799,7 +1813,7 @@ mod tests {
         for (state, final_state) in [("ready", "ready"), ("ready", "install"), ("install", "install")] {
             let mut changed = false;
             let mut abnormal = false;
-            let result = setup(&mut |code| {
+            let result = setup(&mut |code, _| {
                 match code {
                     GET_CONFIG => Ok("WIRELESS_REGDOM=\"US\"\n".into()),
                     GET_REGDOM => Ok("global\ncountry US:\nphy#1\ncountry US:".into()),
@@ -1933,6 +1947,18 @@ mod tests {
         let verdict = watcher_verdict(Some("US"), None, watcher_evidence(&unhealthy, current));
         assert!(verdict.contains("无法确认"));
         assert!(verdict.contains("最近一次修复"));
+    }
+
+    #[test]
+    fn ssh_disconnect_after_exec_leaves_the_remote_result_unconfirmed() {
+        let reset = || Err::<(), _>(io::ErrorKind::ConnectionReset.into());
+        let mut deadline = CommandDeadline {
+            expires_at: Instant::now() + Duration::from_secs(2),
+            may_have_run: false,
+        };
+        assert!(matches!(deadline.wait(reset), Err(CommandError::Failed(_))));
+        deadline.may_have_run = true;
+        assert!(matches!(deadline.wait(reset), Err(CommandError::Unconfirmed)));
     }
 
     #[test]
