@@ -73,7 +73,8 @@ class FrameRegdomWatchTest(unittest.TestCase):
         self.assertEqual(iw.call_args_list, [call("get")] * 7)
         history = (self.logs / "watcher.log").read_text()
         self.assertEqual(history.count("READ_FAILED"), 1)
-        with patch.object(watch, "iw", return_value="global\ncountry US:\nphy#12\ncountry US:"):
+        with patch.object(watch, "uptime", return_value=200), \
+             patch.object(watch, "iw", return_value="global\ncountry US:\nphy#12\ncountry US:"):
             self.assertEqual(self.watcher.check(False), (float("inf"), False))
         self.assertIn("VERIFIED global=US phy#12=US", (self.logs / "watcher.log").read_text())
 
@@ -96,13 +97,110 @@ class FrameRegdomWatchTest(unittest.TestCase):
 
     def test_reservations_survive_restart_and_use_boot_clock(self):
         with patch.object(watch, "uptime") as elapsed, patch.object(watch.time, "time") as wall:
-            for stamp in (100, 105, 110):
+            for stamp in (100, 130, 220):
                 elapsed.return_value, wall.return_value = stamp, 10000 + stamp
                 self.assertEqual(watch.reserve_attempt(self.directory, BOOT), 0)
-            elapsed.return_value, wall.return_value = 111, 20000
-            self.assertEqual(watch.reserve_attempt(self.directory, BOOT), 3589)
+            elapsed.return_value, wall.return_value = 221, 20000
+            self.assertEqual(watch.reserve_attempt(self.directory, BOOT), 3479)
             elapsed.return_value, wall.return_value = 3700, 8000
             self.assertEqual(watch.reserve_attempt(self.directory, BOOT), 0)
+
+    def test_full_reboots_ignore_previous_quota_even_with_clock_rollback(self):
+        state = self.directory / "regdom-watch.attempts"
+        state.write_text("".join(f"10000 {BOOT} {t}\n" for t in (10, 40, 130)))
+        with patch.object(watch, "uptime", return_value=10), \
+             patch.object(watch.time, "time", return_value=9000), \
+             patch.object(watch, "regions", return_value=("US", "phy#1", "00")), \
+             patch.object(watch, "iw") as iw:
+            for index in range(10):
+                boot = f"01234567-0123-4567-89ab-{index:012x}"
+                watcher = watch.Watcher(self.directory, boot, INVOCATION)
+                self.assertEqual(watcher.check(False), (5, False))
+                self.assertEqual(state.read_text(), f"9000 {boot} 10\n")
+            self.assertEqual(iw.call_args_list, [call("set", "US")] * 10)
+
+    def test_failed_writes_survive_service_restarts_and_window_rolls(self):
+        with patch.object(watch, "uptime") as elapsed, \
+             patch.object(watch, "regions", return_value=("00", "phy#1", "US")), \
+             patch.object(watch, "iw", side_effect=OSError("radio busy")) as iw:
+            for now, delay in [(0, 0), (5, 25), (29, 1), (30, 0), (35, 85), (119, 1),
+                               (120, 0), (125, 3475), (3599, 1), (3600, 0), (3605, 25)]:
+                elapsed.return_value = now
+                watcher = watch.Watcher(self.directory, BOOT, f"{now:032x}")
+                self.assertEqual(watcher.check(False), (delay, True) if delay else (5, False))
+                self.assertEqual(watcher.last[0], "LIMITED" if delay else "WRITE_FAILED")
+            self.assertEqual(iw.call_count, 4)
+
+    def test_readback_success_resets_backoff_but_never_refunds_quota(self):
+        drift = ("US", "phy#0", "00")
+        healthy = ("US", "phy#0", "US")
+        with patch.object(watch, "uptime") as elapsed, patch.object(watch, "iw") as iw, \
+             patch.object(watch, "regions") as regions:
+            for now, sample, delay in [(10, drift, 5), (15, drift, 25), (40, drift, 5),
+                                       (45, healthy, float("inf")), (50, drift, 5),
+                                       (55, healthy, float("inf")), (60, drift, 3550)]:
+                elapsed.return_value = now
+                regions.return_value = sample
+                self.assertEqual(self.watcher.check(False)[0], delay)
+            self.assertEqual(iw.call_count, 3)
+
+    def test_fractional_restart_cannot_shorten_minimum_gap(self):
+        with patch.object(watch, "uptime") as elapsed:
+            elapsed.return_value = 10.9
+            self.assertEqual(watch.reserve_attempt(self.directory, BOOT), 0)
+            elapsed.return_value = 15.1
+            self.assertEqual(watch.reserve_attempt(self.directory, BOOT, verified_at=14), 1)
+            elapsed.return_value = 16
+            self.assertEqual(watch.reserve_attempt(self.directory, BOOT, verified_at=14), 0)
+
+    def test_invalid_boot_records_block_writes_without_replacement(self):
+        state = self.directory / "regdom-watch.attempts"
+        with patch.object(watch, "uptime", return_value=10), \
+             patch.object(watch, "regions", return_value=("US", "phy#1", "00")), \
+             patch.object(watch, "iw") as iw:
+            for line in (f"1000 {BOOT} 11", f"1000 {BOOT} -9999", "1000 " + "-" * 36 + " 2"):
+                state.write_text(line)
+                watcher = watch.Watcher(self.directory, BOOT, INVOCATION)
+                self.assertEqual(watcher.check(False), (60, True))
+                self.assertEqual(watcher.last[0], "STATE_ERROR")
+                self.assertEqual(state.read_text(), line)
+            iw.assert_not_called()
+
+    def test_reservation_failure_never_writes_to_radio(self):
+        with patch.object(watch, "uptime", return_value=10), \
+             patch.object(watch, "regions", return_value=("US", "phy#0", "00")), \
+             patch.object(watch.os, "fsync", side_effect=OSError(errno.ENOSPC, "disk full")), \
+             patch.object(watch, "iw") as iw:
+            self.assertEqual(self.watcher.check(False), (60, True))
+            iw.assert_not_called()
+            self.assertEqual(list(self.directory.glob(".regdom-watch.attempts.*")), [])
+
+    def test_cooldown_coalesces_events_without_polling_or_skipping_health(self):
+        clock = 0
+        sock, arm = Mock(), Mock()
+        sock.recvfrom.side_effect = [(b"change", (0, 0)), BlockingIOError]
+
+        def wait(readable, _writable, _errors):
+            nonlocal clock
+            if clock == 0:
+                self.assertEqual(arm.call_args, call(1800))
+                clock = 1
+                return [sock], [], []
+            if clock == 1:
+                self.assertEqual(readable, [42])
+                self.assertEqual(arm.call_args, call(60))
+            else:
+                self.assertEqual(arm.call_args, call(1800))
+            clock = arm.call_args.args[0]
+            return [42], [], []
+
+        with patch.object(watch, "uptime", side_effect=lambda: clock), \
+             patch.object(watch.select, "select", side_effect=wait), patch.object(watch.os, "read"), \
+             patch.object(self.watcher, "check", side_effect=[(3600, True), (3540, True),
+                                                              StopIteration]) as check, \
+             self.assertRaises(StopIteration):
+            self.watcher.run(sock, 42, arm)
+        self.assertEqual(check.call_args_list, [call(False), call(False), call(True)])
 
     def test_legacy_reservations_migrate_and_corruption_blocks_radio_write(self):
         state = self.directory / "regdom-watch.attempts"
@@ -111,10 +209,13 @@ class FrameRegdomWatchTest(unittest.TestCase):
              patch.object(watch.time, "time", return_value=10020):
             self.assertEqual(watch.reserve_attempt(self.directory, BOOT), 3580)
         self.assertIn(f"10000 {BOOT} 180", state.read_text())
+        with patch.object(watch, "uptime", return_value=201), \
+             patch.object(watch.time, "time", return_value=1):
+            self.assertEqual(watch.reserve_attempt(self.directory, BOOT), 3579)
         state.write_text("damaged\n")
         with patch.object(watch, "regions", return_value=("00", "phy#1", "US")), \
              patch.object(watch, "uptime", return_value=200), patch.object(watch, "iw") as iw:
-            self.assertEqual(self.watcher.check(False), (60, False))
+            self.assertEqual(self.watcher.check(False), (60, True))
         iw.assert_not_called()
         self.assertEqual(state.read_text(), "damaged\n")
         self.assertIn("STATE_ERROR", (self.logs / "watcher.log").read_text())
@@ -140,7 +241,8 @@ class FrameRegdomWatchTest(unittest.TestCase):
 
     def test_log_write_failure_keeps_successful_readback_in_journal(self):
         stderr = io.StringIO()
-        with patch.object(watch, "regions", return_value=("US", "phy#12", "US")), \
+        with patch.object(watch, "uptime", return_value=200), \
+             patch.object(watch, "regions", return_value=("US", "phy#12", "US")), \
              patch.object(watch, "append_log", side_effect=OSError(errno.ENOSPC, "disk full")), \
              contextlib.redirect_stderr(stderr):
             self.assertEqual(self.watcher.check(True), (float("inf"), False))

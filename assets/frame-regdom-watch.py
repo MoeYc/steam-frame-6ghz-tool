@@ -25,6 +25,8 @@ CHECK_INTERVAL = 5
 MAX_READ_RETRY = 60
 WRITE_WINDOW = 3600
 WRITE_LIMIT = 3
+# Minimum gaps after 0, 1 or 2 unverified attempts in this boot.
+WRITE_GAPS = (CHECK_INTERVAL, 30, 90)
 LOG_LIMIT = 131072
 NETLINK_GENERIC = 16
 SOL_NETLINK = 270
@@ -35,7 +37,7 @@ HEADER = struct.Struct("=IHHII")
 ATTR = struct.Struct("=HH")
 COUNTRY = re.compile(r"country ([A-Z0-9]{2}):")
 PHY_NAME = re.compile(r"phy#[0-9]+")
-BOOT_ID = re.compile(r"[0-9a-f-]{36}")
+BOOT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 INVOCATION_ID = re.compile(r"[0-9a-f]{32}")
 
 
@@ -205,7 +207,7 @@ def append_log(directory, line):
         os.close(fd)
 
 
-def reserve_attempt(directory, boot_id):
+def reserve_attempt(directory, boot_id, verified_at=-math.inf):
     lock = directory / "regdom-watch.attempts.lock"
     regular_file(lock)
     fd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -213,7 +215,10 @@ def reserve_attempt(directory, boot_id):
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         path = directory / "regdom-watch.attempts"
         info = regular_file(path)
-        elapsed, wall = int(uptime()), int(time.time())
+        # Round reservations up so truncation cannot shorten a gap on restart.
+        now = uptime()
+        elapsed, stamp = int(now), math.ceil(now)
+        wall = max(1, int(time.time()))
         records = []
         lines = []
         if info:
@@ -227,26 +232,34 @@ def reserve_attempt(directory, boot_id):
                 if len(fields) not in (1, 3) or not re.fullmatch(r"[1-9][0-9]{0,11}", fields[0]):
                     raise ValueError("invalid regulatory write reservation")
                 when = int(fields[0])
-                # Old files use wall time. Migrate recent entries to this boot clock.
                 if len(fields) == 3:
                     if not BOOT_ID.fullmatch(fields[1]) or not re.fullmatch(r"-?[0-9]{1,12}", fields[2]):
                         raise ValueError("invalid regulatory write reservation")
-                    age = elapsed - int(fields[2]) if fields[1] == boot_id else wall - when
+                    previous = int(fields[2])
+                    # Negative stamps are possible after migrating legacy wall times.
+                    if previous <= -WRITE_WINDOW:
+                        raise ValueError("invalid regulatory boot time")
+                    if fields[1] != boot_id:
+                        continue
+                    if previous > stamp:
+                        raise ValueError("regulatory reservation is in the future")
                 else:
-                    age = wall - when
-                age = max(age, 0)
-                if age < WRITE_WINDOW:
-                    wall_stamp = when if len(fields) == 3 and fields[1] == boot_id else max(1, wall - age)
-                    records.append((wall_stamp, elapsed - age))
+                    # Only legacy rows lack boot identity. Convert once under the lock.
+                    previous = stamp - max(0, wall - when)
+                if elapsed - previous < WRITE_WINDOW:
+                    records.append((when, previous))
         delay = 0
         if records:
-            stamps = [stamp for _, stamp in records]
-            delay = WRITE_WINDOW + min(stamps) - elapsed if len(records) == WRITE_LIMIT else 0
-            delay = max(delay, CHECK_INTERVAL + max(stamps) - elapsed)
-        if delay == 0:
-            if wall <= 0:
-                raise ValueError("invalid wall clock for regulatory write reservation")
-            records.append((wall, elapsed))
+            stamps = [t for _, t in records]
+            if len(stamps) == WRITE_LIMIT:
+                delay = WRITE_WINDOW + min(stamps) - elapsed
+            else:
+                # On service restart treat previous writes as unverified until
+                # both regions have been observed as US. Never refund quota.
+                pending = sum(t > verified_at for t in stamps)
+                delay = max(0, max(stamps) + WRITE_GAPS[pending] - elapsed)
+        if not delay:
+            records.append((wall, stamp))
         data = "".join(f"{when} {boot_id} {stamp}\n" for when, stamp in records)
         if not info or data != "\n".join(lines) + "\n":
             # Publish the reservation before writing to the radio, even across restarts.
@@ -279,6 +292,7 @@ class Watcher:
         self.last = ""
         self.read_delay = CHECK_INTERVAL
         self.write_at = 0
+        self.verified_at = -math.inf
         self.readback = False
 
     def log(self, level, event, detail):
@@ -312,6 +326,8 @@ class Watcher:
         if (global_region, phy_region) == ("US", "US"):
             self.report("INFO", "REPAIRED" if self.readback else "VERIFIED", detail, periodic)
             self.readback = False
+            self.verified_at = uptime()
+            self.write_at = 0
             return float("inf"), False
         if self.readback:
             self.report("WARN", "READBACK_MISMATCH", detail)
@@ -320,17 +336,17 @@ class Watcher:
         if remaining > 0:
             if periodic or (self.last and self.last[0] in ("VERIFIED", "REPAIRED")):
                 self.report("WARN", "DRIFT", detail, periodic)
-            return remaining, False
+            return remaining, True
         try:
-            delay = reserve_attempt(self.directory, self.boot_id)
+            delay = reserve_attempt(self.directory, self.boot_id, self.verified_at)
         except (OSError, ValueError) as error:
             self.report("ERROR", "STATE_ERROR", f"{detail}; {error}", periodic)
             self.write_at = uptime() + MAX_READ_RETRY
-            return MAX_READ_RETRY, False
+            return MAX_READ_RETRY, True
         if delay:
             self.report("WARN", "LIMITED", f"{detail}; retry in {delay}s", periodic)
             self.write_at = uptime() + delay
-            return delay, False
+            return delay, True
         self.report("INFO", "REQUEST_US", detail, force=True)
         try:
             iw("set", "US")
@@ -379,7 +395,10 @@ class Watcher:
                 delay, backoff = self.check(periodic)
                 now = uptime()
                 retry_at = now + delay
-                event_allowed = now + (delay if backoff else CHECK_INTERVAL)
+                # Coalesce event storms during cooldown without adding polling
+                # or deferring a scheduled health check for the entire hour.
+                gap = min(delay, MAX_READ_RETRY) if backoff else CHECK_INTERVAL
+                event_allowed = now + max(CHECK_INTERVAL, gap)
                 event_at = float("inf")
                 continue
             # An absolute CLOCK_BOOTTIME timer becomes readable after resume
