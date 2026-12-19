@@ -26,7 +26,7 @@ enum Event {
     Log(String),
     Execute(Outcome),
     Uninstall(Result<(), frame::CommandError>),
-    Diagnose(Result<crate::diagnostics::WatcherResult, String>),
+    Diagnose(Result<Box<crate::diagnostics::WatcherResult>, String>),
     PasswordSaved(std::io::Result<()>),
     ServiceLogExport(Result<(PathBuf, bool), String>),
 }
@@ -276,7 +276,7 @@ impl FrameUi {
                 }
                 Some(Ok(Event::Diagnose(result))) => {
                     self.receiver = None;
-                    self.finish_diagnosis(result);
+                    self.finish_diagnosis(result.map(|snapshot| *snapshot));
                 }
                 Some(Ok(Event::ServiceLogExport(result))) => {
                     self.service_log_export = None;
@@ -393,7 +393,7 @@ impl FrameUi {
                     .and_then(|session| frame::uninstall(&session, &credentials))),
                 FrameAction::Diagnose => Event::Diagnose(session.map(|session| {
                         let snapshot = frame::diagnose_watcher(&session, &credentials);
-                        crate::diagnostics::WatcherResult::collect(ip.to_string(), snapshot, log_directory)
+                        Box::new(crate::diagnostics::WatcherResult::collect(ip.to_string(), snapshot, log_directory))
                     }).map_err(|error| format!("头显 {ip}：{error}"))),
             };
             let _ = tx.send(result);
