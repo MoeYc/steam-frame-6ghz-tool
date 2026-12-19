@@ -170,7 +170,9 @@ impl Dashboard {
         }
         let label = if auto.needs_start {
             "待启动"
-        } else if auto.installed && auto.exit_code == ERROR_SERVICE_NEVER_STARTED {
+        } else if auto.installed && !auto.running && !auto.paused
+            && matches!(auto.exit_code, 0 | ERROR_SERVICE_NEVER_STARTED)
+        {
             "等待设备触发"
         } else if auto.installed {
             "已开启"
@@ -607,6 +609,19 @@ mod interaction_tests {
         let (label, detail) = Dashboard::automation_status(auto);
         assert_eq!(label, "启动失败");
         assert!(detail.contains("Windows 日志 → 系统"));
+    }
+
+    #[test]
+    fn cleanly_stopped_automation_service_waits_for_a_device_trigger() {
+        let mut auto = crate::service::State {
+            installed: true,
+            enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(Dashboard::automation_status(auto).0, "等待设备触发");
+
+        auto.running = true;
+        assert_eq!(Dashboard::automation_status(auto), ("已开启", "正在处理设备"));
     }
 
     #[test]

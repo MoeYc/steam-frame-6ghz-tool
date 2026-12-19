@@ -1623,6 +1623,24 @@ fn service_enumerate(deadline: Instant, trace: backend::ServiceTrace<'_>) -> Res
     backend::enumerate_until(deadline.min(Instant::now() + Duration::from_secs(24)), stopping, Some(trace))
 }
 
+fn wait_for_adapters(
+    mut wait: impl FnMut() -> bool,
+    mut enumerate: impl FnMut() -> Result<Vec<backend::Adapter>>,
+    mut warn: impl FnMut(&str),
+) -> Result<Vec<backend::Adapter>> {
+    let mut last_result = Err("就绪期限内未完成枚举".into());
+    while wait() {
+        last_result = enumerate();
+        match &last_result {
+            Ok(items) if !items.is_empty() => return last_result,
+            Ok(_) => {}
+            Err(error) => warn(error),
+        }
+    }
+    // An empty list from a successful enumeration is normal while waiting for a device trigger.
+    last_result.map_err(|error| format!("等待适配器就绪超时；未发送设置：{error}"))
+}
+
 fn apply_batch(dir: &Run) -> Result<BatchCompletion> {
     if stopping() {
         return Ok(BatchCompletion::Cancelled { submitted: false });
@@ -1631,24 +1649,22 @@ fn apply_batch(dir: &Run) -> Result<BatchCompletion> {
     let log_worker = |text: &str| log(dir, text);
     let trace = backend::ServiceTrace { run_id: &dir.id, log: &log_worker };
     let recovered = recover_pending(dir, deadline, trace)?;
-    let mut adapters = loop {
-        // Bounded readiness retries only. Never retry a submitted driver operation here.
-        if !readiness_delay(deadline, &stopping) {
-            return Ok(BatchCompletion::Cancelled { submitted: false });
-        }
-        if Instant::now() >= deadline {
-            return Err("等待适配器就绪超时；未发送设置".into());
-        }
-        match service_enumerate(deadline, trace) {
-            Ok(items) if !items.is_empty() => break items,
-            Ok(_) => {}
-            Err(_) if stopping() => return Ok(BatchCompletion::Cancelled { submitted: false }),
-            Err(e) => log(dir, &format!("[WARN] 等待无线接口：{e}")),
-        }
-        if Instant::now() >= deadline {
-            return Err("等待适配器就绪超时；未发送设置".into());
-        }
-    };
+    let adapters = wait_for_adapters(
+        || readiness_delay(deadline, &stopping) && Instant::now() < deadline,
+        || service_enumerate(deadline, trace),
+        |error| {
+            if !stopping() {
+                log(dir, &format!("[WARN] 等待无线接口：{error}"));
+            }
+        },
+    );
+    if stopping() {
+        return Ok(BatchCompletion::Cancelled { submitted: false });
+    }
+    let mut adapters = adapters?;
+    if adapters.is_empty() {
+        log(dir, "未发现 Steam Frame 接收器，等待 Windows 设备到达触发");
+    }
     let mut rejected = None;
     // An earlier durable verification still settles that write. The normal
     // baseline check runs for this trigger because a reboot or replug can
@@ -1994,6 +2010,27 @@ pub fn dispatch() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readiness_timeout_distinguishes_an_empty_inventory_from_a_failed_query() {
+        let mut attempts = 0..2;
+        let mut results = [Err("WLAN not ready".into()), Ok(Vec::new())].into_iter();
+        let adapters = wait_for_adapters(
+            || attempts.next().is_some(),
+            || results.next().unwrap(),
+            |_| {},
+        ).unwrap();
+        assert!(adapters.is_empty());
+
+        let mut attempts = 0..2;
+        let mut results = [Ok(Vec::new()), Err("CIM query failed".into())].into_iter();
+        let result = wait_for_adapters(
+            || attempts.next().is_some(),
+            || results.next().unwrap(),
+            |_| {},
+        );
+        assert!(matches!(result, Err(error) if error.contains("CIM query failed")));
+    }
 
     #[test]
     fn service_start_source_classifies_only_known_arguments() {
