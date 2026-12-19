@@ -276,14 +276,14 @@ pub struct Session {
 }
 impl Session {
     pub fn new(dir: &Path) -> Result<Self> {
-        Self::new_named(dir, "auto", "auto".into())
+        Self::new_named(dir, "auto", "auto".into()).map(|(session, _)| session)
     }
 
     fn new_gui(dir: &Path, family: &'static str) -> Result<Self> {
-        Self::new_named(dir, family, file_stem(family))
+        Self::new_named(dir, family, file_stem(family)).map(|(session, _)| session)
     }
 
-    fn new_named(dir: &Path, family: &'static str, prefix: String) -> Result<Self> {
+    fn new_named(dir: &Path, family: &'static str, prefix: String) -> Result<(Self, PathBuf)> {
         if !local_absolute(dir) {
             return Err("日志目录必须是本地绝对路径，不能含上级路径或数据流".into());
         }
@@ -302,8 +302,8 @@ impl Session {
         if family == "program" {
             Self::cleanup(dir)?;
         }
-        let file = Self::new_file(dir, family, &prefix)?;
-        Ok(Self {
+        let (file, path) = Self::new_file(dir, family, &prefix)?;
+        Ok((Self {
             dir: dir.to_owned(),
             family,
             prefix,
@@ -312,9 +312,9 @@ impl Session {
             dirty: Cell::new(false),
             last_cleanup: Cell::new(Instant::now()),
             _directories: directories,
-        })
+        }, path))
     }
-    fn new_file(dir: &Path, family: &str, prefix: &str) -> Result<File> {
+    fn new_file(dir: &Path, family: &str, prefix: &str) -> Result<(File, PathBuf)> {
         Self::prune(dir, family, RETAINED_FILES - 1)?;
         let file = loop {
             let name = if prefix == "auto" {
@@ -323,14 +323,15 @@ impl Session {
                 let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
                 format!("{prefix}-{sequence:020}.log")
             };
+            let path = dir.join(name);
             // Never append to a pre-existing, potentially attacker-controlled file.
             match OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .share_mode(FILE_SHARE_READ)
-                .open(dir.join(name))
+                .open(&path)
             {
-                Ok(file) => break file,
+                Ok(file) => break (file, path),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(format!("创建执行日志失败：{e}")),
             }
@@ -402,7 +403,7 @@ impl Session {
         if self.size.get() + size > MAX_SIZE {
             self.flush()?;
             *self.file.borrow_mut() = BufWriter::with_capacity(
-                32 * 1024, Self::new_file(&self.dir, self.family, &self.prefix)?,
+                32 * 1024, Self::new_file(&self.dir, self.family, &self.prefix)?.0,
             );
             self.size.set(0);
         }
@@ -584,7 +585,7 @@ fn recent_files(dir: &Path, family: &str, limit: usize) -> Result<(Vec<PathBuf>,
     Ok((paths, older))
 }
 
-pub fn scan_history(dir: &Path, family: &str, mut visit: impl FnMut(&str)) -> Result<Vec<String>> {
+pub fn scan_history(dir: &Path, family: &str, mut visit: impl FnMut(&Path, &str)) -> Result<Vec<String>> {
     if !dir.try_exists().map_err(|error| error.to_string())? {
         return Ok(Vec::new());
     }
@@ -625,8 +626,8 @@ pub fn scan_history(dir: &Path, family: &str, mut visit: impl FnMut(&str)) -> Re
                     notes.push(format!("{name} 超过读取上限，内容已截断。"));
                     bytes.truncate(limit as usize);
                 }
-                visit(&format!("--- {name} ---"));
-                visit(&String::from_utf8_lossy(&bytes));
+                visit(&path, &format!("--- {name} ---"));
+                visit(&path, &String::from_utf8_lossy(&bytes));
             }
             Ok(_) => {}
             Err(error) => notes.push(format!("{name}：{error}")),
@@ -640,8 +641,10 @@ pub fn scan_history(dir: &Path, family: &str, mut visit: impl FnMut(&str)) -> Re
     Ok(notes)
 }
 
-pub fn save_watcher_snapshot(dir: &Path, text: &str) -> Result<()> {
-    Session::new_gui(dir, "watcher")?.write(text)
+pub fn save_watcher_snapshot(dir: &Path, text: &str) -> Result<PathBuf> {
+    let (session, path) = Session::new_named(dir, "watcher", file_stem("watcher"))?;
+    session.write(text)?;
+    Ok(path)
 }
 
 pub fn write_export<T>(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> Result<T>) -> Result<T> {
@@ -990,11 +993,16 @@ mod tests {
         let dir = local_data.path().join(crate::paths::USER_DATA_DIR).join("logs");
         let session = Session::new_gui(&dir, "program").unwrap();
         session.write("first run").unwrap();
-        save_watcher_snapshot(&dir, "headset snapshot").unwrap();
+        let snapshot = save_watcher_snapshot(&dir, "headset snapshot").unwrap();
+        assert_eq!(snapshot.parent(), Some(dir.as_path()));
+        assert!(snapshot.is_file());
         let mut messages = String::new();
-        assert!(scan_history(&dir, "program", |line| messages.push_str(line)).unwrap().is_empty());
+        assert!(scan_history(&dir, "program", |_, line| messages.push_str(line)).unwrap().is_empty());
         assert!(messages.contains("first run"));
-        assert!(scan_history(&dir, "watcher", |line| messages.push_str(line)).unwrap().is_empty());
+        assert!(scan_history(&dir, "watcher", |path, line| {
+            assert_eq!(path, snapshot);
+            messages.push_str(line);
+        }).unwrap().is_empty());
         assert!(messages.contains("headset snapshot"));
     }
 
@@ -1076,7 +1084,7 @@ mod tests {
         files.headset.unwrap().stream(&mut headset).unwrap();
         assert_eq!(headset, b"headset entry\n");
         let mut receiver_text = String::new();
-        let notes = scan_history(&dir, "receiver", |chunk| receiver_text.push_str(chunk)).unwrap();
+        let notes = scan_history(&dir, "receiver", |_, chunk| receiver_text.push_str(chunk)).unwrap();
         assert!(notes.is_empty());
         assert!(receiver_text.contains("receiver entry"));
         assert!(!receiver_text.contains("app only") && !receiver_text.contains("headset entry"));
@@ -1099,7 +1107,7 @@ mod tests {
         assert_eq!(files.len(), RETAINED_FILES);
         assert!(files.iter().all(|file| file.metadata().unwrap().len() <= MAX_SIZE));
         let mut found = false;
-        scan_history(dir.path(), "receiver", |chunk| found |= chunk.contains("latest receiver issue")).unwrap();
+        scan_history(dir.path(), "receiver", |_, chunk| found |= chunk.contains("latest receiver issue")).unwrap();
         assert!(found);
     }
 

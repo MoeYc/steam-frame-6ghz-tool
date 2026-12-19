@@ -3,7 +3,6 @@ use crate::diagnostics::{self, Source as DiagnosticSource};
 impl Dashboard {
     fn show_diagnostics(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_headset_secrets(window, cx);
-        self.adapter_menu = false;
         self.modal = None;
         self.enter_diagnostics();
         cx.notify();
@@ -106,19 +105,19 @@ impl Dashboard {
         let history = &view.history;
         let scroll = &self.data.diagnosis_scroll;
         let status = self.diagnostic_status(source, cx);
-        let mut sources = div().flex().flex_wrap().gap_1();
-        for item in DiagnosticSource::ALL {
-            let button = Button::new(("diagnostic-source", item as usize)).label(item.label()).small();
-            sources = sources.child(if item == source { button.primary() } else { button.ghost() }
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.data.diagnostics.source != item {
-                        this.data.diagnostics.source = item;
-                        this.data.diagnosis_scroll.scroll_to_bottom();
-                    }
-                    this.data.diagnostics.action_error = None;
-                    cx.notify();
-                })));
-        }
+        let sources = crate::gpui_log::filter_tabs("diagnostic-sources").flex_wrap()
+            .children(DiagnosticSource::ALL.into_iter().enumerate().map(|(index, item)| {
+                crate::gpui_log::filter_tab(("diagnostic-source", index), item.label(), item == source)
+                    .set_position(index + 1, DiagnosticSource::ALL.len())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.data.diagnostics.source != item {
+                            this.data.diagnostics.source = item;
+                            this.data.diagnosis_scroll.scroll_to_bottom();
+                        }
+                        this.data.diagnostics.action_error = None;
+                        cx.notify();
+                    }))
+            }));
         let lines = if state.issues_only { &history.issues } else { &history.raw };
         // Retain an independent parsed document for each source and filter across switches.
         let preview = self.data.diagnosis_previews[source as usize][usize::from(state.issues_only)]
@@ -127,37 +126,33 @@ impl Dashboard {
             })))
             .clone();
         let summary = if state.refreshing() {
-            "正在读取本地日志…".into()
+            "正在读取本地日志".into()
         } else if history.raw.is_empty() {
-            "暂无可预览的日志。".into()
+            "暂无可预览的日志".into()
         } else if history.errors == 0 && history.warnings == 0 {
-            "已读日志中未发现匹配的错误或警告。".into()
+            "已读日志中未发现匹配的错误或警告".into()
         } else {
-            format!("已读日志中识别到 {} 条错误、{} 条警告。", history.errors, history.warnings)
+            format!("已读日志中识别到 {} 条错误、{} 条警告", history.errors, history.warnings)
         };
         let opening = state.opening_directory();
         let logs_panel = Self::card().min_h(px(280.)).flex_1()
-            .child(div().flex().flex_wrap().items_center().justify_between().gap_2()
-                .child(div().flex().gap_2()
-                    .child(Button::new("diagnostics-preview").label("日志预览").small()
-                        .when(!state.issues_only, |button| button.primary())
-                        .on_click(cx.listener(|this, _, _, cx| this.set_diagnostic_filter(false, cx))))
-                    .child(Button::new("diagnostics-issues").label("只看异常").small()
-                        .when(state.issues_only, |button| button.primary())
-                        .on_click(cx.listener(|this, _, _, cx| this.set_diagnostic_filter(true, cx)))))
+            .child(div().flex().flex_wrap().items_center().gap_2()
+                .child(Self::label("日志预览").text_lg().flex_1())
                 .when(source == DiagnosticSource::WindowsService, |row| row
-                    .child(Button::new("diagnostics-export").label("导出程序和服务日志").small()
+                    .child(Button::new("diagnostics-export").label("导出程序和服务日志").small().outline()
                         .disabled(self.data.export_receiver.is_some())
                         .on_click(cx.listener(|this, _, _, cx| { this.data.save(); cx.notify(); }))))
+                .child(Checkbox::new("diagnostics-issues").label("只看异常").small()
+                    .checked(state.issues_only)
+                    .on_change(cx.listener(|this, checked, _, cx| this.set_diagnostic_filter(*checked, cx))))
                 .child(Button::new("diagnostics-folder")
-                    .label(if opening { "正在打开日志…" } else { "在资源管理器中打开" }).small()
+                    .label(if opening { "正在打开日志…" } else { "在资源管理器中打开" }).small().outline()
                     .disabled(view.directory.is_none() || opening)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.data.diagnostics.open_directory(None);
                         cx.notify();
                     }))))
-            .child(Self::muted(summary))
-            .child(Self::muted("按日志内容识别异常。预览最多显示最近 1,000 行、256 KiB。"))
+            .child(Self::muted(format!("{summary}（预览最多显示最近 1,000 行、256 KiB）")))
             .children(history.notes.iter().map(|note| Self::muted(note.clone()).text_color(rgb(0x8a4b08))))
             .when(source == DiagnosticSource::WindowsService, |panel| panel
                 .when_some(self.data.export_notice.as_ref(), |panel, (message, level)| {
@@ -166,11 +161,16 @@ impl Dashboard {
                         .when(*level == Level::Warning, |text| text.text_color(rgb(0x8a4b08))))
                 }))
             .when_some(state.action_error.as_ref(), |panel, error| panel.child(Self::muted(error.clone()).text_color(rgb(ERROR))))
-            .when_some(view.directory.as_ref(), |panel, dir| panel.child(Self::muted(dir.display().to_string()).truncate()))
+            .child(div().flex().items_start().gap_1()
+                .child(Self::muted("日志文件：").flex_shrink_0())
+                .child(div().id("diagnostic-path-text").test_support().flex_1().min_w(px(0.))
+                    .child(crate::gpui_log::text("diagnostic-log-path", [
+                        (view.latest_file.as_ref().map_or_else(|| "—".into(), |path| path.display().to_string()), Level::Info),
+                    ]))))
             .when(source != DiagnosticSource::WindowsService, |panel| panel
                 .children(state.legacy_directories().iter().enumerate().map(|(index, dir)| {
                     let location = dir.clone();
-                    Button::new(("diagnostic-legacy-folder", index)).small().ghost()
+                    Button::new(("diagnostic-legacy-folder", index)).small().outline()
                         .label(format!("打开旧日志目录：{}", dir.display()))
                         .disabled(opening)
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -194,8 +194,8 @@ impl Dashboard {
                         .on_click(cx.listener(|this, _, _, cx| { this.data.refresh(); cx.notify(); }))))
                 .when(source == DiagnosticSource::Watcher, |card| card
                     .when_some(state.watcher_error.as_ref(), |card, error| card.child(Self::muted(error.clone()).text_color(rgb(ERROR))))
-                    .child(Self::muted("在头显设置中填写 SSH 信息，选择「读取自启诊断」。"))
-                    .child(Button::new("diagnostics-connect-headset").label("连接头显").small()
+                    .child(Self::muted("在头显设置中填写 SSH 信息，选择「诊断自启服务状态」。"))
+                    .child(Button::new("diagnostics-connect-headset").label("连接Steam Frame").small()
                         .disabled(self.data.demo)
                         .on_click(cx.listener(|this, _, window, cx| this.show_headset(window, cx))))))
             .child(logs_panel)

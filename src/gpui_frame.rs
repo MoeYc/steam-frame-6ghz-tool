@@ -132,7 +132,7 @@ impl FrameUi {
         self.status_error = false;
         match frame::networks() {
             Ok(nets) if nets.is_empty() => {
-                self.status = "未找到活动的局域网 IPv4 网段，请手动输入 Frame IP。".into()
+                self.status = "未找到活动的局域网 IPv4 网段，请手动输入 Steam Frame 的 IP 地址。".into()
             }
             Ok(nets) => {
                 let count: u64 = nets.iter().map(|n| n.host_count()).sum();
@@ -149,7 +149,7 @@ impl FrameUi {
     }
     fn set_large_scan_status(&mut self) {
         let limit = frame::MAX_SCAN_HOSTS;
-        self.status = format!("网段较大。扫描从本机 IP 附近开始，最多探测 {limit} 个地址。也可手动输入 Frame IP。");
+        self.status = format!("网段较大。扫描从本机 IP 附近开始，最多探测 {limit} 个地址。也可手动输入 Steam Frame 的 IP 地址。");
     }
     fn start_scan(&mut self) {
         if self.demo || self.scan.is_some() {
@@ -346,7 +346,7 @@ impl FrameUi {
         let operation = match action {
             FrameAction::Setup => "设置",
             FrameAction::Uninstall => "卸载自启服务",
-            FrameAction::Diagnose => "读取自启诊断",
+            FrameAction::Diagnose => "诊断自启服务状态",
         };
         self.record(format!("连接头显 {ip}，操作：{operation}。"));
         let username = self.username.trim().to_owned();

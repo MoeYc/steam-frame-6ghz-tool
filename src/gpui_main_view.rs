@@ -1,5 +1,7 @@
 use gpui_kit::{prelude::*, *};
-use gpui_kit::component::{Disableable, Icon, Root, Sizable, TitleBar, button::{Button, ButtonVariants}, checkbox::Checkbox, scroll::{ScrollableElement, ScrollbarMode}};
+use gpui_kit::component::{Disableable, Icon, IndexPath, Root, Sizable, TitleBar, button::{Button, ButtonVariants}, checkbox::Checkbox, scroll::{ScrollableElement, ScrollbarMode}};
+use gpui_kit::base::{Tab, Tabs};
+use gpui_kit::component::select::{Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use std::sync::Arc;
 use windows_sys::Win32::Foundation::ERROR_SERVICE_NEVER_STARTED;
@@ -8,13 +10,35 @@ const INK: u32 = 0x1f3445;
 const MUTED: u32 = 0x526c7c;
 const BORDER: u32 = 0x718c9b;
 const ERROR: u32 = 0xb42318;
+const WARNING: u32 = 0x8a4b08;
+const SUCCESS: u32 = 0x176b43;
+const ACCENT: u32 = 0x176b91;
+
+#[derive(Clone, PartialEq, Eq)]
+struct AdapterChoice {
+    id: String,
+    label: SharedString,
+}
+
+impl SelectItem for AdapterChoice {
+    type Value = String;
+
+    fn title(&self) -> SharedString { self.label.clone() }
+
+    fn value(&self) -> &String { &self.id }
+}
+
+struct AdapterSelector {
+    choices: Vec<AdapterChoice>,
+    state: Entity<SelectState<Vec<AdapterChoice>>>,
+}
 
 pub(crate) struct Dashboard {
     data: App,
     modal: Option<MainModal>,
     page: Page,
     frame: Option<Entity<crate::gpui_frame::FrameView>>,
-    adapter_menu: bool,
+    adapter_selector: Option<AdapterSelector>,
     close_blocked: bool,
     log_scroll: ScrollHandle,
 }
@@ -45,7 +69,7 @@ impl Dashboard {
             });
             cx.background_executor().timer(interval).await;
         }).detach();
-        Self { data: App::new(demo, program_log, directories), modal: None, page: Page::Local, frame: None, adapter_menu: false, close_blocked: false, log_scroll: ScrollHandle::new() }
+        Self { data: App::new(demo, program_log, directories), modal: None, page: Page::Local, frame: None, adapter_selector: None, close_blocked: false, log_scroll: ScrollHandle::new() }
     }
     fn show_headset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(frame) = &self.frame {
@@ -56,7 +80,6 @@ impl Dashboard {
             )));
         }
         self.page = Page::Headset;
-        self.adapter_menu = false;
         self.modal = None;
         cx.notify();
     }
@@ -65,7 +88,6 @@ impl Dashboard {
             frame.update(cx, |view, cx| view.hide(window, cx));
         }
         self.page = Page::Local;
-        self.adapter_menu = false;
         cx.notify();
     }
     fn operations_pending(&self, cx: &Context<Self>) -> bool {
@@ -263,22 +285,22 @@ impl Dashboard {
             let source = row.source.label();
             (format!("{}  {}  {}", ui_log::local_time(&row.time), source, row.text), row.level)
         });
-        let filter = |active| div().rounded_md().bg(rgb(if active { 0xffffff } else { 0xf0f4f7 }));
+        let filters = crate::gpui_log::filter_tabs("activity-sources")
+            .child(crate::gpui_log::filter_tab("all-logs", "全部", self.data.filter == Filter::All)
+                .on_click(cx.listener(|this, _, _, cx| this.set_log_filter(Filter::All, this.data.errors_only, cx))))
+            .child(crate::gpui_log::filter_tab("app-logs", "程序", self.data.filter == Filter::Program)
+                .on_click(cx.listener(|this, _, _, cx| this.set_log_filter(Filter::Program, this.data.errors_only, cx))))
+            .child(crate::gpui_log::filter_tab("service-logs", "服务", self.data.filter == Filter::Service)
+                .on_click(cx.listener(|this, _, _, cx| this.set_log_filter(Filter::Service, this.data.errors_only, cx))));
         Self::card().min_h(px(0.))
             .child(Self::label("运行记录").text_lg())
             .child(div().flex().items_center().gap_3()
-                .child(div().rounded_md().bg(rgb(0xf0f4f7)).p_1().flex().gap_1()
-                    .child(filter(self.data.filter == Filter::All).child(Button::new("all-logs").label("全部").ghost()
-                        .on_click(cx.listener(|this, _, _, cx| this.set_log_filter(Filter::All, this.data.errors_only, cx)))))
-                    .child(filter(self.data.filter == Filter::Program).child(Button::new("app-logs").label("程序").ghost()
-                        .on_click(cx.listener(|this, _, _, cx| this.set_log_filter(Filter::Program, this.data.errors_only, cx)))))
-                    .child(filter(self.data.filter == Filter::Service).child(Button::new("service-logs").label("服务").ghost()
-                        .on_click(cx.listener(|this, _, _, cx| this.set_log_filter(Filter::Service, this.data.errors_only, cx))))))
+                .child(filters)
                 .child(div().flex_1())
                 .child(Checkbox::new("errors-only").label("仅错误").small().text_color(rgb(MUTED))
                     .checked(self.data.errors_only)
                     .on_change(cx.listener(|this, checked, _, cx| this.set_log_filter(this.data.filter, *checked, cx))))
-                .child(Button::new("export-log").label("导出日志").ghost().small().text_color(rgb(MUTED))
+                .child(Button::new("export-log").label("导出日志").outline().small().disabled(self.data.export_receiver.is_some())
                     .on_click(cx.listener(|this, _, _, cx| { this.data.save(); cx.notify(); }))))
             .child(crate::gpui_log::pane("log-scroll", &self.log_scroll,
                 crate::gpui_log::text("activity-text", log_rows)))
@@ -315,85 +337,118 @@ impl Dashboard {
                     .child(Button::new("accept-confirm").label(if exiting { "仍然退出" } else { "确认" }).primary().disabled(blocked)
                         .on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx)))))))
     }
-}
 
-impl Render for Dashboard {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.data.rebuild_logs();
-        let mut adapters = div().flex().flex_col().gap_1();
-        for (index, adapter) in self.data.adapters.iter().enumerate() {
-            let selected = self.data.selected == Some(index);
-            let text = format!("{}{}", if selected { "● " } else { "○ " }, adapter_label(adapter, &self.data.adapters));
-            adapters = adapters.child(Button::new(format!("adapter-{index}")).label(text).w_full()
-                .on_click(cx.listener(move |this, _, _, cx| { this.data.select(Some(index)); this.adapter_menu = false; cx.notify(); })));
+    fn adapter_select(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Select<Vec<AdapterChoice>> {
+        let choices: Vec<_> = self.data.adapters.iter().map(|adapter| AdapterChoice {
+            id: adapter.id.clone(),
+            label: adapter_label(adapter, &self.data.adapters).into(),
+        }).collect();
+        let selected = self.data.selected.and_then(|index| choices.get(index).map(|choice| (index, &choice.id)));
+        let selected_index = selected.map(|(index, _)| IndexPath::new(index));
+        let selected_id = selected.map(|(_, id)| id);
+        let selector = self.adapter_selector.get_or_insert_with(|| {
+            let state = cx.new(|cx| SelectState::new(choices.clone(), selected_index, window, cx).searchable(false));
+            cx.subscribe(&state, |this, _, event, cx| {
+                let SelectEvent::Confirm(Some(id)) = event else { return };
+                if let Some(index) = this.data.adapters.iter().position(|adapter| &adapter.id == id) {
+                    this.data.select(Some(index));
+                    cx.notify();
+                }
+            }).detach();
+            AdapterSelector { choices: choices.clone(), state }
+        });
+        let choices_changed = selector.choices != choices;
+        if choices_changed || selector.state.read(cx).selected_value() != selected_id {
+            selector.state.update(cx, |state, cx| {
+                if choices_changed {
+                    state.set_items(choices.clone(), window, cx);
+                }
+                state.set_selected_index(selected_index, window, cx);
+            });
+            selector.choices = choices;
         }
-        if self.data.adapters.is_empty() { adapters = adapters.child(Self::muted("未发现适配器。")); }
-        let selected_adapter = self.data.selected.and_then(|i| self.data.adapters.get(i))
-            .map(|adapter| adapter_label(adapter, &self.data.adapters))
-            .unwrap_or_else(|| "请选择 USB 适配器".into());
+        Select::new(&selector.state).id("adapter-select").w_full()
+            .accessibility_label("Steam Frame USB 适配器")
+            .placeholder(if selector.choices.is_empty() { "" } else { "请选择 USB 适配器" })
+            .disabled(selector.choices.is_empty() || self.data.receiver.is_some())
+    }
+
+    fn local_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let adapter_select = self.adapter_select(window, cx);
         let state = self.data.device_status.as_ref().map(status_summary)
             .unwrap_or_else(|| "国家：—　6 GHz：未读取".into());
         let refresh_angle = if self.data.refreshing {
             (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default().as_millis() % 840) as f32 * std::f32::consts::TAU / 840.0
         } else { 0.0 };
+        let notice_color = match self.data.status_level {
+            Level::Error => ERROR,
+            Level::Warning => WARNING,
+            Level::Info if self.data.receiver_status && self.data.device_status.is_some() => SUCCESS,
+            Level::Info => MUTED,
+        };
+        let device = Self::card()
+            .child(div().flex().justify_between().items_center()
+                .child(Self::label("USB 适配器").text_lg())
+                .child(Button::new("refresh").icon(Icon::default().data(include_bytes!("../assets/refresh.svg")).rotate(radians(refresh_angle))).outline()
+                    .accessibility_label("刷新设备")
+                    .tooltip("刷新设备")
+                    .on_click(cx.listener(|this, _, _, cx| { this.data.refresh(); cx.notify(); }))))
+            .child(adapter_select)
+            .child(div().flex().items_center().gap_3()
+                .child(div().flex_1().flex().flex_wrap().items_center().gap_x_3()
+                    .child(Self::label(state))
+                    .when(self.data.receiver_status, |row| row.child(
+                        Self::muted(self.data.status.clone()).text_color(rgb(notice_color)))))
+                .child(Button::new("set-us").label("设置 US").primary().flex_shrink_0()
+                    .disabled(!self.data.can_set_us())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.data.can_set_us() { this.modal = Some(MainModal::SetUs); cx.notify(); }
+                    }))));
+        div().size_full().p_4().flex().flex_col().gap_3()
+            .overflow_y_scrollbar().id("local-content")
+            .child(device.flex_shrink_0())
+            .child(self.automation_card(cx).flex_shrink_0())
+            .when(!self.data.receiver_status, |page| page.child(
+                Self::muted(self.data.status.clone()).text_color(rgb(notice_color))))
+            .child(self.log_panel(cx).min_h(px(300.)).flex_1())
+    }
+}
+
+impl Render for Dashboard {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.data.rebuild_logs();
         let titlebar = div().w_full().h(px(58.)).flex_shrink_0().bg(rgb(0xffffff))
-            .flex().items_center()
+            .flex().items_center().gap_2()
             .child(div().id("chrome-drag").h_full().flex_1().flex().items_center().gap_3().pl_5()
                 .child(img(Arc::new(Image::from_bytes(ImageFormat::Ico, include_bytes!("../assets/icon.ico").to_vec()))).size(px(34.)))
                 .child(Self::label(crate::window_title(self.data.demo)).text_lg())
                 .child(Self::muted(format!("v{}", env!("CARGO_PKG_VERSION"))))
                 .window_control_area(WindowControlArea::Drag))
-            .child(Button::new("chrome-minimize").label("−").ghost().on_click(|_, window, _| window.minimize_window()))
-            .child(Button::new("chrome-close").label("×").ghost()
+            .child(Button::new("chrome-minimize").label("−").outline().small().accessibility_label("最小化")
+                .on_click(|_, window, _| window.minimize_window()))
+            .child(Button::new("chrome-close").label("×").outline().small().accessibility_label("关闭")
                 .on_click(cx.listener(|this, _, window, cx| {
                     if this.can_close(window, cx) {
                         window.remove_window();
                     }
                 })))
-            .child(div().w(px(8.)));
-        let tab = |selected| div().h_full().px_2().flex().items_center()
-            .border_b_2().border_color(rgb(if selected { 0x176b91 } else { 0xffffff }))
-            .text_color(rgb(if selected { INK } else { MUTED }));
-        let tabs = div().w_full().h(px(48.)).flex_shrink_0().bg(rgb(0xffffff))
+            .child(div().w(px(4.)));
+        let tab = |id, label, page| Tab::new(id).selected(self.page == page)
+            .px_4().h_full().border_b_2().border_color(rgb(0xffffff)).text_color(rgb(MUTED))
+            .styles(|styles| styles.selected(|style| style.border_color(rgb(ACCENT)).text_color(rgb(INK))))
+            .hover(|style| style.bg(rgb(0xf0f4f7)))
+            .child(label);
+        let tabs = Tabs::new("settings-tabs").w_full().h(px(48.)).flex_shrink_0().bg(rgb(0xffffff))
             .border_b_1().border_color(rgb(0xd8e4ea)).px_5().flex().gap_2()
-            .child(tab(self.page == Page::Local)
-                .child(Button::new("local-tab").label("本机设置").ghost()
-                    .on_click(cx.listener(|this, _, window, cx| this.show_local(window, cx)))))
-            .child(tab(self.page == Page::Headset)
-                .child(Button::new("headset-tab").label("头显设置").ghost()
-                    .on_click(cx.listener(|this, _, window, cx| this.show_headset(window, cx)))))
-            .child(tab(self.page == Page::Diagnostics)
-                .child(Button::new("diagnostics-tab").label("运行诊断").ghost()
-                    .on_click(cx.listener(|this, _, window, cx| this.show_diagnostics(window, cx)))));
-        let device = Self::card()
-            .child(div().flex().justify_between().items_center()
-                .child(Self::label("USB 适配器").text_lg())
-                .child(Button::new("refresh").icon(Icon::default().data(include_bytes!("../assets/refresh.svg")).rotate(radians(refresh_angle))).ghost()
-                    .accessibility_label("刷新设备")
-                    .tooltip("刷新设备")
-                    .on_click(cx.listener(|this, _, _, cx| { this.adapter_menu = false; this.data.refresh(); cx.notify(); }))))
-            .child(div().w_full().relative()
-                .child(Button::new("adapter-select").label(format!("{selected_adapter}  ▾")).w_full()
-                    .on_click(cx.listener(|this, _, _, cx| { this.adapter_menu = !this.adapter_menu; cx.notify(); })))
-                .when(self.adapter_menu, |area| area.child(deferred(
-                    div().absolute().top_full().left_0().w_full().mt_1().rounded_md()
-                        .border_1().border_color(rgb(BORDER)).bg(rgb(0xffffff)).p_1().shadow_md()
-                        .occlude().child(adapters)))))
-            .child(div().flex().items_center().justify_between().gap_3()
-                .child(Self::label(state))
-                .child(Button::new("set-us").label("设置 US").primary()
-                    .disabled(!self.data.can_set_us())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.data.can_set_us() { this.modal = Some(MainModal::SetUs); cx.notify(); }
-                    }))));
-        let content = div().size_full().p_4().flex().flex_col().gap_3()
-            .overflow_y_scrollbar().id("local-content")
-            .child(device.flex_shrink_0())
-            .child(self.automation_card(cx).flex_shrink_0())
-            .child(div().text_color(rgb(if self.data.status_level == Level::Error { ERROR } else { MUTED })).child(self.data.status.clone()));
+            .child(tab("local-tab", "本机设置", Page::Local).set_position(1, 3)
+                .on_click(cx.listener(|this, _, window, cx| this.show_local(window, cx))))
+            .child(tab("headset-tab", "头显设置", Page::Headset).set_position(2, 3)
+                .on_click(cx.listener(|this, _, window, cx| this.show_headset(window, cx))))
+            .child(tab("diagnostics-tab", "运行诊断", Page::Diagnostics).set_position(3, 3)
+                .on_click(cx.listener(|this, _, window, cx| this.show_diagnostics(window, cx))));
         let page = match self.page {
-            Page::Local => content.child(self.log_panel(cx).min_h(px(300.)).flex_1()).into_any_element(),
+            Page::Local => self.local_page(window, cx).into_any_element(),
             Page::Headset => self.frame.as_ref().expect("headset page initialized").clone().into_any_element(),
             Page::Diagnostics => self.diagnostics_page(cx).into_any_element(),
         };
@@ -425,7 +480,7 @@ pub(crate) fn open(demo: bool, portable_logs: bool, title: &'static str) {
         Theme::change(ThemeMode::Light, None, cx);
         let theme = Theme::global_mut(cx);
         let colors = &mut theme.colors;
-        colors.button_primary = rgb(0x176b91).into();
+        colors.button_primary = rgb(ACCENT).into();
         colors.button_primary_hover = rgb(0x125577).into();
         colors.button_primary_active = rgb(0x0f4663).into();
         colors.button_primary_foreground = rgb(0xffffff).into();
@@ -484,7 +539,7 @@ mod interaction_tests {
         cx.update(gpui_kit::init);
         let handle = cx.open_window(size(px(720.), px(840.)), |_, _| {
             let data = App::empty(true);
-            Dashboard { data, modal: None, page: Page::Local, frame: None, adapter_menu: false, close_blocked: false, log_scroll: ScrollHandle::new() }
+            Dashboard { data, modal: None, page: Page::Local, frame: None, adapter_selector: None, close_blocked: false, log_scroll: ScrollHandle::new() }
         });
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -509,7 +564,7 @@ mod interaction_tests {
         let handle = cx.open_window(size(px(720.), px(840.)), |_, _| {
             let mut data = App::empty(true);
             data.update_auto_state(Err("query failed".into()));
-            Dashboard { data, modal: None, page: Page::Local, frame: None, adapter_menu: false, close_blocked: false, log_scroll: ScrollHandle::new() }
+            Dashboard { data, modal: None, page: Page::Local, frame: None, adapter_selector: None, close_blocked: false, log_scroll: ScrollHandle::new() }
         });
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -546,7 +601,7 @@ mod interaction_tests {
         let handle = cx.open_window(size(px(720.), px(840.)), |_, _| {
             let mut data = App::empty(true);
             data.auto_state = Some(crate::service::State { needs_cleanup: true, ..Default::default() });
-            Dashboard { data, modal: None, page: Page::Local, frame: None, adapter_menu: false, close_blocked: false, log_scroll: ScrollHandle::new() }
+            Dashboard { data, modal: None, page: Page::Local, frame: None, adapter_selector: None, close_blocked: false, log_scroll: ScrollHandle::new() }
         });
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -566,7 +621,7 @@ mod interaction_tests {
             data.auto_state = Some(crate::service::State {
                 installed: true, enabled: true, needs_start: true, ..Default::default()
             });
-            Dashboard { data, modal: None, page: Page::Local, frame: None, adapter_menu: false, close_blocked: false, log_scroll: ScrollHandle::new() }
+            Dashboard { data, modal: None, page: Page::Local, frame: None, adapter_selector: None, close_blocked: false, log_scroll: ScrollHandle::new() }
         });
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -647,7 +702,7 @@ mod interaction_tests {
             let mut data = App::empty(true);
             data.receiver = Some(rx);
             data.refreshing = true;
-            Dashboard { data, modal: Some(MainModal::EnableAuto), page: Page::Local, frame: None, adapter_menu: false, close_blocked: false, log_scroll: ScrollHandle::new() }
+            Dashboard { data, modal: Some(MainModal::EnableAuto), page: Page::Local, frame: None, adapter_selector: None, close_blocked: false, log_scroll: ScrollHandle::new() }
         });
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -691,7 +746,7 @@ mod interaction_tests {
             let mut data = App::empty(true);
             data.adapters.push(demo_adapter());
             data.selected = Some(0);
-            Dashboard { data, modal: Some(MainModal::SetUs), page: Page::Local, frame: None, adapter_menu: false, close_blocked: false, log_scroll: ScrollHandle::new() }
+            Dashboard { data, modal: Some(MainModal::SetUs), page: Page::Local, frame: None, adapter_selector: None, close_blocked: false, log_scroll: ScrollHandle::new() }
         });
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -711,7 +766,7 @@ mod interaction_tests {
         let handle = cx.open_window(size(px(720.), px(840.)), |_, _| {
             let mut data = App::empty(true);
             data.receiver = Some(rx);
-            Dashboard { data, modal: None, page: Page::Local, frame: None, adapter_menu: false, close_blocked: false, log_scroll: ScrollHandle::new() }
+            Dashboard { data, modal: None, page: Page::Local, frame: None, adapter_selector: None, close_blocked: false, log_scroll: ScrollHandle::new() }
         });
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -739,7 +794,7 @@ mod interaction_tests {
         let handle = cx.open_window(size(px(720.), px(840.)), |_, _| {
             let mut data = App::empty(true);
             data.export_receiver = Some(rx);
-            Dashboard { data, modal: None, page: Page::Local, frame: None, adapter_menu: false, close_blocked: false, log_scroll: ScrollHandle::new() }
+            Dashboard { data, modal: None, page: Page::Local, frame: None, adapter_selector: None, close_blocked: false, log_scroll: ScrollHandle::new() }
         });
         handle.update(cx, |view, window, cx| {
             assert!(!view.can_close(window, cx));
@@ -756,7 +811,7 @@ mod interaction_tests {
         let _lock = UI_TEST_LOCK.lock().unwrap();
         cx.update(gpui_kit::init);
         let handle = cx.open_window(size(px(720.), px(900.)), |_, _| Dashboard {
-            data: App::empty(true), modal: None, page: Page::Local, frame: None, adapter_menu: false, close_blocked: false, log_scroll: ScrollHandle::new(),
+            data: App::empty(true), modal: None, page: Page::Local, frame: None, adapter_selector: None, close_blocked: false, log_scroll: ScrollHandle::new(),
         });
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -785,19 +840,21 @@ mod interaction_tests {
         cx.update(gpui_kit::init);
         let handle = cx.open_window(size(px(720.), px(900.)), |_, _| Dashboard {
             data: App::empty(true), modal: None, page: Page::Diagnostics, frame: None,
-            adapter_menu: false, close_blocked: false, log_scroll: ScrollHandle::new(),
+            adapter_selector: None, close_blocked: false, log_scroll: ScrollHandle::new(),
         });
         let mut ids = std::collections::HashSet::new();
         let mut previews: [[Option<_>; 2]; Source::ALL.len()] = Default::default();
         for pass in 0..3 {
             for source in Source::ALL {
                 let index = source as usize;
-                for (filter, button) in ["diagnostics-preview", "diagnostics-issues"].into_iter().enumerate() {
+                for filter in [1, 0] {
                     cx.update_window(handle.into(), |_, window, cx| {
                         window.render_frame(cx);
                         window.click(("diagnostic-source", index), cx);
                         window.render_frame(cx);
-                        window.click(button, cx);
+                        assert_eq!(window.find(("diagnostic-source", index)).role(), Some(gpui_kit::Role::Tab));
+                        assert_eq!(window.find(("diagnostic-source", index)).selected(), Some(true));
+                        window.click("diagnostics-issues", cx);
                         window.render_frame(cx);
                     }).unwrap();
                     handle.update(cx, |view, _, _| {
@@ -817,6 +874,41 @@ mod interaction_tests {
     }
 
     #[gpui_kit::test]
+    fn diagnostic_log_path_can_be_selected_with_the_mouse(cx: &mut TestAppContext) {
+        use crate::diagnostics::{LogView, Source, WatcherResult};
+        use gpui_kit::{Modifiers, MouseButton, VisualTestContext};
+
+        let _lock = UI_TEST_LOCK.lock().unwrap();
+        cx.update(gpui_kit::init);
+        let sample = r"C:\Logs\watcher-test.log";
+        let handle = cx.open_window(size(px(720.), px(840.)), |window, cx| {
+            let mut data = App::empty(true);
+            data.diagnostics.source = Source::Watcher;
+            data.diagnostics.watcher = Some(WatcherResult {
+                target: "192.0.2.1".into(), checked_at: String::new(), status: "ready".into(),
+                view: LogView { latest_file: Some(sample.into()), ..Default::default() },
+            });
+            let view = cx.new(|_| Dashboard {
+                data, modal: None, page: Page::Diagnostics, frame: None,
+                adapter_selector: None, close_blocked: false, log_scroll: ScrollHandle::new(),
+            });
+            gpui_kit::component::Root::new(view, window, cx)
+        });
+        let mut cx = VisualTestContext::from_window(handle.into(), cx);
+        let bounds = cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.find("diagnostic-path-text").bounds()
+        });
+        let start = point(bounds.left() + px(1.), bounds.center().y);
+        let end = point(bounds.right() - px(1.), bounds.center().y);
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-c" } else { "ctrl-c" });
+        assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some(sample));
+    }
+
+    #[gpui_kit::test]
     fn short_window_scrolls_local_and_headset_pages_independently_of_the_log(cx: &mut TestAppContext) {
         let _lock = UI_TEST_LOCK.lock().unwrap();
         cx.update(gpui_kit::init);
@@ -827,7 +919,7 @@ mod interaction_tests {
             for index in 0..100 {
                 data.log.push(&format!("test log line {index}"));
             }
-            Dashboard { data, modal: None, page: Page::Local, frame: None, adapter_menu: false, close_blocked: false, log_scroll: log_scroll.clone() }
+            Dashboard { data, modal: None, page: Page::Local, frame: None, adapter_selector: None, close_blocked: false, log_scroll: log_scroll.clone() }
         });
         cx.update_window(handle.into(), |_, window, cx| {
             let scroll = |window: &mut gpui_kit::Window, cx: &mut gpui_kit::App, position, dy| {
@@ -859,19 +951,29 @@ mod interaction_tests {
     }
 
     #[gpui_kit::test]
-    fn one_adapter_still_opens_the_selector(cx: &mut TestAppContext) {
+    fn adapter_selector_is_empty_when_disabled_and_opens_with_one_adapter(cx: &mut TestAppContext) {
         let _lock = UI_TEST_LOCK.lock().unwrap();
         cx.update(gpui_kit::init);
-        let handle = cx.open_window(size(px(720.), px(840.)), |_, _| {
-            let mut data = App::empty(true);
-            data.adapters.push(demo_adapter());
-            data.selected = Some(0);
-            Dashboard { data, modal: None, page: Page::Local, frame: None, adapter_menu: false, close_blocked: false, log_scroll: ScrollHandle::new() }
+        let handle = cx.open_window(size(px(720.), px(840.)), |_, _| Dashboard {
+            data: App::empty(true), modal: None, page: Page::Local, frame: None,
+            adapter_selector: None, close_blocked: false, log_scroll: ScrollHandle::new(),
         });
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             window.click("adapter-select", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("adapter-select").expanded(), Some(false));
         }).unwrap();
-        handle.update(cx, |view, _, _| assert!(view.adapter_menu)).unwrap();
+        handle.update(cx, |view, _, cx| {
+            view.data.adapters.push(demo_adapter());
+            view.data.selected = Some(0);
+            cx.notify();
+        }).unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("adapter-select", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("adapter-select").expanded(), Some(true));
+        }).unwrap();
     }
 }

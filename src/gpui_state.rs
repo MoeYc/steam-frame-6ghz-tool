@@ -28,6 +28,7 @@ struct App {
     device_status: Option<protocol::Status>,
     status: String,
     status_level: Level,
+    receiver_status: bool,
     log: logs::RecentLines,
     receiver_log: logs::RecentLines,
     program_log: Option<logs::GuiLog>,
@@ -73,6 +74,7 @@ impl App {
             device_status: None,
             status: "请选择适配器。".into(),
             status_level: Level::Info,
+            receiver_status: true,
             log: logs::RecentLines::default(),
             receiver_log: logs::RecentLines::default(),
             program_log: None,
@@ -155,25 +157,32 @@ impl App {
             self.writer_error = Some(error.clone());
             self.status = format!("程序日志写入异常: {error}");
             self.status_level = Level::Warning;
+            self.receiver_status = false;
             self.preview_record(&format!("[WARN] {}", self.status));
         }
     }
     fn failure(&mut self, summary: &str, detail: String, popup: bool) {
         self.status = summary.into();
         self.status_level = Level::Error;
+        self.receiver_status = false;
         self.record(&format!("[ERROR] {detail}"));
         if popup {
             self.error_popup = Some(detail);
         }
     }
     fn receiver_failure(&mut self, summary: &str, detail: &str) {
-        self.status = summary.into();
-        self.status_level = Level::Error;
+        self.adapter_status(summary, Level::Error);
         self.record_receiver(&format!("[ERROR] {detail}"));
     }
     fn busy_status(&mut self, message: &str) {
         self.status = message.into();
         self.status_level = Level::Info;
+        self.receiver_status = false;
+    }
+    fn adapter_status(&mut self, message: &str, level: Level) {
+        self.status = message.into();
+        self.status_level = level;
+        self.receiver_status = true;
     }
     fn refresh(&mut self) {
         if self.receiver.is_some() {
@@ -183,7 +192,7 @@ impl App {
         self.adapters.clear();
         self.device_status = None;
         self.confirm = None;
-        self.busy_status("正在查找 Steam Frame 适配器…");
+        self.adapter_status("正在查找 Steam Frame 适配器…", Level::Info);
         self.record_receiver("开始枚举 Steam Frame 接收器。");
         self.next_service_refresh = Instant::now();
         let (tx, rx) = mpsc::channel();
@@ -295,8 +304,7 @@ impl App {
             return;
         }
         if self.auto_state.is_some_and(|state| state.paused) {
-            self.status = "自动应用已暂停，暂不查询设备。请查看服务日志。".into();
-            self.status_level = Level::Warning;
+            self.adapter_status("自动应用已暂停，暂不查询设备。请查看服务日志。", Level::Warning);
             return;
         }
         self.confirm = None;
@@ -310,11 +318,11 @@ impl App {
             adapter.name,
             adapter.id
         ));
-        self.busy_status(if set_us {
+        self.adapter_status(if set_us {
             "正在设置 US 并复查…"
         } else {
             "正在读取设备状态…"
-        });
+        }, Level::Info);
         let (tx, rx) = mpsc::channel();
         self.receiver = Some(rx);
         let demo = self.demo;
@@ -340,7 +348,7 @@ impl App {
         self.selected = selected;
         self.device_status = None;
         self.confirm = None;
-        self.busy_status("请选择适配器。");
+        self.adapter_status("请选择适配器。", Level::Info);
         if let Some(adapter) = selected.and_then(|i| self.adapters.get(i)).cloned() {
             match adapter.compatibility.as_ref() {
                 Ok(_) => self.start(adapter, false),
@@ -428,6 +436,7 @@ impl App {
         self.poll_log_writer();
         if let Some(error) = self.error_popup.take() {
             self.status = error;
+            self.receiver_status = false;
             return true;
         }
         let logs_changed = self.logs_dirty && !logs_were_dirty;
@@ -445,11 +454,11 @@ impl App {
                         self.update_auto_state(auto);
                         match result {
                             Ok(items) => {
-                                self.busy_status(if items.is_empty() {
+                                self.adapter_status(if items.is_empty() {
                                     "未发现适配器。请插入设备，然后刷新。"
                                 } else {
                                     "请选择适配器，选中后自动读取状态。"
-                                });
+                                }, Level::Info);
                                 self.record_receiver(&format!("枚举完成，发现 {} 个接收器。", items.len()));
                                 for a in &items {
                                     self.record_receiver(&format!(
@@ -481,6 +490,7 @@ impl App {
                                     None => {
                                         self.status = "操作已完成，但服务状态读取失败，请查看上方状态。".into();
                                         self.status_level = Level::Warning;
+                                        self.receiver_status = false;
                                     }
                                 }
                             }
@@ -507,7 +517,7 @@ impl App {
                                     status.info
                                 ));
                                 self.device_status = Some(status);
-                                self.busy_status("设备状态已更新。");
+                                self.adapter_status("设备状态已更新。", Level::Info);
                             }
                             Err(e) => {
                                 self.device_status = None;
@@ -793,7 +803,7 @@ mod state_tests {
         let mut app = App::empty(true);
         app.adapters.push(demo_adapter());
         app.selected = Some(0);
-        let mut view = Dashboard { data: app, modal: Some(MainModal::SetUs), page: Page::Local, frame: None, adapter_menu: false, close_blocked: false, log_scroll: gpui_kit::ScrollHandle::new() };
+        let mut view = Dashboard { data: app, modal: Some(MainModal::SetUs), page: Page::Local, frame: None, adapter_selector: None, close_blocked: false, log_scroll: gpui_kit::ScrollHandle::new() };
         view.modal = None;
         assert!(view.data.receiver.is_none());
         assert!(view.data.device_status.is_none());
@@ -805,7 +815,7 @@ mod state_tests {
 
         let mut view = Dashboard {
             data: App::empty(true), modal: None, page: Page::Headset, frame: None,
-            adapter_menu: false, close_blocked: false, log_scroll: gpui_kit::ScrollHandle::new(),
+            adapter_selector: None, close_blocked: false, log_scroll: gpui_kit::ScrollHandle::new(),
         };
         view.data.log.push("local program entry");
         view.apply_watcher_diagnosis(Ok(WatcherResult {

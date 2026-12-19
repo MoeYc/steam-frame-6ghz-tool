@@ -1,9 +1,23 @@
 //! One selectable document per log pane; selection, copy and scrolling belong to GPUI Kit.
 use crate::ui_log::Level;
-use gpui_kit::{base::{InteractiveElementExt, TextView, TextViewStyle, text::TextViewState}, App, AppContext, HighlightStyle, SharedString, StyleRefinement, Styled, rgb};
+use gpui_kit::{base::{InteractiveElementExt, Tab, Tabs, TextView, TextViewStyle, text::TextViewState}, App, AppContext, HighlightStyle, SharedString, StyleRefinement, Styled, rgb};
 use std::ops::Range;
-use gpui_kit::{Div, ParentElement, ScrollHandle, StatefulInteractiveElement, InteractiveElement, div, px};
+use gpui_kit::{Div, ElementId, ParentElement, ScrollHandle, StatefulInteractiveElement, InteractiveElement, div, px};
 use gpui_kit::component::scroll::ScrollableElement;
+
+pub fn filter_tabs(id: &'static str) -> Tabs {
+    Tabs::new(id).flex().items_center().gap_1().border_b_1().border_color(rgb(0xd8e4ea))
+}
+
+pub fn filter_tab(id: impl Into<ElementId>, label: &'static str, selected: bool) -> Tab {
+    Tab::new(id).selected(selected).h(px(32.)).px_2().text_sm()
+        .border_b_2().border_color(rgb(0xffffff)).text_color(rgb(0x526c7c))
+        .styles(|styles| styles.selected(|style| {
+            style.border_color(rgb(0x176b91)).text_color(rgb(0x176b91)).bg(rgb(0xe7f4fb))
+        }))
+        .hover(|style| style.bg(rgb(0xf0f4f7)))
+        .child(label)
+}
 
 pub fn pane(id: &'static str, scroll: &ScrollHandle, content: TextView) -> Div {
     // Check the previous layout, then let GPUI apply the new bottom during layout.
@@ -14,7 +28,8 @@ pub fn pane(id: &'static str, scroll: &ScrollHandle, content: TextView) -> Div {
     // The native scrollbar overlays the fixed viewport, not its translated content.
     let wheel_scroll = scroll.clone();
     div().relative().min_h(px(0.)).flex_1().overflow_hidden()
-        .child(div().id(id).absolute().inset_0().pr_3()
+        .rounded_md().border_1().border_color(rgb(0x718c9b)).bg(rgb(0xffffff))
+        .child(div().id(id).absolute().inset_0().pl_2().pr_4()
             .overflow_y_scroll().lock_scroll_axis().track_scroll(scroll)
             .on_scroll_wheel(move |_, _, cx| {
                 // GPUI updates the log offset before this listener runs.
@@ -215,8 +230,8 @@ mod tests {
         cx.update(|window, cx| { let _ = window.draw(cx); });
         assert!(scroll.max_offset().y > px(200.));
         let bounds = cx.debug_bounds("scrollbar-overlay").expect("native scrollbar layer");
-        assert_eq!(bounds.size.height, px(200.));
-        assert_eq!(bounds.size.width, px(300.));
+        assert_eq!(bounds.size.height, px(198.));
+        assert_eq!(bounds.size.width, px(298.));
         let first_bottom = scroll.max_offset().y;
         assert_eq!(scroll.offset().y, -first_bottom, "first draw must show the latest logs");
         let append = |pane: &gpui_kit::Entity<Pane>, cx: &mut gpui_kit::VisualTestContext| {

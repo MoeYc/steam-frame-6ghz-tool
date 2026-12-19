@@ -119,6 +119,7 @@ pub fn severity(line: &str) -> Level {
 #[derive(Default)]
 pub struct LogView {
     pub directory: Option<PathBuf>,
+    pub latest_file: Option<PathBuf>,
     pub legacy_directories: Vec<PathBuf>,
     pub history: History,
 }
@@ -147,8 +148,11 @@ impl LogView {
         // current directory's latest snapshot over matching copies in older folders.
         let mut snapshot = History::default();
         let history = if family == "watcher" { &mut snapshot } else { &mut self.history };
-        let result = logs::scan_history(dir, family, |text| {
+        let result = logs::scan_history(dir, family, |path, text| {
             found = true;
+            if self.latest_file.as_deref() != Some(path) {
+                self.latest_file = Some(path.to_path_buf());
+            }
             history.add_lines(text, matches!(family, "program" | "headset"));
         });
         if family == "watcher" && found {
@@ -260,17 +264,17 @@ impl WatcherResult {
         history.add(&context);
         history.add(&snapshot.history);
         history.notes = snapshot.notes;
-        let directory = match directory.and_then(|dir| {
-            logs::save_watcher_snapshot(&dir, &contents)?;
-            Ok(dir)
+        let (directory, latest_file) = match directory.and_then(|dir| {
+            let path = logs::save_watcher_snapshot(&dir, &contents)?;
+            Ok((dir, path))
         }) {
-            Ok(dir) => Some(dir),
+            Ok((dir, path)) => (Some(dir), Some(path)),
             Err(error) => {
                 history.notes.push(format!("本地快照保存失败：{error}"));
-                None
+                (None, None)
             }
         };
-        Self { target, checked_at, status: snapshot.status, view: LogView { directory, history, ..LogView::default() } }
+        Self { target, checked_at, status: snapshot.status, view: LogView { directory, latest_file, history, ..LogView::default() } }
     }
 }
 
