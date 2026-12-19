@@ -1343,6 +1343,14 @@ pub(crate) fn mark_driver_write(dir: &Path, id: &str, pnp: &str) -> Result<()> {
     journal::transition(dir, id, pnp, RecoveryStage::AwaitingPermit, RecoveryStage::Applying)
 }
 
+pub(crate) fn mark_diagnostic_completed(dir: &Path, id: &str, pnp: &str) -> Result<()> {
+    journal::transition(dir, id, pnp, RecoveryStage::Applying, RecoveryStage::ReadbackPending)
+}
+
+pub(crate) fn mark_readback_started(dir: &Path, id: &str, pnp: &str) -> Result<()> {
+    journal::transition(dir, id, pnp, RecoveryStage::ReadbackPending, RecoveryStage::Applying)
+}
+
 pub(crate) fn mark_driver_result(dir: &Path, id: &str, pnp: &str, outcome: SettingOutcome) -> Result<()> {
     let stage = match outcome {
         SettingOutcome::Applied => RecoveryStage::Verified,
@@ -1350,7 +1358,7 @@ pub(crate) fn mark_driver_result(dir: &Path, id: &str, pnp: &str, outcome: Setti
         SettingOutcome::PartiallyApplied => RecoveryStage::Review,
         SettingOutcome::Uncertain => return Ok(()),
     };
-    journal::transition(dir, id, pnp, RecoveryStage::Applying, stage)
+    journal::transition(dir, id, pnp, RecoveryStage::ReadbackPending, stage)
 }
 
 pub(crate) fn recovery_state(dir: &Path, id: &str, pnp: &str) -> Result<(RecoveryStage, bool)> {
@@ -2486,6 +2494,12 @@ mod tests {
             }).unwrap();
             mark_driver_write(&dir.0, &adapter.id, &adapter.pnp).unwrap();
             assert_eq!(recovery_state(&dir.0, &adapter.id, &adapter.pnp).unwrap(), (RecoveryStage::Applying, false));
+            mark_diagnostic_completed(&dir.0, &adapter.id, &adapter.pnp).unwrap();
+            mark_driver_result(&dir.0, &adapter.id, &adapter.pnp, SettingOutcome::Uncertain).unwrap();
+            assert_eq!(recovery_state(&dir.0, &adapter.id, &adapter.pnp).unwrap(), (RecoveryStage::ReadbackPending, false));
+            mark_readback_started(&dir.0, &adapter.id, &adapter.pnp).unwrap();
+            assert_eq!(recovery_state(&dir.0, &adapter.id, &adapter.pnp).unwrap(), (RecoveryStage::Applying, false));
+            mark_diagnostic_completed(&dir.0, &adapter.id, &adapter.pnp).unwrap();
             mark_driver_result(&dir.0, &adapter.id, &adapter.pnp, SettingOutcome::Applied).unwrap();
             // Lose the terminal worker response after the driver was verified.
             Some(report(true))

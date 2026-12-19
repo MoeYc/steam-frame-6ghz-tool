@@ -289,13 +289,20 @@ impl Drop for DiagnosticLock {
     }
 }
 
+struct ServiceOperation<'a> {
+    dir: &'a Path,
+    id: &'a str,
+    pnp: &'a str,
+    guarded: bool,
+}
+
 struct Driver<'a> {
     wlan: Wlan,
     guid: GUID,
     logs: Vec<String>,
     last_error: Option<u32>,
     write_permitted: bool,
-    service_state: Option<(&'a Path, &'a str, &'a str)>,
+    service_state: Option<ServiceOperation<'a>>,
 }
 impl Transport for Driver<'_> {
     fn exchange(&mut self, command: Command) -> Result<Vec<u8>> {
@@ -321,13 +328,20 @@ impl Transport for Driver<'_> {
             if permit != [1] {
                 return Err("未取得写入许可".into());
             }
-            if let Some((dir, id, pnp)) = self.service_state {
+            if let Some(state) = &mut self.service_state {
                 windows_process::check_service_parent().map_err(|error| error.to_string())?;
-                service::mark_driver_write(dir, id, pnp)?;
+                service::mark_driver_write(state.dir, state.id, state.pnp)?;
                 windows_process::check_service_parent().map_err(|error| error.to_string())?;
+                state.guarded = true;
                 service::worker_stage(WorkerStage::DriverWrite);
             }
             self.write_permitted = true;
+        }
+        if command == Command::Info
+            && let Some(state) = self.service_state.as_ref().filter(|state| state.guarded)
+        {
+            // A stopped worker may leave this read-only command in the shared buffer.
+            service::mark_readback_started(state.dir, state.id, state.pnp)?;
         }
         let code = unsafe {
             WlanIhvControl(
@@ -357,6 +371,13 @@ impl Transport for Driver<'_> {
             ));
         }
         Ok(bytes)
+    }
+
+    fn diagnostic_completed(&mut self) -> Result<()> {
+        if let Some(state) = self.service_state.as_ref().filter(|state| state.guarded) {
+            service::mark_diagnostic_completed(state.dir, state.id, state.pnp)?;
+        }
+        Ok(())
     }
 }
 
@@ -669,7 +690,7 @@ fn operate_local(id: &str, pnp: &str, mode: &str, state_dir: Option<&Path>) -> R
             logs: vec![],
             last_error: None,
             write_permitted: false,
-            service_state: state_dir.map(|dir| (dir, id, pnp)),
+            service_state: state_dir.map(|dir| ServiceOperation { dir, id, pnp, guarded: false }),
         });
         let d = driver.as_mut().unwrap();
         let before = protocol::status(d).map_err(|error| {
@@ -765,8 +786,10 @@ fn recover_local(dir: &Path, id: &str, pnp: &str) -> Result<Recovery> {
         service::RecoveryStage::Rejected => return Ok(Recovery::Rejected),
         service::RecoveryStage::Verified => return Ok(Recovery::VerifiedEarlier),
         service::RecoveryStage::Review => return Err("上次写入部分生效，请人工复查；未重发".into()),
-        service::RecoveryStage::Applying if system_restarted => return Ok(Recovery::SystemRestarted),
-        service::RecoveryStage::Applying => {}
+        service::RecoveryStage::Applying | service::RecoveryStage::ReadbackPending if system_restarted => {
+            return Ok(Recovery::SystemRestarted);
+        }
+        service::RecoveryStage::Applying | service::RecoveryStage::ReadbackPending => {}
     }
     let devices = match enumerate_local() {
         Ok(devices) => devices,
@@ -779,20 +802,28 @@ fn recover_local(dir: &Path, id: &str, pnp: &str) -> Result<Recovery> {
         return Ok(Recovery::Waiting("等待原适配器驱动就绪".into()));
     }
     adapter.compatibility?;
-    let mut driver = Driver {
-        wlan: Wlan::open()?, guid, logs: Vec::new(), last_error: None,
-        write_permitted: false, service_state: None,
+    let wlan = match Wlan::open() {
+        Ok(wlan) => wlan,
+        Err(error) => return Ok(Recovery::Waiting(error)),
     };
-    if !protocol::done(&mut driver)? {
-        return Ok(Recovery::Waiting("等待原命令完成，尚不能发起状态诊断".into()));
+    let mut driver = Driver {
+        wlan, guid, logs: Vec::new(), last_error: None, write_permitted: false,
+        service_state: Some(ServiceOperation { dir, id, pnp, guarded: true }),
+    };
+    if stage == service::RecoveryStage::Applying {
+        match protocol::confirm_diagnostic_completion(&mut driver) {
+            Ok(true) => {}
+            Ok(false) => return Ok(Recovery::Waiting("等待原命令完成，尚不能发起状态诊断".into())),
+            Err(error) => return Ok(Recovery::Waiting(error)),
+        }
     }
-    // Once the previous command has completed, it is safe to run the normal
-    // status diagnostic under the same mutex. This path has no write permit.
-    if protocol::status(&mut driver)?.manual_us_supported() {
-        service::mark_driver_result(dir, id, pnp, SettingOutcome::Applied)?;
-        Ok(Recovery::Applied)
-    } else {
-        Err("回读未达到 US / MANUAL 且 6 GHz 可用，保留保护状态".into())
+    match protocol::status(&mut driver) {
+        Ok(status) if status.manual_us_supported() => {
+            service::mark_driver_result(dir, id, pnp, SettingOutcome::Applied)?;
+            Ok(Recovery::Applied)
+        }
+        Ok(_) => Err("回读未达到 US / MANUAL 且 6 GHz 可用，保留保护状态".into()),
+        Err(error) => Ok(Recovery::Waiting(error)),
     }
 }
 

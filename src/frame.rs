@@ -609,7 +609,7 @@ printf '\n--- invocation after iw ---\n'
 timeout -k 1s 3s systemctl show -p InvocationID --value -- {WATCH_SERVICE}
 test "$?" -eq 0 || printf unknown
 exit "$reg_exit""#);
-    let live = command(session, &read_status, None, COMMAND_OUTPUT_LIMIT, &mut |_| {}, None);
+    let live = command(session, &read_status, None, OutputMode::Merged, COMMAND_OUTPUT_LIMIT, &mut |_| {}, None);
     summarize_watcher(independent, journal, live, credentials)
 }
 
@@ -857,8 +857,15 @@ impl CommandDeadline {
     }
 }
 
+#[derive(Clone, Copy)]
+enum OutputMode {
+    Merged,
+    Stdout,
+}
+
 fn command(
     session: &Session, code: &str, sudo_password: Option<&str>,
+    mode: OutputMode,
     limit: usize,
     log: &mut impl FnMut(String),
     expires_at: Option<Instant>,
@@ -872,7 +879,7 @@ fn command(
     let blocking = session.is_blocking();
     session.set_blocking(false);
     let expires_at = expires_at.unwrap_or_else(|| Instant::now() + COMMAND_TIMEOUT);
-    let result = command_until(session, code, sudo_password, limit, log, expires_at);
+    let result = command_until(session, code, sudo_password, mode, limit, log, expires_at);
     if matches!(result, Err(CommandError::TimedOutBeforeExec | CommandError::Unconfirmed)) {
         // The session owns this socket. Shut it down so an interrupted channel
         // cannot keep waiting for the peer during session cleanup.
@@ -884,14 +891,18 @@ fn command(
 
 fn command_until(
     session: &Session, code: &str, sudo_password: Option<&str>,
+    mode: OutputMode,
     limit: usize,
     log: &mut impl FnMut(String),
     expires_at: Instant,
 ) -> Result<(i32, String), CommandError> {
     let mut deadline = CommandDeadline { expires_at, may_have_run: false };
     let mut channel = deadline.wait(|| session.channel_session().map_err(io::Error::from))?;
-    // Merge both streams before reading so neither SSH stream can block the other.
-    deadline.wait(|| channel.handle_extended_data(ssh2::ExtendedData::Merge).map_err(io::Error::from))?;
+    let extended_data = match mode {
+        OutputMode::Merged => ssh2::ExtendedData::Merge,
+        OutputMode::Stdout => ssh2::ExtendedData::Normal,
+    };
+    deadline.wait(|| channel.handle_extended_data(extended_data).map_err(io::Error::from))?;
     // The server may act on the exec request before its acknowledgment arrives.
     deadline.may_have_run = true;
     deadline.wait(|| channel.exec(code).map_err(io::Error::from))?;
@@ -908,23 +919,12 @@ fn command_until(
         }
     }
     deadline.wait(|| channel.send_eof().map_err(io::Error::from))?;
-    let mut output = Vec::new();
-    let mut pending = Vec::new();
-    let mut buffer = [0u8; 2048];
-    let mut truncated = false;
-    loop {
-        let count = deadline.wait(|| channel.read(&mut buffer))?;
-        if count == 0 { break; }
-        let keep = count.min(limit.saturating_sub(output.len()));
-        output.extend_from_slice(&buffer[..keep]);
-        pending.extend_from_slice(&buffer[..keep]);
-        while let Some(end) = pending.iter().position(|b| *b == b'\n') {
-            log(String::from_utf8_lossy(&pending[..end]).trim_end_matches('\r').to_owned());
-            pending.drain(..=end);
-        }
-        truncated |= keep < count;
-    }
-    if !pending.is_empty() { log(String::from_utf8_lossy(&pending).into_owned()); }
+    let mut stderr = channel.stderr();
+    let stderr = match mode {
+        OutputMode::Merged => None,
+        OutputMode::Stdout => Some(&mut stderr as &mut dyn Read),
+    };
+    let (output, truncated) = read_command_output(&deadline, &mut channel, stderr, limit, log)?;
     deadline.wait(|| channel.wait_close().map_err(io::Error::from))?;
     let status = deadline.wait(|| channel.exit_status().map_err(io::Error::from))?;
     let signal = deadline.wait(|| channel.exit_signal().map_err(io::Error::from))?;
@@ -940,6 +940,51 @@ fn command_until(
     let output = String::from_utf8(output)
         .map_err(|_| CommandError::Failed("输出不是有效 UTF-8；未继续处理".into()))?;
     Ok((status, output))
+}
+
+fn read_command_output<'a>(
+    deadline: &CommandDeadline,
+    stdout: &'a mut dyn Read,
+    stderr: Option<&'a mut dyn Read>,
+    limit: usize,
+    log: &mut impl FnMut(String),
+) -> Result<(Vec<u8>, bool), CommandError> {
+    let mut streams = [(Some(stdout), Vec::new()), (stderr, Vec::new())];
+    let mut output = Vec::new();
+    let mut buffer = [0u8; 2048];
+    let mut remaining = limit;
+    let mut truncated = false;
+    while streams.iter().any(|(reader, _)| reader.is_some()) {
+        // Both streams share a receive window. Poll each before waiting for more data.
+        deadline.wait(|| {
+            let mut progressed = false;
+            for (index, (reader, pending)) in streams.iter_mut().enumerate() {
+                let Some(stream) = reader else { continue };
+                let count = match stream.read(&mut buffer) {
+                    Ok(count) => count,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(error) => return Err(error),
+                };
+                progressed = true;
+                if count == 0 {
+                    if !pending.is_empty() { log(String::from_utf8_lossy(pending).into_owned()); }
+                    *reader = None;
+                    continue;
+                }
+                let keep = count.min(remaining);
+                remaining -= keep;
+                truncated |= keep < count;
+                if index == 0 { output.extend_from_slice(&buffer[..keep]); }
+                pending.extend_from_slice(&buffer[..keep]);
+                while let Some(end) = pending.iter().position(|b| *b == b'\n') {
+                    log(String::from_utf8_lossy(&pending[..end]).trim_end_matches('\r').to_owned());
+                    pending.drain(..=end);
+                }
+            }
+            if progressed { Ok(()) } else { Err(io::ErrorKind::WouldBlock.into()) }
+        })?;
+    }
+    Ok((output, truncated))
 }
 #[derive(Debug)]
 struct ConfigPlan { content: String, changed: bool, abnormal: bool }
@@ -1356,7 +1401,7 @@ done"#, directory_guard = watcher_directory_guard())
 
 fn watcher_command(session: &Session, credentials: &Credentials, script: &str, limit: usize) -> Result<String, CommandError> {
     let code = format!("sudo -S -p '' sh -c {}", shell_quote(script));
-    let (status, output) = command(session, &code, Some(credentials.sudo()), limit, &mut |_| {}, None)?;
+    let (status, output) = command(session, &code, Some(credentials.sudo()), OutputMode::Merged, limit, &mut |_| {}, None)?;
     if status != 0 {
         let output = credentials.redact(output);
         let detail = output.trim();
@@ -1466,7 +1511,7 @@ pub fn execute(session: Result<Session, String>, credentials: &Credentials, mut 
 
         log("SSH 登录成功；检查环境…".into());
         let mut run = |code: &str, deadline| -> Result<String, String> {
-            let (status, output) = command(&session, code, Some(credentials.sudo()), COMMAND_OUTPUT_LIMIT, &mut log, deadline)
+            let (status, output) = command(&session, code, Some(credentials.sudo()), OutputMode::Stdout, COMMAND_OUTPUT_LIMIT, &mut log, deadline)
                 .map_err(|error| {
                     unconfirmed = matches!(error, CommandError::Unconfirmed);
                     String::from(error)
@@ -1959,6 +2004,23 @@ mod tests {
         assert!(matches!(deadline.wait(reset), Err(CommandError::Failed(_))));
         deadline.may_have_run = true;
         assert!(matches!(deadline.wait(reset), Err(CommandError::Unconfirmed)));
+    }
+
+    #[test]
+    fn sudo_notice_is_logged_without_changing_watcher_preflight_stdout() {
+        let deadline = CommandDeadline {
+            expires_at: Instant::now() + Duration::from_secs(2),
+            may_have_run: true,
+        };
+        let mut stdout = &b"install"[..];
+        let mut stderr = &b"We trust you have received the usual lecture.\r\n"[..];
+        let mut logs = Vec::new();
+        let (output, truncated) = read_command_output(
+            &deadline, &mut stdout, Some(&mut stderr), COMMAND_OUTPUT_LIMIT, &mut |line| logs.push(line),
+        ).unwrap();
+        assert_eq!(output, b"install");
+        assert!(!truncated);
+        assert_eq!(logs, ["We trust you have received the usual lecture.", "install"]);
     }
 
     #[test]

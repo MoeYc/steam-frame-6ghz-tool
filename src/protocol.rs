@@ -74,6 +74,10 @@ pub fn decode<'a>(request: &[u8], response: &'a [u8], returned: usize) -> Result
 
 pub trait Transport {
     fn exchange(&mut self, command: Command) -> Result<Vec<u8>>;
+
+    fn diagnostic_completed(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 pub fn country(t: &mut impl Transport) -> Result<String> {
@@ -95,12 +99,20 @@ fn known_country(bytes: &[u8]) -> bool {
     bytes == b"00" || (bytes.len() == 2 && bytes.iter().all(u8::is_ascii_uppercase))
 }
 
-pub(crate) fn done(t: &mut impl Transport) -> Result<bool> {
+fn done(t: &mut impl Transport) -> Result<bool> {
     let b = t.exchange(Command::Done)?;
     if b.len() != 4 || word(&b, 0)? > 1 {
         return Err("完成标志无效".into());
     }
     Ok(word(&b, 0)? == 1)
+}
+
+pub(crate) fn confirm_diagnostic_completion(t: &mut impl Transport) -> Result<bool> {
+    let completed = done(t)?;
+    if completed {
+        t.diagnostic_completed()?;
+    }
+    Ok(completed)
 }
 
 #[derive(Default)]
@@ -137,7 +149,7 @@ fn diagnostic(t: &mut impl Transport, command: Command, delay: Duration) -> Resu
     let mut completed = false;
     for _ in 0..20 {
         thread::sleep(delay);
-        if done(t)? {
+        if confirm_diagnostic_completion(t)? {
             completed = true;
             break;
         }
@@ -393,6 +405,9 @@ mod tests {
         commands: Vec<Command>,
         fail: bool,
         fail_recheck: bool,
+        fail_country_once: bool,
+        done: bool,
+        completions: usize,
         country: [u8; 2],
         info: &'static str,
         reply: &'static str,
@@ -405,6 +420,9 @@ mod tests {
                 commands: Vec::new(),
                 fail: false,
                 fail_recheck: false,
+                fail_country_once: false,
+                done: false,
+                completions: 0,
                 country: *b"US",
                 info: "6G Info\n6G Support (domain:05), due to REGU_RSN_MANUAL",
                 reply: "Country code has changed to US",
@@ -424,12 +442,20 @@ mod tests {
         fn exchange(&mut self, c: Command) -> Result<Vec<u8>> {
             self.commands.push(c);
             match c {
-                Command::Country => Ok(self.country.to_vec()),
-                Command::Done => Ok(1u32.to_le_bytes().to_vec()),
+                Command::Country => {
+                    if std::mem::take(&mut self.fail_country_once) {
+                        assert_eq!(self.completions, 1, "record write completion before country readback");
+                        Err("temporary country read error".into())
+                    } else {
+                        Ok(self.country.to_vec())
+                    }
+                }
+                Command::Done => Ok(u32::from(std::mem::take(&mut self.done)).to_le_bytes().to_vec()),
                 Command::ManualUs if self.fail => Err("transport failed".into()),
                 Command::Info if self.fail_recheck => Err("readback failed".into()),
                 Command::ManualUs | Command::Info => {
                     self.current = c;
+                    self.done = true;
                     Ok(vec![])
                 }
                 Command::Output => Ok(block(
@@ -442,7 +468,29 @@ mod tests {
                 )),
             }
         }
+
+        fn diagnostic_completed(&mut self) -> Result<()> {
+            self.completions += 1;
+            Ok(())
+        }
     }
+
+    #[test]
+    fn completion_is_recorded_before_a_failed_country_read() {
+        let before = Status {
+            country: "CN".into(),
+            info: "6G Info\n6G NOT Support".into(),
+        };
+        let mut transport = Mock { fail_country_once: true, ..Mock::new() };
+        let setting = set_and_check(&mut transport, &before, Duration::ZERO).unwrap();
+        assert_eq!(setting.outcome, SettingOutcome::Uncertain);
+        assert_eq!(setting.after.unwrap_err(), "temporary country read error");
+        assert!(!confirm_diagnostic_completion(&mut transport).unwrap());
+        assert_eq!(transport.completions, 1);
+        assert!(read_status(&mut transport, Duration::ZERO).unwrap().manual_us_supported());
+        assert_eq!(transport.writes(), 1);
+    }
+
     #[test]
     fn one_write_and_recheck_including_rejection() {
         let before = Status {

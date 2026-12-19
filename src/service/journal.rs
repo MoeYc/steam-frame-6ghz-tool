@@ -1,4 +1,4 @@
-//! One possible in-flight write to the driver's shared diagnostic buffer.
+//! One automatic write and its verification in the driver's shared diagnostic buffer.
 use super::{PAUSED, check_install_file, wide};
 use crate::protocol::Result;
 use serde::{Deserialize, Serialize};
@@ -17,7 +17,10 @@ const MAX_RECORD: u64 = 16 * 1024;
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) enum Stage {
     AwaitingPermit,
+    // The write or a subsequent status diagnostic may still own the buffer.
     Applying,
+    // The last command completed. The buffer is available for verification.
+    ReadbackPending,
     Verified,
     Rejected,
     Review,
